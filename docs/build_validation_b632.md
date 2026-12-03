@@ -43,4 +43,4 @@ These hashes are from this host build. They have not been matched against a PSP-
 ## Not checked
 
 - A full preparation (audio and video) with this package; those steps did not change since b529.
-- The update from b529 to b632 through the utility's own check was not clicked through in the desktop window.
+- The update from b529 to b632 was not clicked through in the desktop window. The updater's check with build 529 (`psp_update.check`) finds the published b632 zip and `SHA256SUMS.txt`.
