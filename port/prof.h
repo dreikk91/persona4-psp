@@ -14,7 +14,7 @@ enum { PROF_FRAME, PROF_ATOMIC, PROF_MESH, PROF_GUARD, PROF_SKIN, PROF_PTANK, PR
       PROF_2STATE, PROF_2VERT, PROF_2FIN, PROF_2FLUSH,
       PROF_LFIND, PROF_LSTATE, PROF_LMAT, PROF_LBITS, PROF_LLIGHT, PROF_LTEX, PROF_LCALL,
       PROF_WPASS, PROF_WDIR, PROF_WLTM, PROF_WKEY, PROF_WVIS, PROF_WEMIT,
-      PROF_CWORLD, PROF_CWALL, PROF_CFLOOR, PROF_CATOM, PROF_CRW, PROF_CBOX, PROF_CGRID, PROF_MSCALE, PROF_MHAND, PROF_MMODE, PROF_AMUL, PROF_ATICK, PROF_PEMIT, PROF_PUPD, PROF_PCOMMIT, PROF_PDATA, PROF_PKEY, PROF_PTRAIL, PROF_WFLUSH, PROF_SECTIONS }; /* b477: particles */ /* b475: mdlAdvanceModel's callees */ /* b464: field collision */ /* b454: world_direct.h */ /* b1398: inside 2d; b445: inside asl */
+      PROF_CWORLD, PROF_CWALL, PROF_CFLOOR, PROF_CATOM, PROF_CRW, PROF_CBOX, PROF_CGRID, PROF_MSCALE, PROF_MHAND, PROF_MMODE, PROF_AMUL, PROF_ATICK, PROF_PEMIT, PROF_PUPD, PROF_PCOMMIT, PROF_PDATA, PROF_PKEY, PROF_PTRAIL, PROF_WFLUSH, PROF_ENVP, PROF_SECTIONS }; /* b477: particles */ /* b475: mdlAdvanceModel's callees */ /* b464: field collision */ /* b454: world_direct.h */ /* b1398: inside 2d; b445: inside asl */
 enum { PC_COUNT = 5 };
 /* counter words read per section edge: cpu cycles, stall, memory stall, imiss, dmiss (b73 read all 19, which itself
    cost a visible part of the frame at ~800 section edges a frame) */
@@ -33,12 +33,19 @@ static const char *const prof_names[PROF_SECTIONS] = { "frame", "atomic", "mesh"
     "dstate", "dskip", "dpose", "drestore", "dcolor", "dvis", "dfx", "dframe", "rplay", "rlight", "rguard", "fsync", "ftrans", "ascale", "ahandle", "achild", "aadv", "qfx", "aenv", "aib", "afp", "asl", "2state", "2vert", "2fin", "2flush",
     "lfind", "lstate", "lmat", "lbits", "llight", "ltex", "lcall",
     "wpass", "wdir", "wltm", "wkey", "wvis", "wemit",
-    "cworld", "cwall", "cfloor", "catom", "crw", "cbox", "cgrid", "mscale", "mhand", "mmode", "amul", "atick", "pemit", "pupd", "pcommit", "pdata", "pkey", "ptrail", "wflush" };
+    "cworld", "cwall", "cfloor", "catom", "crw", "cbox", "cgrid", "mscale", "mhand", "mmode", "amul", "atick", "pemit", "pupd", "pcommit", "pdata", "pkey", "ptrail", "wflush", "envp" };
 static const volatile unsigned *prof_regs;
 static int prof_state; /* 0 not tried, 1 live, -1 none */
 static unsigned prof_at[PROF_SECTIONS][PC_COUNT], prof_depth[PROF_SECTIONS], prof_calls[PROF_SECTIONS];
 static unsigned long long prof_sum[PROF_SECTIONS][PC_COUNT];
 static unsigned long long prof_mono[PROF_SECTIONS]; /* cycles, never reset: the task table subtracts nested render work */
+/* b572: the render sections again, split by the OT command they ran under (5 bucketed models, 9 whole clumps, 0x1c
+   draw-state update, 0x0a world sectors): "hwotsec" rows. Set by p4_ot_begin_type (census FIX in sdkOtFlushBuckets). */
+enum { OT_CMDS = 4 };
+static const unsigned ot_cmd_type[OT_CMDS] = { 5, 9, 0x1c, 0x0a };
+static int ot_cmd = -1;
+static unsigned long long (*ot_sec)[PROF_SECTIONS][PC_COUNT]; /* heap: .bss is full */
+static unsigned (*ot_sec_calls)[PROF_SECTIONS];
 static unsigned prof_shaded, prof_emitted;
 
 /* b356 p4_prof_clock 1 (poke it): without the thread profiler (PPSSPP, or no profmode t) the render sections are timed
@@ -106,6 +113,11 @@ static void prof_end(int s)
         prof_sum[s][i] += now[i] - prof_at[s][i];
     prof_mono[s] += now[0] - prof_at[s][0];
     prof_calls[s]++;
+    if (ot_cmd >= 0 && ot_sec) {
+        for (int i = 0; i < PC_COUNT; i++)
+            ot_sec[ot_cmd][s][i] += now[i] - prof_at[s][i];
+        ot_sec_calls[ot_cmd][s]++;
+    }
 }
 
 static void task_report(unsigned frames);
@@ -115,6 +127,7 @@ static int p4_skipping(void);
 #define SKIP_KEY 0x80000000u
 extern unsigned kmat_nodes, kmat_flags_or;
 static void ot_report(unsigned frames);
+static void pose_census_report(unsigned frames);
 /* per frame: CPU kcycles, stall kcycles (total, memory), cache misses, FPU/VFPU instructions (k) */
 static void prof_report(unsigned frames)
 {
@@ -131,6 +144,7 @@ static void prof_report(unsigned frames)
     prof_shaded = prof_emitted = 0;
     task_report(frames);
     ot_report(frames);
+    pose_census_report(frames);
     p4_log("hwanim hierarchy nodes %u per frame, flags seen %x\n", kmat_nodes / frames, kmat_flags_or);
     kmat_nodes = 0, kmat_flags_or = 0;
     memset(prof_sum, 0, sizeof prof_sum);
@@ -142,7 +156,15 @@ static void prof_report(unsigned frames)
    first, --allow-multiple-definition); kwlnTaskRunFrame reaches it through its R_MIPS_26 call and keeps only s
    registers across it. "self" leaves out the renderer sections that ran inside the callback. */
 enum { TASK_STATS = 128 };
-typedef struct { unsigned fn, calls; unsigned long long cycles, self; char name[0x19]; } TaskStat;
+typedef struct { unsigned fn, calls; unsigned long long cycles, self, miss[3]; char name[0x19]; } TaskStat;
+/* b570: memory stall cycles, i-cache and d-cache misses of a task or OT node, inclusive (profmode t only, else 0) */
+static inline void prof_miss_now(unsigned out[3])
+{
+    if (prof_state > 0)
+        out[0] = prof_regs[1 + prof_index[2]], out[1] = prof_regs[1 + prof_index[3]], out[2] = prof_regs[1 + prof_index[4]];
+    else
+        out[0] = out[1] = out[2] = 0;
+}
 static TaskStat *task_stats; /* b258: heap on first use (.bss is full) */
 static unsigned task_overflow, task_lists;
 static unsigned long long task_list_cycles;
@@ -150,7 +172,7 @@ static unsigned long long render_mono(void)
 {
     return prof_mono[PROF_ATOMIC] + prof_mono[PROF_SECTOR] + prof_mono[PROF_2D] + prof_mono[PROF_SYNC] + prof_mono[PROF_VBLANK];
 }
-static void task_book(const KwlnTask *task, unsigned fn, unsigned cycles, unsigned long long render)
+static void task_book(const KwlnTask *task, unsigned fn, unsigned cycles, unsigned long long render, const unsigned miss[3])
 {
     unsigned h = (fn >> 2) * 2654435761u >> 25;
     if (!task_stats && !(task_stats = calloc(TASK_STATS, sizeof *task_stats))) {
@@ -169,6 +191,8 @@ static void task_book(const KwlnTask *task, unsigned fn, unsigned cycles, unsign
         e->calls++;
         e->cycles += cycles;
         e->self += cycles > render ? cycles - render : 0;
+        for (int i = 0; i < 3; i++)
+            e->miss[i] += miss[i];
         return;
     }
     task_overflow++;
@@ -186,10 +210,15 @@ static int run_task(KwlnTask *node)
         return kwlnTaskRunUpdate(node);
     unsigned fn = (unsigned)node->update;
     unsigned long long render = render_mono();
+    unsigned miss0[3], miss1[3];
+    prof_miss_now(miss0);
     unsigned before = prof_state > 0 ? prof_regs[1 + prof_index[0]] : clock_cycles();
     int r = kwlnTaskRunUpdate(node);
     unsigned cycles = (prof_state > 0 ? prof_regs[1 + prof_index[0]] : clock_cycles()) - before;
-    task_book(node, fn ^ (p4_skipping() ? SKIP_KEY : 0), cycles, render_mono() - render);
+    prof_miss_now(miss1);
+    for (int i = 0; i < 3; i++)
+        miss1[i] -= miss0[i];
+    task_book(node, fn ^ (p4_skipping() ? SKIP_KEY : 0), cycles, render_mono() - render, miss1);
     hanim_scan_after(node->name, fn);
     return r;
 }
@@ -204,8 +233,10 @@ static void task_report(unsigned frames)
                 best = &task_stats[i];
         if (!best)
             break;
-        p4_log("hwtask %2d fn %08x%s %-24s calls %u cpu_k %u self_k %u\n", k, best->fn & ~SKIP_KEY, best->fn & SKIP_KEY ? " SKIP" : "", best->name, best->calls / frames,
-               (unsigned)(best->cycles / frames / 1000), (unsigned)(best->self / frames / 1000));
+        p4_log("hwtask %2d fn %08x%s %-24s calls %u cpu_k %u self_k %u mem_k %u imiss %u dmiss %u\n", k, best->fn & ~SKIP_KEY,
+               best->fn & SKIP_KEY ? " SKIP" : "", best->name, best->calls / frames, (unsigned)(best->cycles / frames / 1000),
+               (unsigned)(best->self / frames / 1000), (unsigned)(best->miss[0] / frames / 1000), (unsigned)(best->miss[1] / frames),
+               (unsigned)(best->miss[2] / frames));
         best->calls = 0;
     }
     if (task_stats)
@@ -218,16 +249,18 @@ static void task_report(unsigned frames)
    (the node type, 0x109 for clump atomics, or the atomic's render callback) and its end callback. "self" leaves out the
    renderer sections inside, as the task table does: what the game's own draw code costs per kind. */
 enum { OT_STATS = 64 };
-typedef struct { unsigned key, calls; unsigned long long cycles, self; } OtStat;
+typedef struct { unsigned key, calls; unsigned long long cycles, self, miss[3]; } OtStat;
 static OtStat ot_stats[OT_STATS];
 static unsigned long long ot_render_at[8];
+static unsigned ot_miss_at[8][3]; /* b570 */
+static signed char ot_cmd_prev[8]; /* b572 */
 static int ot_depth;
 unsigned p4_ot_begin(void)
 {
     if (prof_state <= 0 && !p4_clock_prof)
         return 0;
     if (ot_depth < 8)
-        ot_render_at[ot_depth] = render_mono();
+        ot_render_at[ot_depth] = render_mono(), prof_miss_now(ot_miss_at[ot_depth]), ot_cmd_prev[ot_depth] = (signed char)ot_cmd;
     ot_depth++;
     return prof_state > 0 ? prof_regs[1 + prof_index[0]] : clock_cycles();
 }
@@ -238,6 +271,14 @@ void p4_ot_end(unsigned start, unsigned key)
     unsigned cycles = (prof_state > 0 ? prof_regs[1 + prof_index[0]] : clock_cycles()) - start;
     ot_depth--;
     unsigned long long render = ot_depth < 8 ? render_mono() - ot_render_at[ot_depth] : 0;
+    unsigned miss[3] = { 0, 0, 0 };
+    if (ot_depth < 8)
+        ot_cmd = ot_cmd_prev[ot_depth];
+    if (ot_depth < 8) {
+        prof_miss_now(miss);
+        for (int i = 0; i < 3; i++)
+            miss[i] -= ot_miss_at[ot_depth][i];
+    }
     key ^= p4_skipping() ? SKIP_KEY : 0; /* b191: ticks frameskip leaves undrawn booked apart */
     unsigned h = (key >> 2) * 2654435761u >> 26;
     for (unsigned probe = 0; probe < OT_STATS; probe++) {
@@ -248,11 +289,44 @@ void p4_ot_end(unsigned start, unsigned key)
         e->calls++;
         e->cycles += cycles;
         e->self += cycles > render ? cycles - render : 0;
+        for (int i = 0; i < 3; i++)
+            e->miss[i] += miss[i];
         return;
     }
 }
+unsigned p4_ot_begin_type(unsigned type) /* b572 */
+{
+    unsigned start = p4_ot_begin();
+    if (prof_state <= 0)
+        return start;
+    if (!ot_sec && (ot_sec = calloc(OT_CMDS, sizeof *ot_sec)))
+        ot_sec_calls = calloc(OT_CMDS, sizeof *ot_sec_calls);
+    if (!ot_sec_calls)
+        return start;
+    for (int k = 0; k < OT_CMDS; k++)
+        if (ot_cmd_type[k] == type)
+            ot_cmd = k;
+    return start;
+}
 static void ot_report(unsigned frames)
 {
+    for (int k = 0; k < OT_CMDS && ot_sec; k++) { /* b572: the 10 costliest sections under each command */
+        for (int row = 0; row < 10; row++) {
+            int best = -1;
+            for (int t = 0; t < PROF_SECTIONS; t++)
+                if (ot_sec_calls[k][t] && (best < 0 || ot_sec[k][t][0] > ot_sec[k][best][0]))
+                    best = t;
+            if (best < 0)
+                break;
+            unsigned long long *v = ot_sec[k][best];
+            p4_log("hwotsec %x %s calls %u cpu_k %u mem_k %u imiss %u dmiss %u\n", ot_cmd_type[k], prof_names[best],
+                   ot_sec_calls[k][best] / frames, (unsigned)(v[0] / frames / 1000), (unsigned)(v[2] / frames / 1000),
+                   (unsigned)(v[3] / frames), (unsigned)(v[4] / frames));
+            ot_sec_calls[k][best] = 0;
+        }
+        memset(ot_sec[k], 0, sizeof ot_sec[k]);
+        memset(ot_sec_calls[k], 0, sizeof ot_sec_calls[k]);
+    }
     for (int k = 0; k < 24; k++) { /* b191: 24, the undrawn ticks take rows too */
         OtStat *best = 0;
         for (int i = 0; i < OT_STATS; i++)
@@ -260,8 +334,10 @@ static void ot_report(unsigned frames)
                 best = &ot_stats[i];
         if (!best)
             break;
-        p4_log("hwot %2d key %08x%s calls %u cpu_k %u self_k %u\n", k, best->key & ~SKIP_KEY, best->key & SKIP_KEY ? " SKIP" : "",
-               best->calls / frames, (unsigned)(best->cycles / frames / 1000), (unsigned)(best->self / frames / 1000));
+        p4_log("hwot %2d key %08x%s calls %u cpu_k %u self_k %u mem_k %u imiss %u dmiss %u\n", k, best->key & ~SKIP_KEY,
+               best->key & SKIP_KEY ? " SKIP" : "", best->calls / frames, (unsigned)(best->cycles / frames / 1000),
+               (unsigned)(best->self / frames / 1000), (unsigned)(best->miss[0] / frames / 1000), (unsigned)(best->miss[1] / frames),
+               (unsigned)(best->miss[2] / frames));
         best->calls = 0;
     }
     memset(ot_stats, 0, sizeof ot_stats);
@@ -510,13 +586,58 @@ static void mc_pose_note(const void *hierarchy)
             return;
         }
 }
+/* b545 p4_pose_census (diagnostic): every hierarchy update (RpHAnimHierarchyUpdateMatrices) by who asked for it:
+   the model advance (mc_now set: model census on), mdlUpdateDrawState's shadow pose (sec 10), its no-shadow path on
+   an undrawn tick (sec 9 while skipping), the rest of mdlUpdateDrawState, other. Per context: calls, those whose
+   world matrices came out bit-identical to what they were before the call (nothing to do), and those of a hierarchy
+   already updated in the same game tick. */
+int p4_pose_census = 0;
+static int pc_sec9, pc_sec10, pc_skip;
+static unsigned pc_calls[5], pc_same[5], pc_again[5];
+enum { PC_SLOTS = 256 };
+static struct { const void *h; unsigned tick; } pc_last[PC_SLOTS];
+static unsigned pc_hash(const void *hierarchy)
+{
+    const int *h = hierarchy;
+    const unsigned *m = (const unsigned *)h[2];
+    int n = h[1];
+    unsigned hash = 2166136261u;
+    for (int i = 0; m && n > 0 && n <= 256 && i < n * 16; i++)
+        hash = (hash ^ m[i]) * 16777619u;
+    return hash;
+}
+static void pose_census_report(unsigned frames)
+{
+    static const char *const names[5] = { "advance", "shadow pose", "undrawn tick", "draw state other", "other" };
+    if (!p4_pose_census)
+        return;
+    for (int k = 0; k < 5; k++)
+        if (pc_calls[k])
+            p4_log("pose census %s: %u updates, %u unchanged, %u again in the same tick per %u frames\n", names[k], pc_calls[k], pc_same[k],
+                   pc_again[k], frames);
+    memset(pc_calls, 0, sizeof pc_calls), memset(pc_same, 0, sizeof pc_same), memset(pc_again, 0, sizeof pc_again);
+}
+extern unsigned p4_anim_tick;
 int __wrap_func_00397c40(void *hierarchy)
 {
     kmat_nodes += ((int *)hierarchy)[1];
     kmat_flags_or |= ((unsigned *)hierarchy)[0];
+    int ctx = -1;
+    unsigned before = 0;
+    if (p4_pose_census) {
+        ctx = mc_now != ~0u ? 0 : pc_sec10 ? 1 : pc_sec9 && pc_skip ? 2 : pc_sec9 ? 3 : 4;
+        before = pc_hash(hierarchy);
+        unsigned slot = ((unsigned)hierarchy >> 4) * 2654435761u >> 24;
+        pc_again[ctx] += pc_last[slot].h == hierarchy && pc_last[slot].tick == p4_anim_tick;
+        pc_last[slot].h = hierarchy, pc_last[slot].tick = p4_anim_tick;
+    }
     prof_begin(PROF_KMAT);
     int r = p4_hanim_dispatch(hierarchy, __real_func_00397c40);
     prof_end(PROF_KMAT);
+    if (ctx >= 0) {
+        pc_calls[ctx]++;
+        pc_same[ctx] += pc_hash(hierarchy) == before;
+    }
     if (mc_now != ~0u)
         mc_pose_note(hierarchy);
     return r;
@@ -535,6 +656,10 @@ void *__wrap_func_003e9680(void *frame) { prof_begin(PROF_KFRAME); void *r = __r
 static int p4_skipping(void);
 void p4_sec(int id, int begin)
 {
+    if (id == 9)
+        pc_sec9 = begin, pc_skip = begin && p4_skipping();
+    if (id == 10)
+        pc_sec10 = begin;
     if (id >= 9 && id <= 15) {
         static int dstate_skip;
         int s = id != 9 ? PROF_DSTATE + id - 8 : (begin ? (dstate_skip = p4_skipping()) : dstate_skip) ? PROF_DSKIP : PROF_DSTATE;
@@ -573,6 +698,7 @@ int __wrap_func_00397c40(void *hierarchy)
     return p4_hanim_dispatch(hierarchy, __real_func_00397c40);
 }
 unsigned p4_ot_begin(void) { return 0; }
+unsigned p4_ot_begin_type(unsigned type) { (void)type; return 0; } /* b572 */
 void p4_sec(int id, int begin) { (void)id, (void)begin; }
 void p4_ot_end(unsigned start, unsigned key) { (void)start, (void)key; }
 #define run_task kwlnTaskRunUpdate

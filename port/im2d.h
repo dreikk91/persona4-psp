@@ -193,6 +193,7 @@ static void bind_raster(Raster *r, int wrap)
     }
     textures_bound += kept_textures == kept;
 }
+#include "vram_span.h" /* b605 */
 static void bind_raster_body(Raster *r, int wrap)
 {
     if (r != &display_raster && gu_mesh_mode) {
@@ -211,6 +212,8 @@ static void bind_raster_body(Raster *r, int wrap)
         /* Sample this frame's scene before filtering; the front buffer would accumulate the previous frame's blur. */
         if (!feedback_captured) {
             feedback_half_now = p4_feedback_half;
+            if (!feedback_half_now && !feedback_ram_ready())
+                feedback_half_now = 1; /* b587: a poke without room; rtt_get takes the VRAM copy only with this buffer */
             if (feedback_half_now == 2)
                 capture_feedback_half();
             else if (feedback_half_now == 1)
@@ -284,7 +287,9 @@ static void bind_raster_body(Raster *r, int wrap)
         int levels = sw ? sw->levels : 1;
         ge_word(0xC2, (levels - 1) << 16 | (sw != 0));                                 /* TMODE */
         ge_word(0xC3, psm);                                                             /* TPSM */
-        const unsigned char *level = r->originalPixels;
+        const unsigned char *level = r->originalPixels + (sw ? sw->vram : 0); /* b605, b618: RAM, or the eDRAM copy */
+        if (p4_vram_tex == 2 && sl_recording && sw && sw->vram)
+            vt_compare(r, sw->vram);
         for (int l = 0; l < levels; l++) {
             int w = l ? r->width >> l : pow2_at_least(r->width), h = l ? r->height >> l : pow2_at_least(r->height), tbw;
             int size = 0;
@@ -413,6 +418,7 @@ P4_HOT static void begin_frame(void)
 {
     if (!in_frame) {
         load_release_check(); /* b414 */
+        vram_pool_check(); /* b601 */
         ge_free_poll(); /* b494 */
         frame_colour_pending = 1;
         gu_dirty(); /* a new list */

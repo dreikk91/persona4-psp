@@ -1,6 +1,6 @@
 # b451: offline static geometry prototype
 
-The preparation utility now builds `p4static.bin` from the player's ISO, and the renderer can consume its compact geometry and GE command templates. This is a per-geometry compiler, not a complete scene compiler. The runtime path defaults off (`p4_static_pack=0`) pending physical PSP validation.
+The preparation utility now builds `p4static.bin` from the player's ISO, and the renderer can consume its compact geometry and GE command templates. This is a per-geometry compiler, not a complete scene compiler. The runtime path defaults off (`p4_static_pack=0`) pending physical PSP validation. **b530 changed this:** format v2 grouped by disc file, loaded per file in one read, no simplification, on by default; see [offline_caches.md](offline_caches.md#static-geometry-pack-b530).
 
 ## Representation and optimization
 

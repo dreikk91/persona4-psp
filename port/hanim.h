@@ -1349,9 +1349,21 @@ static float sync_max_diff;
    three recursive syncs skip the multiply for a lazy frame. Readers of frame memory that go around all of these are
    not covered: "lost" counts a lazy frame whose hierarchy was not found (its data stays old). */
 /* b473: on (PSP Heaven standing -0.6 ms, kmat 0.61 -> 0.41 M; b360/b366 dialogue -1.5..1.7 ms; lost 0; route shots fine) */
+/* b564 p4_probe_bind_pose (issue #28, profiling builds): breaks skinning or lazy frames on purpose, to check the logs.
+   1: every drawn hierarchy's matrices rewritten to its bind pose (skinToBone^-1 x bone 0's pose): A-poses on screen,
+   "bind pose: hierarchy" lines. 2: atomic_draw skips both skin paths, the bind-pose vertices are drawn: "drawn
+   unskinned" lines. 3 / 4: the last bone's pose parked past 1e7 / NaN: "bones out ... parked / nan/inf from pose".
+   5: lazy hierarchies noted under a wrong root: every lazy read is lost, "lazy frame lost ... root moved".
+   7 (b565): every bone parked, as the game hides a model: "batches ... hidden", no CPU skinning. */
+#ifdef P4_HW_PROFILE
+int p4_probe_bind_pose = 0;
+#else
+enum { p4_probe_bind_pose = 0 };
+#endif
 enum { FRAME_LAZY = 0x40, LAZY_HIER = 64 };
+int p4_frame_lazy = 1; /* b564: 0 with a NOLAZY file next to the EBOOT, a device A/B for issue #28 */
 static struct { const unsigned *h; const unsigned char *root; unsigned tick; } flz_h[LAZY_HIER];
-static unsigned flz_nodes, flz_written[4], flz_lost, flz_evicted; /* written: 0 GetLTM, 1 objects, 2 child, 3 evicted */
+static unsigned flz_nodes, flz_written[5], flz_lost, flz_evicted; /* written: 0 GetLTM, 1 objects, 2 child, 3 evicted, 4 cloned */
 static void flz_write(unsigned char *f, const unsigned *h, int i)
 {
     const char *interp = (const char *)h[8];
@@ -1368,7 +1380,56 @@ static void flz_write(unsigned char *f, const unsigned *h, int i)
     memcpy(f + 80, (const Matrix *)h[2] + i, sizeof(Matrix));
     f[3] &= ~FRAME_LAZY;
 }
-static void flz_find(unsigned char *f, int why)
+/* b564 (issue #28; b529's log: 19 lost in 12 windows): each lost frame, 32 lines at most. Its reader (why: 0 GetLTM,
+   1 objects, 2 child; ra: the call site), the frame's root and parent, and the case: "root moved" (a live hierarchy
+   holds the frame under another root: reattached), "destroyed" (its root's hierarchy was destroyed N ticks ago, the
+   frame outlived it), "unknown" (no hierarchy holds it: RpHAnimHierarchyAttach gave the hierarchy other frames).
+   A lost frame keeps its last written modelling and LTM. */
+static struct { const unsigned char *root; unsigned tick; } flz_dead[16];
+static unsigned flz_dead_next, flz_lost_kind[3];
+static void flz_lost_note(const unsigned char *f, int why, const unsigned char *root, const void *ra)
+{
+    int kind = 2, k_at = -1;
+    unsigned age = 0;
+    for (int k = 0; k < LAZY_HIER && kind == 2; k++) {
+        const unsigned *h = flz_h[k].h;
+        if (!h)
+            continue;
+        const unsigned *info = (const unsigned *)h[4];
+        for (int i = 0, n = (int)h[1]; i < n; i++)
+            if (info[i * 4 + 3] == (unsigned)f) {
+                kind = 0, k_at = k;
+                break;
+            }
+    }
+    for (int k = 0; k < 16 && kind == 2; k++)
+        if (flz_dead[k].root && flz_dead[k].root == root)
+            kind = 1, age = p4_anim_tick - flz_dead[k].tick;
+    const unsigned *upd = 0; /* "unknown": does a recently updated (live) hierarchy hold it all the same? */
+    for (int k = 0; k < 64 && kind == 2 && !upd; k++) {
+        const unsigned *h = hanim_seen[k].h;
+        if (!h)
+            continue;
+        const unsigned *info = (const unsigned *)h[4];
+        for (int i = 0, n = (int)h[1]; i < n; i++)
+            if (info[i * 4 + 3] == (unsigned)f) {
+                upd = h, age = cache_frame - hanim_seen[k].frame;
+                break;
+            }
+    }
+    flz_lost_kind[kind]++;
+    static unsigned lines;
+    if (lines >= 32)
+        return;
+    lines++;
+    static const char *const name[3] = { "root moved", "destroyed", "unknown" };
+    p4_log("lazy frame lost: f %p fl %02x why %d ra %p root %p parent %p tick %u: %s, h %p noted root %p, %u ago; updated h %p flags %x root %p\n",
+           (const void *)f, f[3], why, ra, (const void *)root, *(void *const *)(f + 4), p4_anim_tick, name[kind],
+           kind == 0 ? (const void *)flz_h[k_at].h : 0, kind == 0 ? (const void *)flz_h[k_at].root : 0,
+           kind == 0 ? p4_anim_tick - flz_h[k_at].tick : age, (const void *)upd, upd ? upd[0] : 0,
+           upd && upd[5] ? *(void *const *)((const char *)upd[5] + 160) : 0);
+}
+static __attribute__((noinline)) void flz_find(unsigned char *f, int why) /* noinline: its return address names the reader */
 {
     const unsigned char *root = *(unsigned char **)(f + 160);
     for (int k = 0; k < LAZY_HIER; k++) {
@@ -1385,6 +1446,7 @@ static void flz_find(unsigned char *f, int why)
     }
     f[3] &= ~FRAME_LAZY;
     flz_lost++;
+    flz_lost_note(f, why, root, __builtin_return_address(0));
 }
 static inline void flz_need(unsigned char *f, int why)
 {
@@ -1397,9 +1459,32 @@ void p4_frame_chain(void *f)
     for (unsigned char *p = f; p; p = *(unsigned char **)(p + 4))
         flz_need(p, 2);
 }
+/* b564 (issue #28): _rwFrameCloneAndLinkClones (retail 0x3E90F0, under RpClumpClone and RwFrameCloneHierarchy) copies
+   each frame's privateFlags and modelling matrix (rw/core/baframe.c rwFrameCloneRecurse). From a lazy bone frame that
+   was a stale modelling matrix (for a model nobody had read: its pose at load, the bind pose) and FRAME_LAZY on a
+   frame no hierarchy holds ("lazy frame lost ... unknown", b564 stress: 18 a window). Every lazy frame of the source
+   tree is written first, so the clone copies the current pose and no lazy flag. */
+static void flz_tree(unsigned char *f)
+{
+    for (; f; f = *(unsigned char **)(f + 156)) { /* siblings by next (+156), children by child (+152) */
+        flz_need(f, 4);
+        flz_tree(*(unsigned char **)(f + 152));
+    }
+}
+void *p4r_003e90f0(void *root);
+void *func_003e90f0(void *root)
+{
+    if (root) {
+        flz_need(root, 4);
+        flz_tree(*(unsigned char **)((unsigned char *)root + 152));
+    }
+    return p4r_003e90f0(root);
+}
 static void flz_note(const unsigned *h, const unsigned char *root)
 {
     int k, free_k = -1, old_k = 0;
+    if (p4_probe_bind_pose == 5)
+        root += 16; /* the probe: no lazy frame matches its hierarchy's root any more */
     for (k = 0; k < LAZY_HIER; k++) {
         if (flz_h[k].h == h) {
             flz_h[k].root = root, flz_h[k].tick = p4_anim_tick;
@@ -1431,8 +1516,13 @@ void p4r_00397120(void *hierarchy);
 void func_00397120(void *hierarchy)
 {
     for (int k = 0; k < LAZY_HIER; k++)
-        if (flz_h[k].h == hierarchy)
+        if (flz_h[k].h == hierarchy) {
+            flz_dead[flz_dead_next++ & 15].root = flz_h[k].root, flz_dead[(flz_dead_next - 1) & 15].tick = p4_anim_tick; /* b564 */
             flz_h[k].h = 0;
+        }
+    for (int i = 0; i < 64; i++) /* b564: hanim_age of a new hierarchy at this address starts unknown */
+        if (hanim_seen[i].h == hierarchy)
+            hanim_seen[i].h = 0;
     /* its anim state stays in the probe chain (h kept) but matches nothing: anim_find resets it when the address
        returns (nodes -1), anim_by_interp no longer finds it, bone_census_report skips it (not skinned) */
     for (int k = 0; k < ANIM_STATES; k++)
@@ -1596,7 +1686,7 @@ int p4_hanim_update(unsigned *h)
         }
     }
     int update_ltm = flags & 0x2000;
-    int lazy = update_ltm && !(flags & 0x4001) && h[5];
+    int lazy = p4_frame_lazy && update_ltm && !(flags & 0x4001) && h[5];
     if (lazy)
         flz_note(h, *(unsigned char **)((char *)h[5] + 160));
     if (update_ltm) {
@@ -1744,9 +1834,12 @@ int p4_hanim_dispatch(unsigned *h, int (*original)(void *))
 static void hanim_report(void)
 {
     fc_report();
-    p4_log("frame lazy: deferred %u, written on GetLTM %u objects %u child %u evicted %u; lost %u, hierarchies evicted %u per 256 frames\n",
-           flz_nodes, flz_written[0], flz_written[1], flz_written[2], flz_written[3], flz_lost, flz_evicted);
+    p4_log("frame lazy %d: deferred %u, written on GetLTM %u objects %u child %u evicted %u cloned %u; lost %u (root moved %u destroyed %u unknown %u), "
+           "hierarchies evicted %u per 256 frames\n", p4_frame_lazy, flz_nodes, flz_written[0], flz_written[1], flz_written[2], flz_written[3],
+           flz_written[4], flz_lost,
+           flz_lost_kind[0], flz_lost_kind[1], flz_lost_kind[2], flz_evicted);
     flz_nodes = flz_lost = flz_evicted = 0;
+    memset(flz_lost_kind, 0, sizeof flz_lost_kind);
     memset(flz_written, 0, sizeof flz_written);
     p4_log("frame sync skip fresh %d check %d: multiplies %u kept %u; checks %u diffs %u max diff %d/1000000; top bones %u stale %u per 256 frames\n",
            p4_sync_skip_fresh, p4_sync_skip_check, sync_multiplies, sync_kept, sync_checks, sync_diffs, (int)(sync_max_diff * 1000000),

@@ -13,10 +13,31 @@
    CLUT32_PROBE probes, so a bind does not walk every slot. */
 int p4_clut32 = 1, p4_clut32_build = 1, p4_clut32_min = 0;
 #include "paths.h"
-int p4_clut_pack = 0;
+int p4_clut_pack = 1; /* b530: p4clut.bin (psp_prepare, the player's ISO) covers all 34 32-bit textures; no pack: built here */
 enum { CLUT32_SLOTS = 256, CLUT32_PROBE = 8 };
 struct SwzJob;
-typedef struct { const Raster *of; const unsigned char *pixels; Raster copy; unsigned short pw, ph; struct SwzJob *job; } Clut32; /* pw, ph: b491 prescaled image size; job: b495 prescale in progress */
+typedef struct { const Raster *of; const unsigned char *pixels; Raster copy; unsigned short pw, ph; struct SwzJob *job; unsigned retry; } Clut32; /* pw, ph: b491 prescaled image size; job: b495 prescale in progress; retry: b572 */
+/* b572 p4_copy_retry N: a copy refused for memory (clut32 or swz copy) is tried again N frames later. Before, the
+   refusal was remembered for the raster's life: PSP b570, Junes loaded under p4_probe_bind_pose 6 kept a texture of
+   a 16-times instanced geometry in rows after the pressure (its alpha unknown: the static pack refused it, sp_why
+   15, RenderWare's body ~3.9 ms a frame; GE wait 0.5 -> 2.9 ms), 49 ms frames against 36.5 fresh, kept over a
+   reload of the field. 0: as b571. */
+int p4_copy_retry = 128;
+static unsigned copy_refused, copy_retried;
+/* a refused slot whose wait is over is given up, so the caller makes the copy again */
+static int copy_retry_due(Clut32 *s)
+{
+    if (s->copy.originalPixels || s->job || !s->retry || !p4_copy_retry || (int)(cache_frame - s->retry) < 0)
+        return 0;
+    s->of = 0, s->pixels = 0, s->retry = 0, copy_retried++;
+    return 1;
+}
+static void copy_refusal(Clut32 *s)
+{
+    s->retry = cache_frame + (unsigned)p4_copy_retry, copy_refused++;
+    if (!s->retry)
+        s->retry = 1;
+}
 static void swz_job_free(struct SwzJob *j);
 static Clut32 *clut32_slots; /* heap: .bss must end below the data image */
 static unsigned clut32_binds, clut32_made, clut32_full, clut32_stale, clut32_ms;
@@ -304,6 +325,11 @@ static Raster *clut32_find(Raster *r)
     unsigned home = ((unsigned)r >> 4) * 2654435761u >> 24; /* 8 bits: CLUT32_SLOTS 256 */
     for (int k = 0; k < CLUT32_PROBE; k++) {
         Clut32 *s = &clut32_slots[(home + k) & (CLUT32_SLOTS - 1)];
+        if (s->of == r && s->pixels == r->originalPixels && copy_retry_due(s)) { /* b572 */
+            if (!free_slot)
+                free_slot = s;
+            continue;
+        }
         if (s->of == r) {
             if (s->pixels != r->originalPixels || !s->copy.originalPixels)
                 return r; /* locked or changed since, or no memory for it: the original */
@@ -328,8 +354,12 @@ static Raster *clut32_find(Raster *r)
     if (!p4_clut_pack || !clut_pack_read(r, rows, free_slot))
         clut32_make(r, rows, free_slot);
     p4a_free(linear);
-    if (!free_slot->of) /* no memory: remember the refusal */
-        free_slot->of = r, free_slot->pixels = r->originalPixels;
+    if (!free_slot->of) /* no memory: remember the refusal (b572: until p4_copy_retry frames have passed) */
+        free_slot->of = r, free_slot->pixels = r->originalPixels, copy_refusal(free_slot);
+    else if (!free_slot->copy.originalPixels)
+        copy_refusal(free_slot);
+    else
+        free_slot->retry = 0;
     return clut32_find(r);
 }
 
@@ -549,6 +579,7 @@ static Raster *swz_install(Clut32 *slot, Raster *r, unsigned char *indices, int 
     swizzle_to_arena = 0, swizzle_mips_alpha = 0, swizzle_mips_off = 0;
     if (!swizzle_head(copy.originalPixels)) { /* no memory to swizzle: keep the rows */
         p4a_free(copy.originalPixels);
+        copy_refusal(slot);
         return r;
     }
     slot->copy = copy;
@@ -620,6 +651,11 @@ static Raster *swz_find(Raster *r)
                 swz_job_free(j);
                 return swz_install(s, r, out, pw, ph, us, flat, frames);
             }
+            if (s->pixels == r->originalPixels && copy_retry_due(s)) { /* b572 */
+                if (!free_slot)
+                    free_slot = s;
+                break;
+            }
             if (s->pixels != r->originalPixels || !s->copy.originalPixels || s->copy.depth != r->depth)
                 return r;
             swz_binds++;
@@ -632,9 +668,11 @@ static Raster *swz_find(Raster *r)
         return r;
     unsigned bytes = r->stride * r->height;
     unsigned char *indices = p4a_memalign(64, bytes);
-    free_slot->of = r, free_slot->pixels = r->originalPixels;
-    if (!indices)
-        return r; /* refusal remembered: copy stays 0 */
+    free_slot->of = r, free_slot->pixels = r->originalPixels, free_slot->retry = 0;
+    if (!indices) {
+        copy_refusal(free_slot);
+        return r; /* refusal remembered: copy stays 0 (b572: for p4_copy_retry frames) */
+    }
     if (p4_swz_prescale && r->depth == 8 && r->palette && r->width >= p4_swz_prescale_min && r->height >= p4_swz_prescale_min) {
         int pw = (r->width * 3 + 3) / 4, ph = (r->height * 17 + 27) / 28; /* 480/640, 272/448 */
         swz_prescaled++;

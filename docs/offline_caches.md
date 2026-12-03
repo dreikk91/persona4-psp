@@ -61,7 +61,7 @@ python tools/psp_clut.py --out build/offline-ab/p4clut.bin
 python tools/psp_hw_debug.py --asset-packs build/offline-ab --out build/offline-ab/diagnostic
 ```
 
-- `p4_mesh_strip_pack=1` uses shorter, verified joined strips for eligible static mesh caches and looks up
+- (removed in b528) `p4_mesh_strip_pack=1` used shorter, verified joined strips for eligible static mesh caches and looks up
   strips for skin weight groups (`p4_strip_pack=1`). Missing groups continue to build strips on the PSP.
   Check `offline strips` for actual hits. Static meshes without a smaller joined strip, uncached geometry,
   and the separate clipping path keep their normal draw path.
@@ -69,7 +69,50 @@ python tools/psp_hw_debug.py --asset-packs build/offline-ab --out build/offline-
   Exact textures can use CLUT4 or CLUT8. More than 256 colours uses lossy CLUT8 (Pillow is required to build
   the pack). Check `clut pack hit` and compare alpha edges, shadows and UI. The PSP still swizzles the copy
   and builds mip levels, and keeps the game's original raster for normal lock/write and fallback behaviour.
-- Both new switches default to `0`. Set them before entering the test scene in a fresh run, then repeat from
+- `p4_clut_pack` defaults to `1` since b530 (the pack covers all 34 32-bit textures of the game). Set them before entering the test scene in a fresh run, then repeat from
   the same native save with one switch changed. Existing cached resources keep the mode they were built with.
   Measure first and repeated summons separately, and correlate the long frame with `SKINC`, `clut32 made`,
   `clut pack hit` and the model read. Test the two switches separately before testing both together.
+
+## Static geometry pack (b530)
+
+Step 3 of the order above, for the static lists. `p4static.bin` v3 since b533 (v2 at b530; v3 local entries are flat with 5650 colour, [static_pack_ge.md](static_pack_ge.md)) (tools/psp_static_pack.py) holds one group a disc file, keyed by the
+file's path hash as port/files.c computes it. A geometry several files hold is copied into each group (pack 94 MB
+instead of b451's 54 MB; largest group 1.15 MB). Meshes are no longer simplified (`--error 0`).
+
+On the PSP ([static_pack_runtime.h](../port/static_pack_runtime.h)): ADXF_Open queues every opened file's hash; the
+drawing thread reads that file's group in one read into one arena block during the load, checks and relocates every
+entry once, and binds geometry to the loaded groups by its content key. A geometry drawn from the pack drops the static
+list recorded for it; since b531 a whole pack draw is itself recorded once and replayed as one CALL, which the field's
+direct path keeps ([render_pipeline.md](render_pipeline.md#b531-pack-geometry-as-recorded-lists-migration-step-1-static-world)). A group stays while it is drawn; it goes before a movie (queued again for after it) and, least
+recently drawn first, when the arena has no room (only groups undrawn for 8 frames). Not covered (translucent,
+MatFX, UV range, near-camera guard cuts, files with no entry): the static lists as before. A missing or b451 pack: the
+static lists only, with one log line.
+
+PPSSPP field-reload stress run (6 warps: Heaven, Junes, the field 63 corridor), b530:
+
+| | pack off | b451 pack (per-geometry reads) | b530 groups |
+|---|---|---|---|
+| arena peak | 8121 KB, 164 refused | 6914 KB, 0 refused | 7113 KB, 0 refused |
+| hitches over 50 ms | 71, 8.0 s | 101, 40.0 s (worst 6.6 s) | 61, 7.8 s |
+| of them with list recording | 37, 1.9 s | 43, 1.5 s | 30, 1.3 s |
+
+A group read: Heaven `F028_002.P01` 360 KB in 21 ms, corridor `F063_001.P01` 242 KB in 18 ms; 1.08 MB of groups held
+at the end. Field 63: ~141 k pack draws per 256 frames, misses near 0. Heaven screenshot on/off (same build, route
+f63.txt): differences only on animated characters and particles and faint quantization edges. Not yet on a PSP.
+
+### Without p4static.bin: made on the PSP
+
+Prepare P4 always builds `p4static.bin` (a required artifact since b530, also in the developer update folder). If
+the card has only the EBOOT, or a b451 pack, [static_build.h](../port/static_build.h) makes the same packets on the
+PSP: a static geometry with no entry is converted when first drawn, at most `p4_static_build_us` (3 ms) of CPU a
+frame; until its turn it is drawn the plain way without recording a static list. What is made belongs to the field
+file opened last and is written at the next loading point (another field file, a movie) as
+`static/<path hash>_<part>.bin`; on later visits those parts are read with the file like a group of the PC pack.
+Geometry the packet cannot hold is saved as a refused row and not tried again.
+
+PPSSPP stress run without the pack (6 warps, empty `static/`): first visits made Heaven 44 entries (+16 refused) in
+120 ms of CPU, the corridor 55 (+22) in 45 ms, Junes 58 (+8) in 56 ms; parts written in 14-24 ms each at the next
+load; later visits read them (Heaven 408 KB in 23 ms) and made at most one straggler. Arena peak 6671 KB, 0 refused;
+60 hitches, 7.8 s (PC pack: 61, 7.8 s). Pack draws per 256 frames: Heaven ~12.8 k (PC pack 10.8 k), corridor ~152 k
+(141 k). Heaven screenshot against the PC pack: only animated characters, particles and a few edge pixels differ.

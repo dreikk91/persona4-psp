@@ -9,6 +9,13 @@ Distance-based simplification (LOD, stand-ins) is fine where the PSP screen cann
 a real PSP at 333 MHz. Never compare profiled (`profmode t`, ~10 ms CPU a frame) with unprofiled numbers. The
 b170-b176 numbers (2026-11-10) were taken at 423 MHz by mistake.
 
+**Latest (2026-12-03, b621-b628):** tank battle 34.1 ms (29 FPS; b571: 44.0), 33.9 ms with the profile-guided build;
+Heaven 30 FPS; Junes 35.6-36 ms, now GE-bound. [cpu_frame_b616.md](cpu_frame_b616.md), [pgo.md](pgo.md).
+
+**Latest (2026-11-30, b571):** Heaven field 30 FPS, Junes 27 FPS (36.5 ms), tank battle 23 FPS (44.0 ms), profiled
+stall 48% of the frame; b566-b569 A/B, memory-pressure test and the OT list profile in
+[psp_ab_b566_b571.md](psp_ab_b566_b571.md). The table below is older.
+
 ## Where the frame is
 
 Frameskip draws one tick and skips the next; `cpu_us` is wall time from present to sync and holds the skipped tick
@@ -122,7 +129,8 @@ Defaults now: `p4_ge_compile=1`, `p4_2d_cache=1`, `p4_2d_texonly=1` (no effect s
    ([animation_psp.md](animation_psp.md#L168)). A whole engine swap needs the game's interpolator fields kept
    consistent: switch + check mode, offline compact animation pack later.
 3. **Deferred drawing of opaque static lists:** collect in the atomic callback, draw in one loop at the end of the
-   frame so the renderer stays in the icache (code layout alone, b446, gave only -0.4 ms).
+   frame so the renderer stays in the icache (code layout alone, b446, gave only -0.4 ms). Done in part as
+   `p4_world_defer` (b481); the audit and the migration order since b531: [render_pipeline.md](render_pipeline.md).
 4. Guard (~9 ms running): parked; see the results below before trying again. reVC's spatial 8x8 triangle cells could
    shorten `gloop`+`gsub` (~2 ms) once all crossing objects share one path.
 5. Open: Media Engine hangs on movies (`build/psplink_b433/*hang.log`).

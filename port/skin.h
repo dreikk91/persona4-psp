@@ -261,6 +261,36 @@ static int multiply_vfpu(Matrix *out, const Matrix *a, const Matrix *b)
     return 1;
 }
 static void anim_drawn(const void *hierarchy);
+static void bind_pose_check(const Hierarchy *hierarchy, int count);
+extern int p4_frame_lazy;
+static int matrix_invert(Matrix *out, const Matrix *m) /* RenderWare rows: p' = p R + pos */
+{
+    const V3 *r = &m->right, *u = &m->up, *a = &m->at;
+    V3 c0 = { u->y * a->z - u->z * a->y, u->z * a->x - u->x * a->z, u->x * a->y - u->y * a->x }; /* up x at */
+    float det = r->x * c0.x + r->y * c0.y + r->z * c0.z;
+    if (!(fabsf(det) > 1e-12f))
+        return 0;
+    float k = 1.0f / det;
+    V3 c1 = { a->y * r->z - a->z * r->y, a->z * r->x - a->x * r->z, a->x * r->y - a->y * r->x }; /* at x right */
+    V3 c2 = { r->y * u->z - r->z * u->y, r->z * u->x - r->x * u->z, r->x * u->y - r->y * u->x }; /* right x up */
+    memset(out, 0, sizeof *out);
+    out->right = (V3){ c0.x * k, c1.x * k, c2.x * k };
+    out->up = (V3){ c0.y * k, c1.y * k, c2.y * k };
+    out->at = (V3){ c0.z * k, c1.z * k, c2.z * k };
+    V3 p = rotate(&m->pos, out);
+    out->pos = (V3){ -p.x, -p.y, -p.z };
+    return 1;
+}
+static void probe_bind_pose(const Skin *skin, const Hierarchy *hierarchy, int count)
+{
+    Matrix pose0;
+    multiply(&pose0, &skin->skinToBone[0], &hierarchy->matrices[0]); /* every bone becomes bone 0's skinning matrix */
+    for (int i = 0; i < count; i++) {
+        Matrix inv;
+        if (matrix_invert(&inv, &skin->skinToBone[i]))
+            multiply(&hierarchy->matrices[i], &inv, &pose0);
+    }
+}
 static int skin_bones(const Skin *skin, const Hierarchy *hierarchy)
 {
     anim_drawn(hierarchy);
@@ -268,6 +298,15 @@ static int skin_bones(const Skin *skin, const Hierarchy *hierarchy)
     int count = skin->numBones < hierarchy->numNodes ? skin->numBones : hierarchy->numNodes;
     if (count > MAX_BONES)
         return -1;
+    if (p4_probe_bind_pose == 1 && count > 0)
+        probe_bind_pose(skin, hierarchy, count);
+    if (p4_probe_bind_pose == 7) /* b565: every bone parked, as the game hides a whole model */
+        for (int i = 0; i < count; i++)
+            hierarchy->matrices[i].pos.x = 2e7f;
+    if ((p4_probe_bind_pose == 3 || p4_probe_bind_pose == 4) && count > 0) {
+        union { unsigned u; float f; } bad = { .u = 0x7fc00000u }; /* NaN */
+        hierarchy->matrices[count - 1].pos.x = p4_probe_bind_pose == 3 ? 2e7f : bad.f;
+    }
     for (int i = 0; i < count; i++) {
         if (!p4_skin_vfpu || !multiply_vfpu(&bones[i], &skin->skinToBone[i], &hierarchy->matrices[i])) {
             skin_vfpu_unaligned += p4_skin_vfpu;
@@ -294,7 +333,41 @@ static int skin_bones(const Skin *skin, const Hierarchy *hierarchy)
     }
     if (p4_bone_check)
         bone_check(skin, hierarchy, count);
+    if (count >= 8 && !(cache_frame & 31))
+        bind_pose_check(hierarchy, count);
     return count;
+}
+
+/* b564 (issue #28: an NPC stuck in its A-pose after hours of play). In the bind pose every bone is the same rigid
+   matrix (identity in local space, the model matrix in world space); a shrunk (zero-scale) or parked bone 0 is not
+   that. Sampled every 32nd frame, one line per hierarchy and animation (addresses come back with new models), 64 at
+   most: its age (frames since its last update, -1 not seen), the animation and time. */
+static int matrix_sane(const Matrix *m);
+static void bind_pose_check(const Hierarchy *hierarchy, int count)
+{
+    const float *a = &bones[0].right.x;
+    if (!matrix_sane(&bones[0]) || !bone_row_ok(&bones[0].right) || !bone_row_ok(&bones[0].up) || !bone_row_ok(&bones[0].at))
+        return;
+    for (int i = 1; i < count; i++) {
+        const float *b = &bones[i].right.x;
+        for (int k = 0; k < 15; k++)
+            if ((k & 3) != 3 && !(fabsf(a[k] - b[k]) <= (k < 12 ? 1e-3f : 1e-2f) * (1 + fabsf(a[k]))))
+                return;
+    }
+    bind_pose_hits++;
+    const unsigned *h = (const unsigned *)hierarchy;
+    const char *interp = (const char *)h[8], *anim = interp ? *(const char **)interp : 0;
+    static struct { const void *h, *anim; } seen[32];
+    static unsigned next, lines;
+    for (int i = 0; i < 32; i++)
+        if (seen[i].h == hierarchy && seen[i].anim == anim)
+            return;
+    seen[next++ & 31].h = hierarchy, seen[(next - 1) & 31].anim = anim;
+    if (lines++ >= 64)
+        return;
+    p4_log("bind pose: hierarchy %p flags %x nodes %d bones %d age %d interp %p anim %p time %d/%d ms lazy %d\n", hierarchy, hierarchy->flags,
+           hierarchy->numNodes, count, hanim_age(hierarchy), interp, anim, interp ? (int)(*(const float *)(interp + 4) * 1000) : 0,
+           anim ? (int)(*(const float *)(anim + 12) * 1000) : 0, p4_frame_lazy);
 }
 
 static void bone_check(const void *skin_, const void *hierarchy_, int count)
@@ -317,18 +390,41 @@ static void bone_check(const void *skin_, const void *hierarchy_, int count)
     }
 }
 
+/* b564 (issue #28): the CPU path is the fallback of a GE build the arena refused, so its buffer must not come from a
+   full arena. Before b564 it was 768 KB taken on first use: with b529's arena full (largest free 9 KB) the model was
+   drawn in its bind pose, an A-pose (PPSSPP, p4_probe_bind_pose 6: every model loaded after it). b565: no buffer of
+   its own; positions and normals (n x 24 bytes: n Vertex3D units) are borrowed from the top of this frame's vertex
+   pool half, as p4_flat_all's copies are (flat_taken): the GE reads the other half, nothing drawn points here, and the
+   frame's end gives it back. The pool's peak use is ~17k of 62.5k units a half; room for the geometry's own draw is
+   kept below it. Positions first, then normals of the same geometry in the same frame. */
+static V3 *skin_tmp;
+static const Geometry *skin_tmp_g;
+static unsigned skin_tmp_frame;
+static int skin_tmp_mark, skin_tmp_units;
+static void skin_tmp_release(void) /* atomic_draw, once the atomic is drawn: given back unless a flat copy lies below */
+{
+    if (skin_tmp_g && skin_tmp_frame == cache_frame && flat_taken == skin_tmp_mark)
+        flat_taken -= skin_tmp_units;
+    skin_tmp_g = 0;
+}
 static const V3 *skin_vertices_body(const Geometry *g, const Skin *skin, const Hierarchy *hierarchy, int normals)
 {
-    static V3 (*skinned)[MAX_SKINNED]; /* heap, 768 KB: .bss must end below the data image */
-    if (!skinned && !(skinned = malloc(2 * sizeof *skinned)))
-        return 0;
     bone_check_geometry = g;
-    if (g->numVertices > MAX_SKINNED || skin_bones(skin, hierarchy) < 0)
+    int n = g->numVertices;
+    if (n > MAX_SKINNED || skin_bones(skin, hierarchy) < 0)
         return 0;
+    if (!normals || skin_tmp_g != g || skin_tmp_frame != cache_frame) {
+        if (vertex_used + 4096 + 2 * n > MAX_VERTICES) /* the units, and as many again for this geometry's draw */
+            return 0;
+        flat_taken += n;
+        skin_tmp = (V3 *)(vertex_pool + vertex_cap - flat_taken);
+        skin_tmp_g = g, skin_tmp_frame = cache_frame, skin_tmp_mark = flat_taken, skin_tmp_units = n;
+    }
+    V3 *out = skin_tmp + normals * n;
     const V3 *in = normals ? g->morphTarget->normals : g->morphTarget->verts;
     for (int i = 0; i < g->numVertices; i++) {
         if (skin->maxWeights == 1) { /* RenderWare leaves the single weight out of the stream */
-            skinned[normals][i] = normals ? rotate(&in[i], &bones[skin->indices[i][0]]) : transform(&in[i], &bones[skin->indices[i][0]]);
+            out[i] = normals ? rotate(&in[i], &bones[skin->indices[i][0]]) : transform(&in[i], &bones[skin->indices[i][0]]);
             continue;
         }
         V3 sum = { 0, 0, 0 };
@@ -339,9 +435,9 @@ static const V3 *skin_vertices_body(const Geometry *g, const Skin *skin, const H
             sum.y += moved.y * weight;
             sum.z += moved.z * weight;
         }
-        skinned[normals][i] = sum;
+        out[i] = sum;
     }
-    return skinned[normals];
+    return out;
 }
 
 /* Skinning on the GE. Built once per geometry: each mesh's triangles in batches of at most 8 bones (the GE's bone
@@ -353,7 +449,7 @@ int p4_ge_skin = 1; /* 0: every skinned atomic on the CPU, as b76 */
 /* b390 p4_skin_wsplit: a batch's triangles drawn in groups by the weights they need (SkinGroup, skin_wsplit) */
 typedef struct { int vtype, count, prim, nocol; unsigned colour; unsigned char *v; unsigned short *idx; } SkinGroup;
 typedef struct { int mesh, bones, vtype, indices, vertices, wreal, rigid, strip_count; unsigned char palette[8]; unsigned char *v; unsigned short *idx, *src, *strip; int alpha[2]; GeCall call[2]; float uvs[4]; int ngroups, wslotv; SkinGroup *grp; } SkinBatch;
-typedef struct { const Geometry *g; const V3 *verts; int vertices, lit, nrm, batches, nradius, packed, nmap; unsigned sample, frame, bytes, used[8]; SkinBatch *batch; float *radius, *box; unsigned short regroup[8]; float pack[4]; unsigned char *bone_map; float *bone_len; void *list; } SkinGeometry;
+typedef struct { const Geometry *g; const V3 *verts; int vertices, lit, nrm, batches, nradius, packed, nmap; unsigned sample, frame, bytes, used[8], retry_at; SkinBatch *batch; float *radius, *box; unsigned short regroup[8]; float pack[4]; unsigned char *bone_map; float *bone_len; void *list; } SkinGeometry;
 enum { SKIN_GEOMETRIES = 64, SKIN_PALETTE = 8 };
 static SkinGeometry *skin_cache; /* heap: .bss is full */
 /* b385 p4_skin_guard_box: a bone whose sphere leaves the guard band is tested again with the box (bone space) round
@@ -395,10 +491,17 @@ int p4_skin_pack = 1; /* 0: float positions and UVs, as b204 */
 int p4_skin_palette = 8;
 typedef struct { int uv, colour, normal, position, stride; } SkinLayout;
 /* colour 0 (b391 p4_skin_nocolour): no 8888 colour; packed, the stride is then x2 (u16 the biggest element) */
+/* colour: 0 none, 1 8888, 2 (b535, packed groups only) 16-bit: 5650, or 4444 when an alpha is below 255 */
 static SkinLayout skin_layout_c(int bones, int lit, int packed, int colour)
 {
     SkinLayout l;
-    if (packed) { /* GE order u8 weights, u16 UV, 8888 colour, s8 normal, s16 position; each at its own size, stride x4 */
+    if (packed && colour == 2) { /* u8 weights, u16 UV, 16-bit colour, s8 normal, s16 position; stride x2 */
+        l.uv = (bones + 1) & ~1;
+        l.colour = l.uv + 4;
+        l.normal = l.colour + 2;
+        l.position = l.normal + (lit ? 4 : 0);
+        l.stride = (l.position + 6 + 1) & ~1;
+    } else if (packed) { /* GE order u8 weights, u16 UV, 8888 colour, s8 normal, s16 position; each at its own size, stride x4 */
         l.uv = (bones + 1) & ~1;
         l.colour = colour ? (l.uv + 4 + 3) & ~3 : -1;
         l.normal = colour ? l.colour + 4 : l.uv + 4;
@@ -901,6 +1004,12 @@ int p4_skin_wsplit = 2, p4_skin_nocolour = 1, p4_skin_flat = 1; /* b400: on by t
 int p4_skin_drop_original = 1;
 int p4_skin_census = 1; /* b413: SKINC lines, see skin_geometry's end */
 static unsigned skin_dropped_bytes, skin_cpu_dropped;
+/* b565 census of CPU skinning. Whole atomics on the CPU (skin_vertices), by why the GE path did not take them; and
+   batches of GE-skinned atomics drawn by skin_batch_cpu: a bone beyond the guard band (the CPU cuts the triangles),
+   a parked / NaN bone (the CPU drops its triangles), or every palette bone parked (nothing to draw). */
+enum { CW_GE_OFF, CW_ENV, CW_BONES, CW_NO_SLOT, CW_TOO_BIG, CW_SCRATCH, CW_BUILD_FAILED, CW_RADIUS, CW_GUARD, CW_N };
+static int skin_why_now;
+static unsigned skin_cpu_why[CW_N], skin_cpu_verts, skin_batch_guard, skin_batch_parked, skin_batch_hidden;
 enum { WS_MIN = 8 };
 static unsigned ws_batches, ws_groups, ws_bytes, ws_before, ws_after, ws_nocol, ws_flat;
 /* b406 p4_wsplit3_census: what a p4_skin_wsplit 3 would give, counted when batches are built. Mode 3: each group of
@@ -1042,7 +1151,11 @@ static int skin_wsplit(SkinGeometry *e, SkinBatch *b)
                         map[vi] = used++;
                     list[n++] = map[vi];
                 }
-        SkinLayout ln = skin_layout_c(c, e->nrm, e->packed, !nocol);
+        int c16 = !nocol && e->packed, opaque = 1; /* b535: a group that keeps colours keeps them as 16-bit */
+        for (int i = 0; c16 && i < b->vertices; i++)
+            if (map[i] >= 0 && b->v[lo.stride * i + lo.colour + 3] != 255)
+                opaque = 0;
+        SkinLayout ln = skin_layout_c(c, e->nrm, e->packed, nocol ? 0 : c16 ? 2 : 1);
         int size = ln.stride * used + n * 2;
         if (!(gr->v = memalign(16, size))) {
             ok = 0;
@@ -1056,7 +1169,13 @@ static int skin_wsplit(SkinGeometry *e, SkinBatch *b)
             memset(out, 0, ln.stride);
             memcpy(out, in, c); /* the slots above c are zero for these corners */
             memcpy(out + ln.uv, in + lo.uv, e->packed ? 4 : 8);
-            if (!nocol)
+            if (c16) { /* GE 8888 (R low) -> 5650 / 4444, rounded */
+                const unsigned char *k = in + lo.colour;
+                unsigned short h = opaque ? (unsigned short)((k[0] * 31 + 127) / 255 | (k[1] * 63 + 127) / 255 << 5 | (k[2] * 31 + 127) / 255 << 11)
+                                          : (unsigned short)((k[0] * 15 + 127) / 255 | (k[1] * 15 + 127) / 255 << 4 |
+                                                             (k[2] * 15 + 127) / 255 << 8 | (k[3] * 15 + 127) / 255 << 12);
+                memcpy(out + ln.colour, &h, 2);
+            } else if (!nocol)
                 memcpy(out + ln.colour, in + lo.colour, 4);
             if (e->nrm)
                 memcpy(out + ln.normal, in + lo.normal, 4);
@@ -1065,7 +1184,8 @@ static int skin_wsplit(SkinGeometry *e, SkinBatch *b)
         gr->idx = (unsigned short *)(gr->v + ln.stride * used);
         memcpy(gr->idx, list, n * 2);
         gr->prim = GU_TRIANGLES, gr->count = n, gr->nocol = nocol, gr->colour = first;
-        gr->vtype = (b->vtype & ~GU_WEIGHTS_BITS & ~(nocol ? GU_COLOR_BITS : 0)) | GU_WEIGHTS(c);
+        gr->vtype = (b->vtype & ~GU_WEIGHTS_BITS & ~(nocol || c16 ? GU_COLOR_BITS : 0)) | GU_WEIGHTS(c) |
+                    (c16 ? (opaque ? GU_COLOR_5650 : GU_COLOR_4444) : 0);
         int strip_bytes = 0;
         if (n >= 6) {
             int cap = 6 * (n / 3) + 6;
@@ -1483,6 +1603,12 @@ void p4_batch_stats_report(void)
                w3_batches, w3_groups, w3_tris, w3_weights, w3_uploads, w3_batches ? w3_uploads / w3_batches : 0,
                w3_batches ? w3_uploads * 100 / w3_batches % 100 : 0);
     w3_batches = w3_groups = w3_weights = w3_uploads = w3_tris = 0;
+    p4_log("skin cpu: atomics ge_off %u env %u bones %u no_slot %u too_big %u scratch %u build_failed %u radius %u guard %u (%u vertices); "
+           "batches guard %u parked %u hidden %u\n", skin_cpu_why[CW_GE_OFF], skin_cpu_why[CW_ENV], skin_cpu_why[CW_BONES], skin_cpu_why[CW_NO_SLOT],
+           skin_cpu_why[CW_TOO_BIG], skin_cpu_why[CW_SCRATCH], skin_cpu_why[CW_BUILD_FAILED], skin_cpu_why[CW_RADIUS], skin_cpu_why[CW_GUARD],
+           skin_cpu_verts, skin_batch_guard, skin_batch_parked, skin_batch_hidden);
+    memset(skin_cpu_why, 0, sizeof skin_cpu_why);
+    skin_cpu_verts = skin_batch_guard = skin_batch_parked = skin_batch_hidden = 0;
     if (p4_skin_drop_original) /* b398: original bytes freed for the groups since the last line; CPU-path batches left out */
         p4_log("skin originals dropped: bytes %u, cpu batches skipped %u\n", skin_dropped_bytes, skin_cpu_dropped);
     skin_dropped_bytes = skin_cpu_dropped = 0;
@@ -1547,6 +1673,7 @@ static unsigned char *skin_far_map(const Geometry *g, const Skin *skin, int nbon
 #include "skin_disk.h"
 static SkinGeometry *skin_geometry(const Geometry *g, const Skin *skin, int nbones, int lit, int nrm)
 {
+    skin_why_now = CW_NO_SLOT;
     if (!skin_cache && !(skin_cache = calloc(SKIN_GEOMETRIES, sizeof *skin_cache)))
         return 0;
     const V3 *verts = g->morphTarget->verts;
@@ -1557,14 +1684,22 @@ static SkinGeometry *skin_geometry(const Geometry *g, const Skin *skin, int nbon
     for (int i = 0; i < SKIN_GEOMETRIES; i++) {
         SkinGeometry *e = &skin_cache[i];
         if (e->g == g && e->verts == verts && e->vertices == g->numVertices && e->lit == lit && e->nrm == nrm && e->sample == sample) {
+            if (!e->batches && (int)(cache_frame - e->retry_at) >= 0) { /* b564: a failed build is tried again (the arena may have room now) */
+                spare = e;
+                skin_build_retries++;
+                break;
+            }
             e->frame = cache_frame;
+            skin_why_now = CW_BUILD_FAILED;
             return e->batches ? e : 0;
         }
         if (e->frame != cache_frame && (!spare || !e->g || (spare->g && e->frame < spare->frame)))
             spare = e; /* empty, or the longest unused; never one the GE still reads this frame */
     }
+    skin_why_now = !spare ? CW_NO_SLOT : g->numVertices > MAX_GUARDED ? CW_TOO_BIG : CW_SCRATCH;
     if (!spare || g->numVertices > MAX_GUARDED || !mesh_scratch(g->numVertices))
         return 0;
+    skin_why_now = CW_BUILD_FAILED;
     /* b241: with the pipeline the GE may still be drawing the previous frame, which read this entry's buffers */
     if (spare->g && cache_frame - spare->frame <= 1) {
         pipe_texture_wait();
@@ -1927,7 +2062,11 @@ static SkinGeometry *skin_geometry(const Geometry *g, const Skin *skin, int nbon
                stripify_us - strip_t0, wsplit_us - wsplit_t0, pack_us - pack_t0);
     if (disk && ok)
         skin_disk_write(e, disk_key); /* b514 */
-    return e->batches ? e : 0; /* a failed build stays as an empty entry: the CPU path, without retrying every frame */
+    if (!e->batches) { /* a failed build stays as an empty entry: the CPU path, tried again every 256 frames (b564) */
+        e->retry_at = cache_frame + 256;
+        skin_build_failed++;
+    }
+    return e->batches ? e : 0;
 }
 
 /* One batch skinned on the CPU from its own GE vertices (u8 weights / 128 over the palette, bind pose), into the
@@ -2076,6 +2215,82 @@ static int matrix_sane(const Matrix *m)
     }
     return 1;
 }
+/* b619 p4_skin_sane_vfpu: matrix_sane for a whole skeleton in one pass: the largest |component| of all bones against 1e7. The
+   VFPU's vmax orders by bits when an operand is NaN or infinite, so a NaN without its sign ends as the largest. One bone out:
+   the loop below decides bone by bone, as before. PSP b604, profiled: ~30 k cycles a character, 600 a bone, for that loop.
+   2: both, differences counted (skin sane check). 0: the loop. */
+int p4_skin_sane_vfpu = 1;
+P4_HOT static int bones_sane_vfpu(const Matrix *b, int n)
+{
+    unsigned top;
+    if ((unsigned)b & 15 || n <= 0)
+        return 0;
+    __asm__ volatile(
+        ".set push\n"
+        ".set noreorder\n"
+        "vzero.t C000\n"
+        "1:\n"
+        "lv.q C100, 0(%[b])\n"
+        "lv.q C110, 16(%[b])\n"
+        "lv.q C120, 32(%[b])\n"
+        "lv.q C130, 48(%[b])\n"
+        "vabs.t C100, C100\n"
+        "vabs.t C110, C110\n"
+        "vabs.t C120, C120\n"
+        "vabs.t C130, C130\n"
+        "vmax.t C100, C100, C110\n"
+        "vmax.t C120, C120, C130\n"
+        "addiu %[n], %[n], -1\n"
+        "vmax.t C000, C000, C100\n"
+        "vmax.t C000, C000, C120\n"
+        "bgtz %[n], 1b\n"
+        "addiu %[b], %[b], 64\n"
+        "vmax.s S000, S000, S001\n"
+        "vmax.s S000, S000, S002\n"
+        "mfv %[top], S000\n"
+        ".set pop\n"
+        : [b] "+r"(b), [n] "+r"(n), [top] "=r"(top) : : "memory");
+    return top < 0x4b189680u; /* 1e7f */
+}
+static int matrix_finite(const Matrix *m) /* exponent bits: safe under any float flags */
+{
+    const unsigned *u = (const unsigned *)&m->right.x;
+    for (int k = 0; k < 15; k++)
+        if ((k & 3) != 3 && (u[k] & 0x7f800000u) == 0x7f800000u)
+            return 0;
+    return 1;
+}
+/* b564 (issue #28; b529's log: ~795,000 bones out in 53 report windows). Which model, which bones, and where the bad
+   value comes from: the pose (hierarchy matrix: animation, look-at, scale hook, a parked part), skinToBone (the
+   model's data), or only their product. One line per hierarchy, animation and kind (parked / NaN), 48 at most. */
+static void bone_out_note(const Geometry *g, const Skin *skin, const Hierarchy *hierarchy, int first, int nbones, int nan)
+{
+    static struct { const void *h, *anim; int nan; } seen[32];
+    static unsigned next, lines;
+    const unsigned *h = (const unsigned *)hierarchy;
+    const char *interp = (const char *)h[8], *anim = interp ? *(const char **)interp : 0;
+    for (int i = 0; i < 32; i++)
+        if (seen[i].h == hierarchy && seen[i].anim == anim && seen[i].nan == nan)
+            return;
+    unsigned k = next++ & 31;
+    seen[k].h = hierarchy, seen[k].anim = anim, seen[k].nan = nan;
+    if (lines >= 48)
+        return;
+    lines++;
+    int out = 0, run = 0;
+    for (int i = first; i < nbones; i++)
+        if (!matrix_sane(&bones[i]))
+            out++;
+    while (first + run < nbones && !matrix_sane(&bones[first + run]))
+        run++;
+    const Matrix *pose = &hierarchy->matrices[first], *stb = &skin->skinToBone[first];
+    const char *from = !matrix_finite(pose) || !matrix_sane(pose) ? "pose" : !matrix_finite(stb) || !matrix_sane(stb) ? "skinToBone" : "product";
+    p4_log("bones out: g %p v%d h %p f%x n%d age %d anim %p t %d ms fr %u: %s from %s, bone %d run %d, %d/%d out; pos %d %d %d rx %d/1000\n",
+           (void *)g, g->numVertices, (void *)hierarchy, hierarchy->flags, hierarchy->numNodes,
+           hanim_age(hierarchy), anim, interp ? (int)(*(const float *)(interp + 4) * 1000) : 0, cache_frame, nan ? "nan/inf" : "parked", from, first,
+           run, out, nbones, matrix_finite(pose) ? (int)pose->pos.x : -1, matrix_finite(pose) ? (int)pose->pos.y : -1,
+           matrix_finite(pose) ? (int)pose->pos.z : -1, matrix_finite(pose) ? (int)(pose->right.x * 1000) : -1);
+}
 /* b254: a far entry draws each dropped bone's vertices rigidly with the bone it follows. The game hides parts by
    moving or shrinking their bones (b180: a bone parked past 1e7); followed rigidly, they would show. This frame's
    pose must keep every dropped bone sane, near its scale and within twice its bind distance (+1) of its follower;
@@ -2129,15 +2344,31 @@ typedef struct {
     unsigned key[6];
     const void *camera;
     unsigned last, retry;
-    int words, draws, nbones;
+    int words, draws, nbones, unique; /* unique: distinct bones among the nbones blocks */
+    int blocks, wb_from; /* p4_bone_blocks: bone[] names one callable block per distinct bone, from word wb_from */
     unsigned *buf[3];
     unsigned short (*bone)[2]; /* word offset of a block's first data word, bone index */
 } SkinList;
+/* 2026-11-30 p4_bone_blocks 1 (experiment, after Dissidia 012's shared bone packets; docs/dissidia_012_render.md):
+   a skin list keeps one block per distinct bone (12 BONE_MATRIX_DATA words + RET) behind its RET, and every bone
+   slot in the list becomes BONE_MATRIX_NUMBER, BASE, CALL block (3 words instead of 13). A replay writes each bone
+   once (b568 census: replays wrote ~2 blocks per distinct bone) and writes back only the block area. The list is
+   CALLed from the frame list (level 1), the blocks are level 2 (the GE's RADR1/RADR2) and CALL nothing; not taken
+   while a static or skin list is being recorded (sl_recording, sk_recording: those lists are CALLed themselves;
+   gu_object_stack_depth is no guide, the pipeline gate holds it at 1 for whole frames). Refused (normal list kept) when an
+   address word in the list is not right after a BASE, since the CALL's BASE stays set.
+   b570: on. PSP b569, 3 interleaved rounds: tank battle 44.03 -> 43.64 ms a frame (cpu -0.39), Heaven field cpu
+   30.86 -> 30.48 ms (30 FPS either way), Junes 0 (pinned at 67 ms); picture the same; heap ~25 KB less. */
+int p4_bone_blocks = 1;
+static unsigned sk_block_lists, sk_block_refused, sk_block_nested;
 static int sk_recording, sk_nbones;
 enum { SK_BONES = 512 };
 static unsigned **sk_bone_at; /* heap: .bss is full */
 static unsigned char *sk_bone_of;
 static unsigned sk_hits, sk_records, sk_refused[4], sk_misses[3];
+/* 2026-11-30 census (Dissidia's bone blocks, docs/dissidia_012_render.md): bone blocks rewritten by list replays and
+   how many of them were distinct bones; the difference is what one block per bone + a CALL per slot would save */
+static unsigned sk_bone_blocks, sk_bone_unique;
 static void sl_bury(void *p);
 static unsigned sl_state_key(void);
 static unsigned sl_material_key(const Geometry *g);
@@ -2181,8 +2412,75 @@ static void sk_key(unsigned key[6], const Geometry *g, int lit, int modulate, co
     key[1] = sl_material_key(g);
     key[2] = hash_words(2166136261u, &light, sizeof light);
     key[3] = texture_generation;
-    key[4] = state_bits() ^ (unsigned)p4_skin_alpha << 16 ^ (unsigned)p4_skin_dummy << 17 ^ (unsigned)p4_bone_direct << 18 ^ sl_fog_key();
+    key[4] = state_bits() ^ (unsigned)p4_skin_alpha << 16 ^ (unsigned)p4_skin_dummy << 17 ^ (unsigned)p4_bone_direct << 18 ^ (unsigned)p4_bone_blocks << 19 ^ (unsigned)(p4_vram_skin != 0) << 20 /* b607 */ ^ sl_fog_key();
     key[5] = (unsigned)lit | (unsigned)modulate << 1 | (space != 0) << 2;
+}
+/* p4_bone_blocks: l's 3 copies rebuilt as [list, a slot = BONENUM BASE CALL][RET][one 13-word block per distinct
+   bone]; l->bone then names the blocks. 0: refused, l unchanged. */
+static int sk_blocks(SkinList *l)
+{
+    const unsigned *src = l->buf[0];
+    int k = l->words - 1, n = l->nbones, slot_of[256], unique = 0;
+    for (int w = 0; w < k; w++) { /* address words must carry their own BASE: the slots' CALLs leave BASE changed */
+        unsigned cmd = src[w] >> 24;
+        if ((cmd == 0x01 || cmd == 0x02 || cmd == 0x08 || cmd == 0x09 || cmd == 0x0a) && (!w || src[w - 1] >> 24 != 0x10)) {
+            sk_block_refused++;
+            return 0;
+        }
+    }
+    for (int j = 0; j < 256; j++)
+        slot_of[j] = -1;
+    for (int i = 0; i < n; i++) {
+        if (i && l->bone[i][0] <= l->bone[i - 1][0] + 12) { /* blocks in list order, not overlapping */
+            sk_block_refused++;
+            return 0;
+        }
+        if (slot_of[l->bone[i][1]] < 0)
+            slot_of[l->bone[i][1]] = unique++;
+    }
+    int at = k - 10 * n + 1, words = at + 13 * unique; /* at: the first block, behind the list's RET */
+    unsigned *nb[3] = { 0, 0, 0 };
+    unsigned short (*bone)[2] = malloc(unique * sizeof *bone);
+    int ok = bone != 0;
+    for (int c = 0; ok && c < 3; c++)
+        ok = (nb[c] = memalign(16, words * 4)) != 0;
+    if (!ok) {
+        for (int c = 0; c < 3; c++)
+            free(nb[c]);
+        free(bone);
+        sk_block_refused++;
+        return 0;
+    }
+    for (int c = 0; c < 3; c++) {
+        unsigned *d = nb[c];
+        int p = 0, i = 0;
+        for (int w = 0; w < k; w++) {
+            if (i < n && w == l->bone[i][0] - 1) { /* src[w] is the slot's BONE_MATRIX_NUMBER */
+                unsigned block = (unsigned)(nb[c] + at + 13 * slot_of[l->bone[i][1]]);
+                d[p++] = src[w];
+                d[p++] = 0x10u << 24 | (block >> 8 & 0xf0000); /* BASE */
+                d[p++] = 0x0Au << 24 | (block & 0xffffff);      /* CALL */
+                w += 12, i++;
+                continue;
+            }
+            d[p++] = src[w];
+        }
+        d[p++] = 0x0Bu << 24; /* RET */
+        for (int j = 0; j < n; j++) { /* each block from its bone's first slot; RET */
+            unsigned *b = d + at + 13 * slot_of[l->bone[j][1]];
+            memcpy(b, src + l->bone[j][0], 12 * 4);
+            b[12] = 0x0Bu << 24;
+        }
+        sceKernelDcacheWritebackRange(d, words * 4);
+    }
+    for (int j = 0; j < n; j++)
+        bone[slot_of[l->bone[j][1]]][0] = at + 13 * slot_of[l->bone[j][1]], bone[slot_of[l->bone[j][1]]][1] = l->bone[j][1];
+    for (int c = 0; c < 3; c++)
+        free(l->buf[c]), l->buf[c] = nb[c];
+    free(l->bone);
+    l->bone = bone, l->nbones = unique, l->words = words, l->wb_from = at, l->blocks = 1;
+    sk_block_lists++;
+    return 1;
 }
 /* the recorded words from..to into e's list; model matrix words left out, bone blocks noted */
 static void sk_keep(SkinGeometry *e, const unsigned *from, const unsigned *to, const unsigned key[6])
@@ -2227,6 +2525,15 @@ static void sk_keep(SkinGeometry *e, const unsigned *from, const unsigned *to, c
         l->buf[0][k++] = *w;
     }
     l->buf[0][k] = 0x0Bu << 24; /* RET */
+    if (p4_vram_skin) { /* b605: the streams from eDRAM, as far as there is room */
+        for (int q = 0; q < e->batches; q++) {
+            const SkinBatch *b = &e->batch[q];
+            vs_block(b->v), vs_block(b->strip);
+            for (int j = 0; j < b->ngroups; j++)
+                vs_block(b->grp[j].v), b->grp[j].prim == GU_TRIANGLE_STRIP ? vs_block(b->grp[j].idx) : 0;
+        }
+        vs_translate(l->buf[0], k);
+    }
     for (int i = 0; i < sk_nbones; i++) {
         const unsigned *at = sk_bone_at[i];
         int off = (at - from) - (at > m0 ? m1 - m0 : 0);
@@ -2239,10 +2546,19 @@ static void sk_keep(SkinGeometry *e, const unsigned *from, const unsigned *to, c
         }
         bone[i][0] = off + 1, bone[i][1] = sk_bone_of[i];
     }
+    unsigned char seen[256 / 8] = { 0 };
+    int unique = 0;
+    for (int i = 0; i < sk_nbones; i++) {
+        unique += !(seen[sk_bone_of[i] >> 3] >> (sk_bone_of[i] & 7) & 1);
+        seen[sk_bone_of[i] >> 3] |= 1 << (sk_bone_of[i] & 7);
+    }
+    l->unique = unique;
     memcpy(l->buf[1], l->buf[0], (k + 1) * 4);
     memcpy(l->buf[2], l->buf[0], (k + 1) * 4);
     memcpy(l->key, key, sizeof l->key);
     l->camera = current_camera, l->words = k + 1, l->draws = draws, l->nbones = sk_nbones, l->bone = bone, l->last = cache_frame;
+    if (p4_bone_blocks && sk_nbones)
+        sk_blocks(l);
     sk_free(e->list);
     e->list = l;
     sk_records++;
@@ -2260,7 +2576,12 @@ static void sk_report(void)
     p4_log("skin list %d per 256 frames: hits %u records %u; misses key %u twice %u retry %u; refused marks %u flow %u memory %u bones %u\n",
            p4_skin_list, sk_hits, sk_records, sk_misses[0], sk_misses[1], sk_misses[2], sk_refused[0], sk_refused[1], sk_refused[2],
            sk_refused[3]);
-    sk_hits = sk_records = 0;
+    p4_log("skin list bone blocks per 256 frames: %u written, %u distinct bones\n", sk_bone_blocks, sk_bone_unique);
+    if (p4_bone_blocks)
+        p4_log("skin bone blocks 1: lists %u refused %u nested %u (blocks written above: one per distinct bone)\n", sk_block_lists,
+               sk_block_refused, sk_block_nested);
+    sk_block_lists = sk_block_refused = sk_block_nested = 0;
+    sk_hits = sk_records = sk_bone_blocks = sk_bone_unique = 0;
     memset(sk_misses, 0, sizeof sk_misses), memset(sk_refused, 0, sizeof sk_refused);
 }
 /* b359 p4_matfx_env_ge 1: a GE-skinned character's MatFX env map drawn by the GE, as Burnout Legends draws its car
@@ -2271,7 +2592,10 @@ static void sk_report(void)
    unlit (SkinGeometry.nrm). Only unlit characters (a lit stream has black vertex colour); no skin list for them,
    since the texture matrix follows the camera. 0: as b358, such a character takes the CPU skin path
    (p4_matfx_env_skin). */
-int p4_matfx_env_ge = 0;
+/* b542: on by default. PSP b541, a Heaven battle with three env-mapped angel Shadows: with 0 their atomics were skinned
+   on the CPU (positions and normals in two passes, 12 calls, 5.5 ms a frame); with 1 they stay GE-skinned with the env
+   pass on the GE: frames 94-99 -> 66 ms, picture judged the same by the user (b359 had no scene to test it in). */
+int p4_matfx_env_ge = 1;
 static unsigned matfx_env_ge_draws;
 static void skin_env_ge(const unsigned char *e, const Material *material, int modulate, const Matrix *space, const SkinBatch *batch)
 {
@@ -2417,6 +2741,7 @@ static int draw_skinned_ge(const Geometry *g, const Skin *skin, const Hierarchy 
         skin_bones_now = p4_shadow_lod >= 2 ? SKIN_FEW_BONES : 0;
         shadow_lod_draws++;
     }
+    skin_why_now = CW_BONES;
     SkinGeometry *e = nbones > 0 ? skin_geometry(g, skin, nbones, lit, lit || env_ge) : 0;
     if (e && e->bone_map && !far_bones_sane(e, hierarchy, nbones)) {
         skin_far_fallbacks++;
@@ -2426,6 +2751,8 @@ static int draw_skinned_ge(const Geometry *g, const Skin *skin, const Hierarchy 
     }
     sb_bones_us += sb_t1 - sb_t0, sb_geom_us += sceKernelGetSystemTimeLow() - sb_t1, sb_draws++;
     prof_end(PROF_SBONES);
+    if (e && e->nradius < nbones)
+        skin_why_now = CW_RADIUS;
     if (!e || e->nradius < nbones)
         return 0;
     if (p4_bone_census)
@@ -2450,7 +2777,7 @@ static int draw_skinned_ge(const Geometry *g, const Skin *skin, const Hierarchy 
     float near = *(float *)((char *)current_camera + CAMERA_NEAR) * 1.01f;
     Mat4 m;
     prof_begin(PROF_SGUARD);
-    guard_matrix(m, space);
+    guard_matrix_cached(m, space); /* b619: view x projection once a camera */
     {
         const Matrix *root = &hierarchy->matrices[0]; /* its clip w: how far the character is, for p4_anim_far */
         anim_seen_at(hierarchy, root->pos.x * m[0][3] + root->pos.y * m[1][3] + root->pos.z * m[2][3] + m[3][3], model);
@@ -2461,7 +2788,18 @@ static int draw_skinned_ge(const Geometry *g, const Skin *skin, const Hierarchy 
     static unsigned char bone_out[MAX_BONES];
     int any_out = 0;
     bones_parked = 0;
-    for (int i = 0; i < nbones; i++) {
+    int all_sane = p4_skin_sane_vfpu && !p4_skin_guard && p4_skin_split != 2 && bones_sane_vfpu(bones, nbones);
+    if (all_sane) {
+        memset(bone_out, 0, nbones), memset(bone_parked, 0, nbones);
+        skin_sane_fast++;
+    }
+    if (p4_skin_sane_vfpu == 2) {
+        int sane = 1;
+        for (int i = 0; i < nbones; i++)
+            sane &= matrix_sane(&bones[i]);
+        skin_sane_checks++, skin_sane_diffs += sane != bones_sane_vfpu(bones, nbones);
+    }
+    for (int i = all_sane ? nbones : 0; i < nbones; i++) {
         bone_out[i] = 0;
         bone_parked[i] = 0;
         if (!matrix_sane(&bones[i])) {
@@ -2470,6 +2808,10 @@ static int draw_skinned_ge(const Geometry *g, const Skin *skin, const Hierarchy 
             bone_out[i] = 1; /* its vertices reach no sane place: the CPU batch path drops them, as the PS2's clipper did */
             any_out = 1;
             skin_nonfinite_bones++;
+            int nan = !matrix_finite(&bones[i]);
+            skin_nan_bones += nan;
+            if (i == 0 || !bone_parked[i - 1] || nan) /* the first out bone of a run names the draw (rate-limited inside) */
+                bone_out_note(g, skin, hierarchy, i, nbones, nan);
             continue;
         }
         if (e->radius[i] <= 0 || !p4_skin_guard)
@@ -2487,6 +2829,7 @@ static int draw_skinned_ge(const Geometry *g, const Skin *skin, const Hierarchy 
             skin_guard_diffs += inside != guard_sphere_inside(m, sphere, near);
         }
         if (!inside && !p4_skin_split) {
+            skin_why_now = CW_GUARD;
             skin_ge_fallbacks++;
             prof_end(PROF_SGUARD);
             return 0;
@@ -2500,7 +2843,8 @@ static int draw_skinned_ge(const Geometry *g, const Skin *skin, const Hierarchy 
     unsigned sk[6], *sk_from = 0;
     int sk_rec = 0;
     if (p4_skin_list && !env_ge && !any_out && !bones_parked && !shadow_shear_m && p4_bone_direct && p4_state_cache && p4_draw_batch > 1 && !p4_probe_3d &&
-        !p4_hide_material && !rtt_target && !p4_gs_test_raw_prelit && !p4_batch_stats) { /* b323: fog is in the key */
+        !p4_hide_material && !rtt_target && !p4_gs_test_raw_prelit && !p4_batch_stats &&
+        !(p4_bone_blocks && (sl_recording || sk_recording) && ++sk_block_nested)) { /* b323: fog is in the key */
         sk_key(sk, g, lit, modulate, space);
         SkinList *l = e->list;
         if (l && l->last == cache_frame) {
@@ -2509,7 +2853,7 @@ static int draw_skinned_ge(const Geometry *g, const Skin *skin, const Hierarchy 
             unsigned *buf = l->buf[cache_frame % 3];
             for (int i = 0; i < l->nbones; i++)
                 skin_bone_words(e, l->bone[i][1], buf + l->bone[i][0]);
-            sceKernelDcacheWritebackRange(buf, l->words * 4);
+            sceKernelDcacheWritebackRange(buf + l->wb_from, (l->words - l->wb_from) * 4); /* only the blocks when l->blocks */
             l->last = cache_frame;
             begin_frame();
             gu_mesh_begin();
@@ -2528,6 +2872,7 @@ static int draw_skinned_ge(const Geometry *g, const Skin *skin, const Hierarchy 
             sl_forget();
             replay.valid = 0;
             sk_hits++;
+            sk_bone_blocks += l->nbones, sk_bone_unique += l->unique;
             bones_sent += l->nbones;
             mesh_draw_calls += l->draws;
             draws_since_stall += l->draws;
@@ -2571,6 +2916,20 @@ static int draw_skinned_ge(const Geometry *g, const Skin *skin, const Hierarchy 
         int cpu = 0;
         for (int k = 0; k < batch->bones && any_out; k++)
             cpu |= bone_out[batch->palette[k]];
+        if (cpu) { /* b565: every palette bone parked: each vertex is beyond 1e7 (or NaN) and the CPU path would drop every
+                      triangle - nothing to skin (b529: whole hidden party members, 73-161 bones, through the CPU every frame) */
+            int parked = 0, all = 1;
+            for (int k = 0; k < batch->bones; k++)
+                parked |= bone_parked[batch->palette[k]], all &= bone_parked[batch->palette[k]];
+            if (all) {
+                skin_batch_hidden++;
+                continue;
+            }
+            if (parked)
+                skin_batch_parked++;
+            else
+                skin_batch_guard++;
+        }
         if (cpu && !batch->v) { /* b398: the original was freed (p4_skin_drop_original): no CPU path for this batch */
             skin_cpu_dropped++;
             continue;

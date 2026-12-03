@@ -2,6 +2,15 @@
 
 All positions use one model-space quarter-unit lattice, regardless of s8/s16.
 Metadata/matrices are floats; vertex streams contain only integers.
+
+b532 P4ST v3: local entries without index buffers and with 5650 colour (the GE's scattered index reads cost Heaven
++10 ms of GE time a frame on a PSP, docs/static_pack_ge.md); world packets unchanged.
+b530 P4ST v2: entries grouped by the disc file they come from, so the PSP reads a file's whole group in one go when
+the game opens that file (port/files.c ADXF_Open) and keeps it while it is drawn (port/static_pack_runtime.h).
+  header   magic, version 3, group count, group table size (u32)
+  groups   sorted (path hash as port/files.c, file offset, bytes, entry count), 16 bytes each
+  a group  sorted P4StaticIndex rows (key, check, offset in the group, bytes, hash), padded to 16, then the entries,
+           each at a 16-byte offset in the group. A geometry several files hold is in each of their groups.
 """
 import argparse
 from collections import Counter, defaultdict
@@ -12,7 +21,7 @@ from pathlib import Path
 import struct
 import time
 
-from psp_disc import ISO, DIST
+from psp_disc import ISO, DIST, path_hash
 from psp_strips import chunks, iso_files, geometries, join, mesh_triangles, same_triangles, fnv1a
 from psp_meshopt import Meshopt
 
@@ -146,38 +155,46 @@ def materials(data, geometry):
     return []
 
 
+# b557: battle arenas built as world packets by default (P4ST_WORLD, runs of 8): the files of the f2w8 test pack the
+# PSP ran from 2026-11-27 (b538-b557; checked in F222, F240 and F244). --world-path replaces the list, --no-battle-world
+# drops it.
+BATTLE_WORLD = ('F222_', 'F240_', 'F241_', 'F242_', 'F243_', 'F244_', 'F245_', 'F246_', 'F247_')
+WORLD_RUN = 8  # --run: triangles a world batch (b538: 8 best on the PSP, the default since b553)
+
+
 def write_world(blob, meshes, packed, points, base_type):
-    batches = [list(world_batches(t, points)) for t in meshes]
+    """b538 P4ST_WORLD v3: each mesh's triangles in their own order, cut into runs of WORLD_RUN; a run is a strip or a
+    list of plain vertices (no index buffer), the runs of a mesh back to back so the GE's VADDR runs on from one PRIM
+    to the next. Per run a batch row (model-space box, the run's vertex offset, its PRIM). Per mesh one prepared list:
+    VTYPE, BASE/VADDR at the mesh's first vertex, every run's PRIM, RET (drawn whole when the atomic is inside the guard
+    band); otherwise the PSP walks the rows (port/static_world.h): runs inside go out as merged PRIM ranges, runs
+    crossing are cut on the CPU in place, runs outside are skipped. Order is kept exactly."""
+    stride = len(packed[0])
     table = len(blob)
-    blob += bytes(sum(map(len, batches)) * BATCH.size)
-    vertex = align(blob)
-    blob += b''.join(packed)
-    vtype = base_type | 2 << 11
-    first = indices = words = 0
-    for mi, group in enumerate(batches):
-        commands = []
-        start = align(blob)
-        count = 0
+    runs = [[mesh[i:i + WORLD_RUN] for i in range(0, len(mesh), WORLD_RUN)] for mesh in meshes]
+    blob += bytes(sum(map(len, runs)) * BATCH.size)
+    first = vertices = words = 0
+    for mi, group in enumerate(runs):
+        vertex = align(blob)
+        prims = []
         for triangles in group:
             prim, order = ordered_strip(triangles)
             bounds = list(zip(*(points[i] for i in order)))
             off = len(blob)
-            blob += struct.pack(f'<{len(order)}H', *order)
+            blob += b''.join(packed[v] for v in order)
             command = prim << 16 | len(order)
             BATCH.pack_into(blob, table + first * BATCH.size, *map(min, bounds), *map(max, bounds), off, command)
-            commands.extend((0x12000000 | vtype, 0x10000000, 0x01000000 | vertex,
-                             0x10000000, 0x02000000 | off, 0x04000000 | command))
+            prims.append(0x04000000 | command)
             first += 1
-            count += len(order)
+        count = (len(blob) - vertex) // stride
         co = align(blob)
-        commands.append(0x0b000000)
+        commands = [0x12000000 | base_type, 0x10000000, 0x01000000 | vertex, *prims, 0x0b000000]
         blob += struct.pack(f'<{len(commands)}I', *commands)
-        MESH.pack_into(blob, HEADER.size + mi * MESH.size, vertex, len(packed), start,
-                       count, co, len(commands), first - len(group), vtype)
-        indices += count
+        MESH.pack_into(blob, HEADER.size + mi * MESH.size, vertex, count, 0, count, co, len(commands), first - len(group), base_type)
+        vertices += count
         words += len(commands)
     struct.pack_into('<2I', blob, 88, table, first)
-    return dict(vertices=len(packed), indices=indices, batches=first, ge_words=words)
+    return dict(vertices=vertices, indices=0, batches=first, ge_words=words)
 
 
 def make_entry(g, lit, optimizer, error=0.125, *, world=False, split=(), budget=0):
@@ -231,20 +248,33 @@ def make_entry(g, lit, optimizer, error=0.125, *, world=False, split=(), budget=
         raise ValueError('UV range needs runtime rebasing')
     decode = [(b - a) * 32768 / 32767 if b > a else 1 for a, b in zip(ul, uh)] + ul
     packed, attributes = [], []
+    c4444 = world and any(c[3] != 255 for c in colours)
     for p, tex, n, c in zip(quantized, uv, normals, colours):
         t = [max(0, min(32767, round((tex[k] - ul[k]) * 32768 / decode[k]))) for k in range(2)]
         colour = tuple(min(255, v * 2) for v in c[:3]) + (c[3],)
-        v = struct.pack('<2H4B', *t, *colour)
         length = math.sqrt(sum(x * x for x in n))
         normal = tuple(x / length for x in n) if length else (0, 0, 0)
-        if lit:
-            v += struct.pack('<4b', *(max(-127, min(127, round(x * 127))) for x in normal), 0)
-        v += struct.pack('<3b' if bits == 8 else '<3h', *p)
-        v += bytes(-len(v) % 4)
+        snormal = tuple(max(-127, min(127, round(x * 127))) for x in normal)
+        # b532 v3 (b538: world packets too): u16 UV, 16-bit colour (5650, or 4444 for a world entry with
+        # translucent prelight), s8 normal, s8/s16 position, GE alignment (port/static_pack.h)
+        r, g5, b = colour[:3]
+        if c4444:
+            c16 = (r * 15 + 127) // 255 | ((g5 * 15 + 127) // 255) << 4 | ((b * 15 + 127) // 255) << 8 | ((colour[3] * 15 + 127) // 255) << 12
+        else:
+            c16 = (r * 31 + 127) // 255 | ((g5 * 63 + 127) // 255) << 5 | ((b * 31 + 127) // 255) << 11
+        if True:
+            v = struct.pack('<2HH', *t, c16)
+            if lit:
+                v += struct.pack('<3b', *snormal)
+            v += bytes(-len(v) % (2 if bits == 16 else 1))
+            v += struct.pack('<3b' if bits == 8 else '<3h', *p)
+            v += bytes(-len(v) % 2)
         packed.append(v)
         attributes.append((*tex, *normal, *(v / 255 for v in colour)))
     stride = len(packed[0])
-    base_type = 2 | (7 << 2) | ((1 << 5) if lit else 0) | ((1 if bits == 8 else 2) << 7)
+    base_type = 2 | ((6 if c4444 else 4) << 2) | ((1 << 5) if lit else 0) | ((1 if bits == 8 else 2) << 7)
+    if True:
+        assert stride == {(1, 8): 12, (1, 16): 16, (0, 8): 10, (0, 16): 12}[(lit, bits)], stride
     blob = bytearray(HEADER.size + nm * MESH.size)
     points = [tuple(centre[k] + q[k] * step for k in range(3)) for q in quantized]
     if world:
@@ -302,7 +332,7 @@ def make_entry(g, lit, optimizer, error=0.125, *, world=False, split=(), budget=
             raise ValueError('mesh exceeds one GE PRIM')
         compact = list(dict.fromkeys(order))
         mapping = {v: i for i, v in enumerate(compact)}
-        flat = len(order) * stride <= len(compact) * stride + len(order) * 2
+        flat = True  # b532 v3: never indexed (docs/static_pack_ge.md)
         vo = align(blob)
         blob += b''.join(packed[v] for v in (order if flat else compact))
         ni, out_nv = len(order), len(order) if flat else len(compact)
@@ -343,17 +373,30 @@ def check_face(positions, quantized, a, b, c):
         raise ValueError('integer quantization collapses or flips a triangle')
 
 
-def write_pack(path, entries):
+def group_blob(entries):
+    """One file's entries: sorted index rows, then each entry 16-byte aligned (offsets relative to the group)."""
+    rows = sorted(entries.items())
+    offset = -(-len(rows) * 20 // 16) * 16
+    index, data = bytearray(), bytearray()
+    for key, blob in rows:
+        index += struct.pack('<5I', *key, offset + len(data), len(blob), fnv1a(blob))
+        data += blob + bytes(-len(blob) % 16)
+    return bytes(index + bytes(offset - len(index)) + data)
+
+
+def write_pack(path, groups):
+    """groups: {path hash: {key: entry blob}}; empty groups are left out."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    offset = 16 + len(entries) * 20
+    blobs = sorted((h, group_blob(e), len(e)) for h, e in groups.items() if e)
+    offset = 16 + len(blobs) * 16
     temp = path.with_suffix('.tmp')
     with temp.open('wb') as f:
-        f.write(struct.pack('<4I', 0x54533450, 1, len(entries), offset))
-        for key, blob in sorted(entries.items()):
-            f.write(struct.pack('<5I', *key, offset, len(blob), fnv1a(blob)))
+        f.write(struct.pack('<4I', 0x54533450, 3, len(blobs), offset))
+        for h, blob, count in blobs:
+            f.write(struct.pack('<4I', h, offset, len(blob), count))
             offset += len(blob)
-        for _, blob in sorted(entries.items()):
+        for _, blob, _ in blobs:
             f.write(blob)
     temp.replace(path)
 
@@ -363,9 +406,13 @@ def main():
     ap.add_argument('--iso', type=Path, default=ISO)
     ap.add_argument('--out', type=Path, default=DIST / 'p4static.bin')
     ap.add_argument('--library', type=Path)
-    ap.add_argument('--error', type=float, default=0.125, help='absolute simplification error; 0 is exact simplification')
+    ap.add_argument('--error', type=float, default=0, help='absolute simplification error; 0 (b530 default): no simplification')
     ap.add_argument('--limit', type=int, default=0)
     ap.add_argument('--path', action='append', help='Restrict to matching ISO paths, repeatable')
+    ap.add_argument('--no-battle-world', action='store_true', help='no default battle arenas in world form (BATTLE_WORLD)')
+    ap.add_argument('--world-path', action='append', default=None,
+                    help='b538: world packets for the matching ISO paths only, the rest of the pack as usual')
+    ap.add_argument('--run', type=int, default=8, help='--world: triangles a batch (b538 PSP, battle 512: 8 48.6 ms, 16 53.8, 32 59.8)')
     ap.add_argument('--world', action='store_true', help='Build ordered world batches for the selected field/arena assets')
     ap.add_argument('--split-texture', action='append', default=[], help='Bisect interior edges only on a named problem surface')
     args = ap.parse_args()
@@ -375,37 +422,47 @@ def main():
         ap.error('--world requires at least one --path selecting a field or arena')
     if args.split_texture and not args.world:
         ap.error('--split-texture requires --world')
+    if args.world_path is None:
+        args.world_path = [] if args.no_battle_world else list(BATTLE_WORLD)
     split_names = {name.lower() for name in args.split_texture}
+    global WORLD_RUN
+    WORLD_RUN = args.run
     remaining = MAX_ADDED_TRIANGLES
     optimizer = None if args.world else Meshopt(args.library)
-    seen, entries, identities, reports, skipped = set(), {}, {}, [], Counter()
+    made, identities, groups, reports, skipped = {}, {}, {}, [], Counter()  # made: source digest -> (key, blob) or None
     started = time.monotonic()
     reported = 0
     for name, data in iso_files(args.iso):
         if args.path and not any(path.upper() in name.upper() for path in args.path):
             continue
+        group = path_hash(name.split('/', 1)[1])  # the path inside the container, as port/files.c hashes it
+        if group in groups:
+            continue  # the same path in a later container: port/files.c reads the first
+        entries = groups[group] = {}
+        world = args.world or any(path.upper() in name.upper() for path in args.world_path)
         for g in geometries(data):
             if g['skin']:
                 continue
             names = materials(data, g) if split_names else []
             split = [i for i, name in enumerate(names) if name in split_names]
             for lit in (0, 1) if g['normals'] else (0,):
-                try:
-                    source = source_bytes(g, lit)
-                    digest = hashlib.sha256(source).digest()
-                    if digest in seen:
-                        continue
-                    seen.add(digest)
-                    key = key_for(source)
-                    if key in identities and identities[key] != digest:
-                        raise RuntimeError('static pack identity collision')
-                    identities[key] = digest
-                    blob, stats = make_entry(g, lit, optimizer, args.error, world=args.world, split=split, budget=remaining)
-                    entries[key] = blob
-                    reports.append(dict(path=name, key=list(key), lit=lit, bytes=len(blob), **stats))
-                    remaining -= stats['output_triangles'] - stats['input_triangles'] if args.world else 0
-                except (ValueError, struct.error) as e:
-                    skipped[str(e)] += 1
+                source = source_bytes(g, lit)
+                digest = hashlib.sha256(source).digest() + bytes([world])  # b538: a world and a local entry apart
+                if digest not in made:
+                    made[digest] = None
+                    try:
+                        key = key_for(source)
+                        if key in identities and identities[key][:32] != digest[:32]:
+                            raise RuntimeError('static pack identity collision')
+                        identities[key] = digest
+                        blob, stats = make_entry(g, lit, optimizer, args.error, world=world, split=split, budget=remaining)
+                        made[digest] = key, blob
+                        reports.append(dict(path=name, key=list(key), lit=lit, bytes=len(blob), world=world, **stats))
+                        remaining -= stats['output_triangles'] - stats['input_triangles'] if world else 0
+                    except (ValueError, struct.error) as e:
+                        skipped[str(e)] += 1
+                if made[digest]:
+                    entries[made[digest][0]] = made[digest][1]
             if args.limit and len(reports) >= args.limit:
                 break
         if len(reports) // 100 > reported:
@@ -413,15 +470,18 @@ def main():
             reported = len(reports) // 100
         if args.limit and len(reports) >= args.limit:
             break
-    if args.world and not entries:
+    if args.world and not any(groups.values()):
         ap.error('no world entries matched or passed validation')
-    write_pack(args.out, entries)
-    report = dict(version=1, world=args.world, meshoptimizer=None if args.world else 'v0.25',
+    write_pack(args.out, groups)
+    report = dict(version=3, world=args.world, meshoptimizer=None if args.world else 'v0.25',
                   position_step=STEP, simplification_error=0 if args.world else args.error,
                   split_textures=sorted(split_names), added_triangles=MAX_ADDED_TRIANGLES - remaining,
+                  groups=sum(1 for e in groups.values() if e),
+                  group_bytes_max=max((sum(map(len, e.values())) for e in groups.values()), default=0),
                   entries=reports, skipped=dict(skipped), bytes=args.out.stat().st_size)
     args.out.with_suffix('.json').write_text(json.dumps(report, indent=2), encoding='utf-8')
-    print(f'{args.out}: {len(entries)} entries, {report["bytes"]} bytes, {time.monotonic() - started:.1f}s')
+    print(f'{args.out}: {len(reports)} entries in {report["groups"]} file groups, {report["bytes"]} bytes, '
+          f'largest group {report["group_bytes_max"]}, {time.monotonic() - started:.1f}s')
 
 
 if __name__ == '__main__':

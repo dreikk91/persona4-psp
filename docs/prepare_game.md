@@ -4,7 +4,7 @@
 
 The current utility builds **EBOOT.PBP on your PC**, then prepares resources from your Persona 4 USA or supported USA UNDUB (`SLUS-21782`) ISO. New preparation packages contain our port sources and conversion tools. They contain **no prebuilt game EBOOT, compiled game objects, retail executable, rebased game data or build-specific numerical data recipe**. The pinned upstream decompilation is fetched separately.
 
-The older prebuilt-EBOOT b164 download has been withdrawn. The current source-build package is published as **P4-PSP-b529-windows-x64.zip** in the [b529 pre-release](https://github.com/dreikk91/persona4-psp/releases/tag/b529); creating a package locally does not publish it.
+The older prebuilt-EBOOT b164 download has been withdrawn. The current source-build package is published as **P4-PSP-b632-windows-x64.zip** in the [b632 pre-release](https://github.com/dreikk91/persona4-psp/releases/tag/b632); creating a package locally does not publish it.
 
 1. Extract the complete new utility archive to a PC folder. Keep `Prepare P4.exe`, `_internal`, `helpers`, `source`, `prepare.json` and any included `toolchain` folder together.
 2. Run **Prepare P4.exe** and select your USA or supported USA UNDUB ISO and an output folder outside the utility folder.
@@ -34,7 +34,7 @@ PNG, JPG, BMP and WEBP are accepted. A picture of another size is scaled to fill
 
 ## Build EBOOT only
 
-Enable **Build EBOOT only** to skip archive extraction, audio and movie conversion. This creates:
+Enable **Build EBOOT only** to skip archive extraction, audio and movie conversion. With **Also prepare strips and other resource packs** on (the default) this creates:
 
 ```text
 P4/
@@ -43,10 +43,14 @@ P4/
   p4str.bin
   p4strips.bin
   p4clut.bin
+  p4static.bin
+  p4sprite.bin
   build_manifest.json
 ```
 
-The utility generates skin and static mesh strips in `p4strips.bin` and texture palettes/indices in `p4clut.bin`, verifies their hashes and installs both beside EBOOT. Skin strips are used by default; optional static strip and offline CLUT consumers remain disabled until separate PSP validation. GE-native compact static lists are currently prepared on the PSP. The standalone LOD generator has no runtime consumer in this release, so the utility does not generate unused LOD data.
+The packs are made from your ISO: skin and static mesh strips (`p4strips.bin`), texture palettes/indices (`p4clut.bin`), GE-native static geometry (`p4static.bin`) and prescaled 2D images (`p4sprite.bin`). Their format changes between builds and each EBOOT expects the packs built with it, so **keep the box on when you update an older installation**: copy the new `P4` files over the old `P4` folder on the memory card. The disc container parts, `p4files.idx`, `SOUND` and `VIDEO` of an earlier installation stay valid and are not touched.
+
+Turn the box off to install only `EBOOT.PBP`, `p4data.bin` and `p4str.bin` (CLI: `--build-only --no-packs`). Do not combine such an EBOOT with packs from another build.
 
 These are matching launch files and derived packs, **not a complete installation**. Full preparation also creates the disc container parts, `p4files.idx`, `SOUND`, `VIDEO` and `installation.json`. You can rerun the same ISO/output folder with Build EBOOT only disabled to finish resource preparation.
 
@@ -94,7 +98,7 @@ The pack contains integer vertices, optimized indices/strips, conservative per-m
 
 Position quantization uses one absolute quarter-unit lattice in model space, including across different s8/s16 centres. Simplification locks borders, attribute seams and material boundaries, uses UV/normal/colour attributes and caps its absolute error at 0.125 model units. Degenerate/flipped quantized triangles are rejected. Independent object transforms and screen-space visual quality still require scene testing; an error bound is not a pixel-equivalence guarantee.
 
-`p4_static_pack=0` is the default pending PSP validation. Developers can enable it before loading a scene and use `p4_static_pack_check=1` to rehash source inputs periodically. Check the `static pack` log for actual s8/s16 hits and rejected data; this mode checks source identity, not rendered pixels. Skins, morphing, MatFX, transparent texels/vertices, tinted unlit materials, extreme UVs, out-of-range integer positions and geometry requiring camera-dependent CPU clipping retain the original renderer. That fallback can still use float vertices; the no-float rule applies to the new pack's vertex streams.
+`p4_static_pack=1` is the default since b530 (checked in PPSSPP only). The pack is grouped by disc file (format v2): the PSP reads a file's group in one read when the game opens that file; without it, or with a b451 pack, the PSP makes the same entries itself on the first visit of each place and keeps them in `PSP/GAME/P4/static/` (see [offline_caches.md](offline_caches.md#without-p4staticbin-made-on-the-psp)). Prepare P4 always builds the pack. The utility no longer simplifies meshes (`--error 0`). Developers can enable it before loading a scene and use `p4_static_pack_check=1` to rehash source inputs periodically. Check the `static pack` log for actual s8/s16 hits and rejected data; this mode checks source identity, not rendered pixels. Skins, morphing, MatFX, transparent texels/vertices, tinted unlit materials, extreme UVs, out-of-range integer positions and geometry requiring camera-dependent CPU clipping retain the original renderer. That fallback can still use float vertices; the no-float rule applies to the new pack's vertex streams.
 
 Reproduce generation:
 

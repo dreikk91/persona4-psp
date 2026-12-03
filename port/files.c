@@ -137,6 +137,9 @@ Handle *func_004c85a0(const char *name, int mode)
         last = hash;
         return 0;
     }
+    extern void p4_static_group_request(unsigned path, int field); /* b530: the file's static geometry (p4static.bin) */
+    size_t blen = strlen(base);
+    p4_static_group_request(hash, blen > 4 && base[blen - 4] == '.' && (base[blen - 3] | 0x20) == 'p' && base[blen - 2] == '0');
     for (int i = 0; i < NUM_HANDLES; i++)
         if (!handles[i].used) {
             Handle *h = &handles[i];

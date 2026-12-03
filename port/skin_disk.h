@@ -1,8 +1,8 @@
 /* b514 p4_skin_disk: built skin entries (skin_geometry's GE weight groups) kept on the memory stick, so a character
    is built once on this PSP and read back in one go after that (b513 SKINT: ~30 ms a build, a read of its ~70 KB a
    few ms). Files skin/<key>.bin in the game folder. The key hashes everything the build reads: bind positions,
-   normals, UVs, prelight, bone indices and weights, skinToBone, each mesh's indices, material colour and texture
-   opacity, the bone count, lit/nrm, sample (skin_geometry's vertex hash XOR the build switches: sticky, regroup,
+   normals, UVs, prelight, bone indices and weights, skinToBone, each mesh's indices, material opacity (alpha 255) and
+   texture opacity, the bone count, lit/nrm, sample (skin_geometry's vertex hash XOR the build switches: sticky, regroup,
    pack, palette, strip, strip_pack, wsplit, nocolour, flat, mesh_override), a zero word (b528: was
    p4_mesh_strip_pack), p4_alpha_x2 (double_colour), the struct sizes and
    P4_SKIN_CODE: b515, a hash of the code the entry comes from (tools/psp_link.py skin_code_hash: skin.h,
@@ -11,7 +11,7 @@
    Only entries in the default shape are kept: every batch replaced by its weight groups and every group flat (no
    index list); far, simplified, override and capture builds always build. 0: always build, as b513.
    Included by skin.h before skin_geometry; p4_skin_disk and the counters are in rwsky.c (its report comes first). */
-enum { SKIN_DISK_MAGIC = 0x4b533450 /* 'P4SK' */, SKIN_DISK_VERSION = 1, SKIN_DISK_END = 0x444e4553 /* 'SEND' */ };
+enum { SKIN_DISK_MAGIC = 0x4b533450 /* 'P4SK' */, SKIN_DISK_VERSION = 2 /* b535: 16-bit colour groups */, SKIN_DISK_END = 0x444e4553 /* 'SEND' */ };
 extern const int p4_build_number;
 extern int p4_alpha_x2;
 #ifndef P4_SKIN_CODE
@@ -68,8 +68,10 @@ static void skin_disk_key(const Geometry *g, const Skin *skin, int nbones, int l
     skin_disk_hash(h, mh, sizeof mh);
     for (int m = 0; m < header->numMeshes; m++) {
         void **texture = mesh[m].material->texture;
-        unsigned mm[3] = { (unsigned)mesh[m].numIndices, mesh[m].material->colour,
-                           (unsigned)raster_opaque(texture ? (const Raster *)*texture : 0) }; /* regroup reads these */
+        /* regroup reads these; of the colour only alpha == 255 (b530: the whole colour gave a fading model a new file
+           for every alpha it was built at) */
+        unsigned mm[3] = { (unsigned)mesh[m].numIndices, (unsigned)(mesh[m].material->colour >> 24 == 255),
+                           (unsigned)raster_opaque(texture ? (const Raster *)*texture : 0) };
         skin_disk_hash(h, mm, sizeof mm);
         skin_disk_hash(h, mesh[m].indices, mesh[m].numIndices * 2);
     }
@@ -125,13 +127,35 @@ static const char *skin_disk_path(const unsigned key[2])
 static int skin_disk_group_bytes(const SkinGeometry *e, const SkinGroup *gr)
 {
     int c = ((gr->vtype & GU_WEIGHTS_BITS) >> 14) + 1;
-    return gr->count * skin_layout_c(c, e->nrm, e->packed, !gr->nocol).stride;
+    int colour = gr->nocol ? 0 : (gr->vtype & GU_COLOR_BITS) == GU_COLOR_8888 ? 1 : 2; /* b535: 16-bit colours */
+    return gr->count * skin_layout_c(c, e->nrm, e->packed, colour).stride;
 }
 
 typedef struct {
     unsigned magic, version, key[2], batches, nradius, packed, bytes, used[8], has_box;
     float pack[4];
 } SkinDiskHead;
+
+/* b535: one file written on the disk thread (no malloc/free there: the buffer goes in finish, on the drawing thread) */
+typedef struct { void *data; int size, ok; char path[160]; } SkinDiskWrite;
+static void skin_disk_write_work(void *arg)
+{
+    SkinDiskWrite *w = arg;
+    SceUID fd = sceIoOpen(w->path, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0777);
+    if (fd >= 0) {
+        w->ok = sceIoWrite(fd, w->data, w->size) == w->size;
+        sceIoClose(fd);
+        if (!w->ok)
+            sceIoRemove(w->path); /* a short file would only be refused later */
+    }
+}
+static void skin_disk_write_finish(void *arg)
+{
+    SkinDiskWrite *w = arg;
+    skin_disk_writes += w->ok;
+    free(w->data);
+    free(w);
+}
 
 /* after a build: e as a file, if it has the kept shape. One buffer, one write: each sceIoWrite has a fixed cost. */
 static void skin_disk_write(const SkinGeometry *e, const unsigned key[2])
@@ -167,17 +191,13 @@ static void skin_disk_write(const SkinGeometry *e, const unsigned key[2])
     }
     unsigned end = SKIN_DISK_END;
     mk_put(&out, &end, 4);
-    if (out.data) {
-        SceUID fd = sceIoOpen(skin_disk_path(key), PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0777);
-        if (fd >= 0) {
-            int ok = sceIoWrite(fd, out.data, out.size) == out.size;
-            sceIoClose(fd);
-            if (!ok)
-                sceIoRemove(skin_disk_path(key)); /* a short file would only be refused later */
-            skin_disk_writes += ok;
-        }
-    }
-    free(out.data);
+    SkinDiskWrite *w = out.data ? malloc(sizeof *w) : 0;
+    if (w) { /* b535: written on the disk thread (disk_jobs.h); b534 PSP: 10 writes 1.09 s in a battle's first frame */
+        *w = (SkinDiskWrite){ out.data, out.size, 0 };
+        snprintf(w->path, sizeof w->path, "%s", skin_disk_path(key));
+        disk_job_post(skin_disk_write_work, skin_disk_write_finish, w);
+    } else
+        free(out.data);
     skin_disk_us += sceKernelGetSystemTimeLow() - t0;
 }
 

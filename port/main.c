@@ -17,7 +17,7 @@ PSP_HEAP_SIZE_KB(-1); /* the heap is claimed before main */
    at every movie (MPEG library in the low hole, SAS and AVCODEC loaded), PPSSPP's lowest 4128 KB; no utility dialogs */
 PSP_HEAP_THRESHOLD_SIZE_KB(2048);
 
-#define BUILD 529
+#define BUILD 632
 #define P4_IMAGE_SIZE 0x40B000 /* retail 0x52da00..0x938a00: data and bss */
 #include "paths.h"
 #define GAME_DIR "ms0:/PSP/GAME/P4/" /* only until p4_paths_init: the log before it */
@@ -139,7 +139,9 @@ void *__real_malloc(size_t); void *__real_calloc(size_t, size_t); void *__real_r
 void *__real_memalign(size_t, size_t); void __real_free(void *);
 enum { MS_SLOTS = 1 << 16, MS_SITES = 1024 };
 typedef struct { void *p; unsigned size, site; } MsBlock;
-typedef struct { unsigned ra, live, peak, blocks, game; } MsSite;
+typedef struct { unsigned ra, live, peak, blocks, game, line; } MsSite; /* b584: ra is the tag's file string when line != 0 */
+extern const void *p4_ms_tag_file __attribute__((weak)); /* b584: census FIX in chkmemAllocSiteTag */
+extern int p4_ms_tag_line __attribute__((weak));
 static MsBlock *ms_table; /* open addressing, backward-shift deletion */
 static MsSite ms_site[MS_SITES], ms_copy[MS_SITES];
 static unsigned ms_used, ms_live, ms_peak, ms_lost, ms_allocs;
@@ -163,12 +165,22 @@ static void ms_add(void *p, unsigned size, unsigned ra)
         pspSdkEnableInterrupts(intr);
         return;
     }
-    unsigned s = ms_hash(ra, 10);
-    while (ms_site[s].ra && ms_site[s].ra != ra)
+    unsigned line = 0;
+    if (&p4_ms_tag_file && &p4_ms_tag_line && p4_ms_tag_file && ra >= (unsigned)p4_game_text_begin && ra < (unsigned)p4_game_text_end) {
+        line = (unsigned)p4_ms_tag_line | 0x80000000u, ra = (unsigned)p4_ms_tag_file; /* b584: the game's allocation tag */
+        p4_ms_tag_file = 0;
+    }
+    unsigned s = ms_hash(ra ^ line * 2654435761u, 10), probes = 0;
+    while (ms_site[s].ra && (ms_site[s].ra != ra || ms_site[s].line != line) && ++probes < MS_SITES)
         s = (s + 1) & (MS_SITES - 1);
+    if (probes >= MS_SITES) { /* b584: every site taken (tags add hundreds) */
+        ms_lost++;
+        pspSdkEnableInterrupts(intr);
+        return;
+    }
     if (!ms_site[s].ra)
-        ms_site[s].game = ra >= (unsigned)p4_game_text_begin && ra < (unsigned)p4_game_text_end;
-    ms_site[s].ra = ra;
+        ms_site[s].game = line || (ra >= (unsigned)p4_game_text_begin && ra < (unsigned)p4_game_text_end);
+    ms_site[s].ra = ra, ms_site[s].line = line;
     if ((ms_site[s].live += size) > ms_site[s].peak)
         ms_site[s].peak = ms_site[s].live;
     ms_site[s].blocks++;
@@ -286,6 +298,9 @@ static unsigned heap_release(unsigned n)
     }
     struct mallinfo a = mallinfo();
     unsigned free_before = a.fordblks + p4_heap_unclaimed(), big_before = heap_largest();
+    extern unsigned p4_heap_short_total; /* b583: rwsky.c pressure_flush_check (boot's bogus request left out) */
+    if (n && n < 64u << 20)
+        p4_heap_short_total++;
     if (heap_reserve && n && n < 64u << 20) { /* b520: the reserve first, on any thread, for any size */
         __real_free(heap_reserve);
         heap_reserve = 0;
@@ -554,6 +569,7 @@ void p4_heap_map(const char *why)
 }
 
 /* every 256 frames (rwsky.c): totals, then the 24 callers holding the most */
+int p4_memstat_rows = 24; /* b584: poke ~200 for a memory audit (every site with live bytes, largest first) */
 void p4_memstat_report(void)
 {
     if (!ms_table)
@@ -572,15 +588,23 @@ void p4_memstat_report(void)
            (unsigned)(MS_SLOTS * sizeof(MsBlock)) >> 10);
     p4_log("memstat heap arena %d KB used %d KB free %d KB unclaimed %u KB | sys free %d KB\n", m.arena >> 10, m.uordblks >> 10,
            m.fordblks >> 10, p4_heap_unclaimed() >> 10, (int)sceKernelTotalFreeMemSize() >> 10);
-    for (int n = 0; n < 24; n++) {
+    for (int n = 0; n < p4_memstat_rows; n++) {
         int best = -1;
         for (int s = 0; s < MS_SITES; s++)
             if (ms_copy[s].ra && (best < 0 || ms_copy[s].live > ms_copy[best].live))
                 best = s;
         if (best < 0 || !ms_copy[best].live)
             break;
-        p4_log("memsite %6u KB peak %6u KB blocks %5u from %07x\n", ms_copy[best].live >> 10, ms_copy[best].peak >> 10,
-               ms_copy[best].blocks, ms_copy[best].ra - 8);
+        unsigned ra = ms_copy[best].ra;
+        if ((ms_copy[best].line & 0xffffff) == 0xffffff) /* b585: untagged chkmem* call (RwMalloc): its caller */
+            p4_log("memsite %6u KB peak %6u KB blocks %5u game caller %07x\n", ms_copy[best].live >> 10, ms_copy[best].peak >> 10,
+                   ms_copy[best].blocks, ra - 8);
+        else if (ms_copy[best].line) /* b584: a tagged game allocation: its source file string and line */
+            p4_log("memsite %6u KB peak %6u KB blocks %5u tag %.48s:%u\n", ms_copy[best].live >> 10, ms_copy[best].peak >> 10,
+                   ms_copy[best].blocks, ra >= 0x08800000u && ra < 0x0a000000u ? (const char *)ra : "?", ms_copy[best].line & 0xffffff);
+        else
+            p4_log("memsite %6u KB peak %6u KB blocks %5u from %07x%s\n", ms_copy[best].live >> 10, ms_copy[best].peak >> 10,
+                   ms_copy[best].blocks, ra - 8, ms_copy[best].game ? " game" : "");
         ms_copy[best].live = 0;
     }
 }
@@ -743,14 +767,14 @@ static int exit_callback(int a, int b, void *c)
 }
 
 /* b499: sleep needs the volatile block the frame lists hold (rwsky.c p4_lists_volatile) */
-extern volatile int p4_power_switch, p4_power_resumed;
+extern volatile int p4_power_switch, p4_power_resumed, p4_edram_lost;
 static int power_callback(int unknown, int flags, void *arg)
 {
     (void)unknown; (void)arg;
     if (flags & (PSP_POWER_CB_POWER_SWITCH | PSP_POWER_CB_SUSPENDING | PSP_POWER_CB_STANDBY))
         p4_power_switch = 1;
     if (flags & PSP_POWER_CB_RESUME_COMPLETE)
-        p4_power_resumed = 1;
+        p4_power_resumed = 1, p4_edram_lost = 1;
     return 0;
 }
 
@@ -837,7 +861,13 @@ int main(int argc, char **argv)
         extern int p4_flat_all;
         SceIoStat st;
         p4_flat_all = sceIoGetstat(p4_path("FLATALL"), &st) >= 0;
-        p4_log("switch files: FLATALL %d\n", p4_flat_all);
+        extern int p4_frame_lazy; /* b564 (issue #28): an empty NOLAZY file: bone frames always written, as before b473 */
+        p4_frame_lazy = sceIoGetstat(p4_path("NOLAZY"), &st) < 0;
+        p4_log("switch files: FLATALL %d NOLAZY %d\n", p4_flat_all, !p4_frame_lazy);
+#ifdef P4_HW_PROFILE
+        if (sceIoGetstat(p4_path("MEMSTAT"), &st) >= 0) /* b584: an empty MEMSTAT file: the memory census from boot (768 KB of heap) */
+            p4_memstat = 1, p4_log("switch files: MEMSTAT on\n");
+#endif
     }
 #ifdef P4_HW_PROFILE
     { /* b423: an empty PROFCLOCK file next to the hwdbg EBOOT: section profile by the system clock and the model census,
@@ -892,3 +922,34 @@ int main(int argc, char **argv)
     stop();
     return 0;
 }
+
+#ifdef P4_PGO_MAIN
+/* b606 (training build, P4_PGO=gen): the renderer's counters as a .gcda stream, through libgcov's freestanding call */
+#include <gcov.h>
+extern const struct gcov_info *const __start_p4_gcov_info[], *const __stop_p4_gcov_info[];
+static SceUID pgo_fd;
+static unsigned pgo_bytes;
+static void pgo_name(const char *name, void *arg) { (void)name, (void)arg; }
+static void pgo_dump(const void *data, unsigned n, void *arg)
+{
+    (void)arg;
+    int wrote = sceIoWrite(pgo_fd, data, n);
+    pgo_bytes += wrote > 0 ? wrote : 0;
+}
+static void *pgo_alloc(unsigned n, void *arg)
+{
+    (void)arg;
+    return malloc(n);
+}
+void p4_pgo_write(void)
+{
+    const char *path = p4_path("rwsky.gcda");
+    pgo_fd = sceIoOpen(path, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0777);
+    pgo_bytes = 0;
+    for (const struct gcov_info *const *i = __start_p4_gcov_info; pgo_fd >= 0 && i < __stop_p4_gcov_info; i++)
+        __gcov_info_to_gcda(*i, pgo_name, pgo_dump, pgo_alloc, 0);
+    if (pgo_fd >= 0)
+        sceIoClose(pgo_fd);
+    p4_log("pgo: %u bytes to %s\n", pgo_bytes, path);
+}
+#endif

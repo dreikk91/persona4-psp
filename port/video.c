@@ -32,6 +32,36 @@ typedef struct {
     int prefix; void *data; int size; int mode;
 } Nal;
 extern int sceMpegGetAvcNalAu(SceMpeg *, Nal *, SceMpegAu *);
+/* PPSSPP without a firmware dump (every stable version, so phones): its own sceMpeg stubs sceMpegGetAvcNalAu, the first
+   decode answers 80628002 and every movie was skipped. It does decode raw H.264 handed over through
+   sceMpegBasePESpacketCopy (its PMP path, 480x272 only, Annex B). Its block list is contiguous 16-byte entries; the
+   SDK's SceMpegLLI is padded to 64. Never used with the real MPEG library. */
+typedef struct { const void *source; void *target; const void *next; int size; } HleBlock;
+extern int sceMpegbase_BEA18F91(HleBlock *);
+enum { AVC_DECODE_FATAL = (int)0x80628002 };
+static int hle_feed(const Nal *nal)
+{
+    static const unsigned char start_code[4] = {0, 0, 0, 1};
+    static HleBlock blocks[5];
+    unsigned char *data = nal->data;
+    for (unsigned at = 0, size = nal->size; at < size;) { /* 4-byte lengths -> start codes, in place */
+        if (size - at < 4) return -1;
+        unsigned n = (unsigned)data[at] << 24 | data[at + 1] << 16 | data[at + 2] << 8 | data[at + 3];
+        if (!n || n > size - at - 4) return -1;
+        memcpy(data + at, start_code, 4);
+        at += 4 + n;
+    }
+    int count = 0;
+#define BLOCK(p, n) (blocks[count] = (HleBlock){p, (void *)(p), &blocks[count + 1], n}, count++)
+    if (nal->mode) { /* first picture: the parameter sets go first */
+        BLOCK(start_code, 4); BLOCK(nal->sps, nal->sps_size);
+        BLOCK(start_code, 4); BLOCK(nal->pps, nal->pps_size);
+    }
+    BLOCK(data, nal->size);
+#undef BLOCK
+    blocks[count - 1].next = NULL;
+    return sceMpegbase_BEA18F91(blocks);
+}
 /* The MP4 NAL path uses a 64-byte AU workspace, larger than the public PS AU. */
 static union { SceMpegAu value; unsigned char workspace[64]; } au_storage __attribute__((aligned(64)));
 #define au au_storage.value
@@ -204,7 +234,7 @@ int p4_video_play(const char *directory, const char *name, int muted)
     audio_channel = -1; audio_submitted = audio_end_wall = started = 0;
     video_frame = video_shown = video_step = 0;
     int result = -1, created = 0, rb_created = 0;
-    int decoder_started = 0, drained = 0, volatile_locked = 0, heap_work = 0;
+    int hle = 0, decoder_started = 0, drained = 0, volatile_locked = 0, heap_work = 0;
     SceUID audio_thread = -1, fd = -1;
     int audio_running = 0;
     void *work = NULL, *ddr = NULL, *packet = NULL, *params = NULL, *output = NULL;
@@ -246,7 +276,8 @@ int p4_video_play(const char *directory, const char *name, int muted)
         log_line("load mpegbase %08x", r);
         log_line("mpeg library at %08x (low hole %08x freed %d, free %d KB max %d KB)", mpeg_library_at(), low_hole_at, freed,
                  (int)sceKernelTotalFreeMemSize() / 1024, (int)sceKernelMaxFreeMemSize() / 1024);
-        if (r < 0) goto done; base_loaded = 1;
+        if (r < 0) goto done;
+        base_loaded = 1;
     }
     if (!initialized) {
         r = sceMpegInit(); log_line("mpeg init %08x", r); if (r < 0) goto done; initialized = 1;
@@ -301,11 +332,17 @@ int p4_video_play(const char *directory, const char *name, int muted)
             Nal nal = {params, h.sps_size, (char *)params + h.sps_size, h.pps_size,
                        4, packet, record[0], frame == 0 ? 3 : 0};
             video_step = 2;
-            r = sceMpegGetAvcNalAu(&mpeg, &nal, &au);
+            r = hle ? hle_feed(&nal) : sceMpegGetAvcNalAu(&mpeg, &nal, &au);
             if (r < 0) { log_line("NAL frame %u error %08x size %u", frame, r, record[0]); goto done; }
             video_step = 3;
             decoder_started = 1;
             r = sceMpegAvcDecode(&mpeg, &au, 512, buffer, &pictures);
+            if (frame == 0 && r == AVC_DECODE_FATAL && !mpeg_library_at()) {
+                log_line("emulated sceMpeg without NAL input: raw H.264 path");
+                hle = 1;
+                r = hle_feed(&nal);
+                if (r >= 0) r = sceMpegAvcDecode(&mpeg, &au, 512, buffer, &pictures);
+            }
         } else {
             video_step = 6;
             r = sceMpegAvcDecodeStop(&mpeg, 512, buffer, &pictures);

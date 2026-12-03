@@ -458,6 +458,11 @@ static FarProxy *fp_find(const Geometry *g, const Matrix *model, const V3 *norma
     for (int i = 0; i < FP_SLOTS; i++) {
         FarProxy *e = &fp_slots[i];
         if (e->g == g && e->verts == g->morphTarget->verts && e->sig == sig) {
+            /* b574: a build refused (memory) is tried again after 512 frames, not only when the signature changes */
+            if (e->state < 0 && cache_frame - e->built >= 512) {
+                spare = e;
+                break;
+            }
             e->frame = cache_frame;
             return e->state > 0 ? e : 0;
         }

@@ -26,6 +26,7 @@ static unsigned char *arena_base, *arena_end;
 static unsigned arena_fl_bits, arena_sl_bits[ARENA_FL];
 static ArenaBlock *arena_free[ARENA_FL][ARENA_SL];
 static unsigned arena_used, arena_peak, arena_fails, arena_allocs;
+unsigned p4_arena_fail_total; /* b583: never reset (rwsky.c pressure_flush_check) */
 static int arena_ready;
 
 static int arena_fls(unsigned v) { return 31 - __builtin_clz(v); }
@@ -144,13 +145,16 @@ int p4_arena_active(void) { return arena_ready; }
    used block's free-list link (unused while the block is taken). Reported with arena_report, named by psp-addr2line. */
 enum { ARENA_SITES = 256 };
 static struct { unsigned ra, live, peak; } arena_site[ARENA_SITES];
+/* b577 p4_arena_sites 1 (poke it live): the per-caller table without p4_memstat's boot-time heap table; blocks taken
+   before the poke are not counted. 0: as b576. */
+int p4_arena_sites = 0;
 static void arena_site_add(ArenaBlock *b, unsigned ra)
 {
     extern int p4_memstat;
     unsigned s = (ra >> 2) * 2654435761u >> 24, k = 0;
     while (k < ARENA_SITES && arena_site[s].ra && arena_site[s].ra != ra)
         s = (s + 1) & (ARENA_SITES - 1), k++;
-    if (!p4_memstat || k == ARENA_SITES) {
+    if ((!p4_memstat && !p4_arena_sites) || k == ARENA_SITES) {
         b->next = 0;
         return;
     }
@@ -161,17 +165,26 @@ static void arena_site_add(ArenaBlock *b, unsigned ra)
 }
 static void *arena_alloc(unsigned align, unsigned n, unsigned ra);
 void *p4a_memalign(unsigned align, unsigned n) { return arena_alloc(align, n, (unsigned)__builtin_return_address(0)); }
+#ifdef P4_HW_PROFILE
+extern int p4_probe_bind_pose; /* hanim.h: 6 refuses every block above 9 KB, as b529's full arena did (issue #28) */
+#endif
 static void *arena_alloc(unsigned align, unsigned n, unsigned ra)
 {
     if (!arena_ready)
         return align <= 16 ? malloc(n) : memalign(align, n);
+#ifdef P4_HW_PROFILE
+    if (p4_probe_bind_pose == 6 && n > 9 * 1024) {
+        arena_fails++, p4_arena_fail_total++;
+        return 0;
+    }
+#endif
     if (align < 16)
         align = 16;
     unsigned size = ((n ? n : 1) + 15 & ~15u) + 16, want = size + (align > 16 ? align + ARENA_MIN_BLOCK : 0);
     int intr = pspSdkDisableInterrupts();
     ArenaBlock *b = arena_find(want);
     if (!b) {
-        arena_fails++;
+        arena_fails++, p4_arena_fail_total++;
         pspSdkEnableInterrupts(intr);
         return 0;
     }
@@ -209,11 +222,18 @@ void *p4a_calloc(unsigned a, unsigned b)
         memset(p, 0, n);
     return p;
 }
+void (*p4_arena_free_hook)(void *); /* b605 vram_span.h: a block with an eDRAM copy goes */
+unsigned p4_arena_block_bytes(const void *p) /* the payload of a used arena block; 0: not the arena's */
+{
+    return p && arena_owns(p) ? ab_size((const ArenaBlock *)((const unsigned char *)p - 16)) - 16 : 0;
+}
 void p4a_free(void *p)
 {
     extern void __wrap_free(void *);
     if (!p)
         return;
+    if (p4_arena_free_hook)
+        p4_arena_free_hook(p);
     if (!arena_owns(p)) {
         __wrap_free(p);
         return;
@@ -277,7 +297,7 @@ static void arena_report(void)
     arena_allocs = arena_fails = 0;
     arena_peak = arena_used;
     extern int p4_memstat;
-    if (!p4_memstat)
+    if (!p4_memstat && !p4_arena_sites)
         return;
     unsigned shown[16] = { 0 };
     for (int k = 0; k < 16; k++) { /* b521: the 16 callers holding the most */

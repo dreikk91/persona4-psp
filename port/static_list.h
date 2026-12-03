@@ -29,6 +29,12 @@ float p4_ge_s8_step = 0.35f, p4_ge_s16_step = 2.0f;
 int p4_ge_strips = 1; /* b438: triangle lists of compiled static lists as strips (sl_compile). 0: as b437 */
 int p4_sl_rtt = 1; /* b404: on (PPSSPP Junes: shadow camera textures identical to off, alpha diff at the noise level) */
 static unsigned sl_rtt_hits;
+/* b581 p4_static_split_retry 1: an atomic split into per-mesh lists (its whole list refused: size, slots, or near the
+   camera) is tried as one list again later. Before, the split lasted the entry's life: PSP b580, Junes after a
+   pressure load, the carts (v991, 16 copies) stayed split (static mesh lists hits 0 -> 7424 a window), so the field's
+   direct path saw several lists ("not kept: multi") and RenderWare's body drew them: 51 ms frames against 37. */
+int p4_static_split_retry = 1;
+static unsigned sl_split_retries;
 int p4_static_mesh_lists = 1; /* b264: independent lists/bounds per mesh; real-PSP battle A/B saves ~1 ms */
 enum { SL_SLOTS = 2048, /* b277: 512 (256 pairs) thrashed in Heaven: ~21 atomics a frame evicted each other, "new" forever */ SL_MESHES = 16, SL_GRAVE = 128, SL_PART = 32, SL_PARTS = 256 };
 typedef struct {
@@ -46,12 +52,17 @@ typedef struct {
     float (*parts)[4]; /* b259: spheres of up to SL_PART triangles (model space), for an atomic whose own sphere crosses the guard band */
     int nparts;
     int split;
+    unsigned split_at, split_wait; /* b581: when split was set, and the wait before the whole list is tried again */
     struct SlMeshSet *meshes;
     unsigned *gview;  /* b288: recorded from guard results: the view (SL_VIEW words) the cut triangles are for */
     unsigned gchurn;  /* b289: guard lists dropped soon after recording, in a row */
     unsigned char indexed; /* b418: kept its index lists (p4_static_flat off or sl_flatten refused) */
+    unsigned char envb; /* b627: recorded with sl_env_base */
+    unsigned char slotless; /* b619: refused once because its meshes were not cached yet */
     unsigned char why; /* b355: why the last list was refused or dropped (SL_WHY_*), for the no-list counters */
     void *offline; /* source binding and an immutable relocated geometry packet */
+    const void *pack; /* b531: list holds a pack draw (state + CALLs into this packet); dropped with the binding */
+    void *wkeep; /* b556 p4_world_keep: a crossing world packet's recorded words (WorldKeep) */
 } StaticList;
 typedef struct {
     Geometry geometry;
@@ -77,6 +88,7 @@ static unsigned sl_bytes;
 static int sl_nslots;
 static MeshCache *sl_slot[SL_MESHES];
 static unsigned sl_size_why[4], sl_size_logged;
+int p4_static_slotless = 1; /* b619, see sl_keep; 0: split at the first refusal, as b618 */
 static unsigned sl_evictions; /* b277: an entry drawn within 8 frames dropped for another atomic */
 static unsigned sl_hits, sl_records, sl_refused[8], sl_checks, sl_check_diffs, sl_misses[8];
 static unsigned sl_mesh_hits, sl_mesh_fallback, sl_mesh_builds;
@@ -301,7 +313,7 @@ P4_HOT static unsigned sl_bits(void)
     return state_bits() ^ (unsigned)p4_light_prelit << 20 ^ (unsigned)p4_light_unprelit << 21 ^ sl_fog_key() ^
            (unsigned)p4_static_uv_pack * 0x9e3779b1u ^
            (unsigned)p4_static_flat * 0xc2b2ae35u /* b393 */ ^ (unsigned)(rtt_target != 0) * 0x165667b1u /* b402 */ ^
-           (unsigned)p4_static_colour16 * 0x27d4eb2fu ^ sl_compile_key();
+           (unsigned)p4_static_colour16 * 0x27d4eb2fu ^ (p4_vram_lists ? (vp_epoch << 1 | 1) * 0x9e3779b9u : 0) /* b607; b627: the copies it was recorded with */ ^ sl_compile_key();
 }
 P4_HOT static StaticList *sl_find(const void *atomic)
 {
@@ -850,6 +862,7 @@ static int sl_compile(float q_centre[3], float *q_scale, unsigned **plist, int *
     return 1;
 }
 
+static int sl_env_base; /* b616 env_list.h: sl_try called for an env-mapped atomic */
 static int sl_keep(StaticList *e, const unsigned *from, const unsigned *to, int check, const Geometry *geometry)
 {
     const unsigned *m0 = mesh_model_begin, *m1 = mesh_model_mark;
@@ -860,7 +873,12 @@ static int sl_keep(StaticList *e, const unsigned *from, const unsigned *to, int 
     int prefix = 6; /* b436: every compiled list starts with its box */
     int n = (m0 - from) + (to - m1) + prefix, draws = 0;
     if (n <= 0 || n > 4096 || sl_nslots <= 0 || sl_nslots > SL_MESHES || sl_nextra > SL_EXTRA) {
-        e->split = 1;
+        /* b619: no slot only means the meshes are not in the cache yet (the first record after a load): the next try finds
+           them there. Splitting at once left such atomics on a list a mesh, tried again as a whole after 256 frames, when the
+           whole meshes had left the cache again, then 512 up to 8192. PSP b618, tank battle: 14 of the enemy's 18 env-mapped
+           atomics. A second refusal in a row still splits. */
+        if (sl_nslots != 0 || n <= 0 || n > 4096 || e->slotless++ || !p4_static_slotless)
+            e->split = 1, e->split_at = cache_frame;
         sl_refused[1]++;
         sl_size_why[n <= 0 ? 0 : n > 4096 ? 1 : sl_nslots <= 0 ? 2 : 3]++;
         if (sl_size_logged++ < 32)
@@ -988,7 +1006,7 @@ static int sl_keep(StaticList *e, const unsigned *from, const unsigned *to, int 
             sl_flat_refused++;
     }
     float q_centre[3] = { 0, 0, 0 }, q_scale = 0;
-    if (!indexed) /* b436 */
+    if (!indexed && !sl_env_base) /* b436; b616: an env-mapped atomic keeps float positions */
         sl_compile(q_centre, &q_scale, &list, &k, &data, &bytes);
     sceKernelDcacheWritebackRange(data, bytes);
     sceKernelDcacheWritebackRange(list, (k + 1) * 4);
@@ -996,7 +1014,7 @@ static int sl_keep(StaticList *e, const unsigned *from, const unsigned *to, int 
     e->indexed = indexed;
     e->list = list, e->data = data, e->words = k + 1, e->draws = draws, e->bytes = bytes + (k + 1) * 4;
     memcpy(e->q_centre, q_centre, sizeof q_centre), e->q_scale = q_scale;
-    e->split = 0;
+    e->split = 0, e->slotless = 0;
     sl_bytes += e->bytes;
     sl_records++;
     return 1;
@@ -1203,7 +1221,7 @@ P4_HOT static void sl_memo_set(const StaticList *e, const Geometry *g, const V3 
 {
     if (!p4_inst_call)
         return;
-    if (e->gview) { /* b288: cut for this model's view: no other instance may take it */
+    if (e->gview || e->pack) { /* b288: cut for this model's view; b531: pack lists keep their own box test */
         sl_memo.g = 0;
         return;
     }
@@ -1323,7 +1341,7 @@ P4_HOT static int sl_draw(StaticList *e, const void *atomic, const Geometry *g, 
         }
         sl_guard_hits++;
     } else if (e->list && !sl_inside(e, model, sphere)) { /* near the camera: the body cuts it on the CPU */
-        e->split = 1;
+        e->split = 1, e->split_at = cache_frame;
         e->stamp = cache_frame;
         sl_misses[0]++;
         return 0;
@@ -1344,7 +1362,7 @@ P4_HOT static int sl_draw(StaticList *e, const void *atomic, const Geometry *g, 
         prof_end(PROF_LLIGHT);
     }
     int same = e->g == g && e->verts == g->morphTarget->verts && e->uv == uv && e->prelit == g->preLit && e->normals == normals &&
-               e->count == g->numVertices && e->modulate == modulate && e->camera == current_camera;
+               e->count == g->numVertices && e->modulate == modulate && e->camera == current_camera && e->envb == sl_env_base;
     prof_begin(PROF_LTEX);
     int hit = e->list && same && !g->locked && e->state == state && e->materials == materials && sl_tex_same(e, texgen) && e->bits == bits &&
               e->light == light;
@@ -1438,8 +1456,14 @@ P4_HOT static int sl_draw(StaticList *e, const void *atomic, const Geometry *g, 
         sl_parts(e, g); /* checked only when the atomic's own sphere is not inside */
         e->g = g, e->verts = g->morphTarget->verts, e->uv = uv, e->prelit = g->preLit, e->normals = normals, e->count = g->numVertices;
         e->modulate = modulate, e->camera = current_camera, e->state = state, e->materials = materials, e->texgen = texgen;
+        e->envb = sl_env_base;
         sl_tex_keep(e); /* b439 */
         e->bits = bits, e->light = light;
+        /* b590: the next instance in this frame takes the memo instead of recording its own copy. After a load every
+           copy of a prop is recorded in the same frame, and from the next one the memo draws them all from the first:
+           PSP b589, Junes: 27 such lists, 857 KB, never read again. Not after a texture changed while recording. */
+        if (e->atomic && texture_generation == texgen)
+            sl_memo_set(e, g, normals);
     } else if (!hit) {
         sl_drop(e);
         /* try again later (a mesh not in the cache yet records on a later frame); b288: a guard result not ready yet
@@ -1477,26 +1501,47 @@ P4_HOT static int sl_mesh_draw(SlMeshSet *s, const Matrix *model, const V3 *norm
 }
 
 #include "static_pack_runtime.h"
+#include "camlog.h" /* b536 p4_camlog */
 /* The complete atomic stays the first choice. Split only entries refused while recording or crossing the band. */
 P4_HOT static int sl_try(const void *atomic, const Geometry *g, const Matrix *model, const V3 *normals)
 {
     if (!p4_static_list || !p4_state_cache || p4_draw_batch <= 1 || shadow_shear_m || (rtt_target && !p4_sl_rtt) || p4_mesh_frustum || p4_probe_depth_mode ||
         p4_probe_3d || p4_hide_material || p4_gs_test_raw_prelit || (normals && !p4_ge_light) ||
-        !(g->morphTarget->sphere[3] > 0) || !current_camera || draw_fixed_alpha || draw_skin_alpha)
+        !(g->morphTarget->sphere[3] > 0) || !current_camera || draw_fixed_alpha || draw_skin_alpha) {
+        sp_why = 20;
         return 0;
-    if (g->mesh->numMeshes > SL_MESHES && !p4_static_mesh_lists)
+    }
+    if (g->mesh->numMeshes > SL_MESHES && !p4_static_mesh_lists) {
+        sp_why = 21;
         return 0;
+    }
     prof_begin(PROF_LFIND);
     StaticList *e = sl_find(rtt_target ? (const char *)atomic + 1 : atomic); /* b402: own entries in camera textures */
     prof_end(PROF_LFIND);
-    if (!e)
+    if (!e) {
+        sp_why = 22;
         return 0;
-    if (static_pack_try(e, g, model, normals))
-        return 1;
+    }
+    if (p4_camlog)
+        camlog_atomic(atomic, g, model, normals);
+    sp_why = 0;
+    int packed = sl_env_base ? 0 : static_pack_try(e, g, model, normals); /* the pack refuses env maps */
+    if (packed)
+        return packed > 0; /* -1: its packet is still to be made; the plain path, no list recorded */
+    if (e->pack)
+        return 0; /* b531: drawn again in a state the pack refuses (battle: every frame): the plain path, so the
+                     recorded pack list and its binding stay for the next frame */
     sl_rtt_hits += rtt_target != 0;
     if (e->meshes && (!p4_static_mesh_lists || !sl_mesh_same(e->meshes, g, normals))) {
         sl_drop(e);
         e->retry = 0;
+    }
+    if (e->split && p4_static_split_retry && cache_frame - e->split_at >= (e->split_wait ? e->split_wait : 256u)) {
+        /* b581: a split is tried as one list again (256 frames, doubling to 8192 while it keeps splitting) */
+        e->split_wait = e->split_wait ? (e->split_wait < 8192 ? e->split_wait * 2 : 8192) : 512;
+        e->split = 0, e->slotless = 0;
+        sl_drop(e);
+        sl_split_retries++;
     }
     if (p4_static_mesh_lists && !e->meshes && !g->locked && e->stamp + 1 == cache_frame &&
         (e->split || g->mesh->numMeshes > SL_MESHES)) {
@@ -1520,8 +1565,63 @@ P4_HOT static int sl_try(const void *atomic, const Geometry *g, const Matrix *mo
     }
     return sl_draw(e, atomic, g, model, normals);
 }
+#ifdef P4_HW_PROFILE
+/* b588 memory audit (p4_mem_audit): what the static lists' bytes are. Rows by what the pack holds for the geometry
+   (world packet, plain entry, none, never asked), for lists that carry their own vertices; then pack lists (words
+   only), WorldKeep copies and the parts of split atomics. idle: not drawn for 300 frames (a list the field's direct
+   path replays is stamped too). copies: same geometry and vertices as an earlier row's list. */
+static void sl_audit(void)
+{
+    enum { A_WORLD, A_PLAIN, A_NONE, A_UNASKED, A_PACK, A_KEEP, A_PART, A_N };
+    static const char *const name[A_N] = { "own vertices, world packet exists", "own vertices, plain pack entry exists",
+        "own vertices, no pack entry", "own vertices, pack never asked", "pack list (words)", "world keep (3 copies)", "split parts" };
+    struct { unsigned n, bytes, words, idle, idle_bytes, copies, copy_bytes; } row[A_N] = { 0 };
+    struct { const Geometry *g; unsigned bytes, n, cls; } top[12] = { { 0 } };
+    int shown = 0;
+    for (int i = 0; sl_table && i < SL_SLOTS; i++) {
+        const StaticList *e = &sl_table[i];
+        const StaticPackRef *r = e->offline;
+        if (e->wkeep)
+            row[A_KEEP].n++, row[A_KEEP].bytes += ((const WorldKeep *)e->wkeep)->bytes * 3 + sizeof(WorldKeep);
+        for (int p = -1; p < (e->meshes ? e->meshes->count : 0); p++) {
+            const StaticList *x = p < 0 ? e : &e->meshes->part[p].entry;
+            if (!x->list)
+                continue;
+            int c = p >= 0 ? A_PART : x->pack ? A_PACK : !r ? A_UNASKED : !r->h ? A_NONE : r->h->magic == P4ST_WORLD ? A_WORLD : A_PLAIN;
+            row[c].n++, row[c].bytes += x->bytes, row[c].words += x->words * 4;
+            if (cache_frame - x->stamp > 300)
+                row[c].idle++, row[c].idle_bytes += x->bytes;
+            if (c == A_UNASKED && shown++ < 12)
+                p4_log("slaudit unasked: atomic %08x rtt %u geometry %08x verts %d bytes %d built %u stamp %u now %u retry %d why %u split %d gview %d\n",
+                       (unsigned)x->atomic & ~1u, (unsigned)x->atomic & 1u, (unsigned)x->g, x->count, x->bytes, x->built, x->stamp,
+                       cache_frame, (int)(x->retry - cache_frame), x->why, x->split, x->gview != 0);
+            for (int j = 0; p < 0 && !x->pack && j < i; j++) {
+                const StaticList *y = &sl_table[j];
+                if (y->list && !y->pack && y->verts == x->verts && y->g == x->g) {
+                    row[c].copies++, row[c].copy_bytes += x->bytes;
+                    break;
+                }
+            }
+            int k = 0;
+            while (k < 12 && top[k].g && top[k].g != x->g)
+                k++;
+            if (k < 12)
+                top[k].g = x->g, top[k].bytes += x->bytes, top[k].n++, top[k].cls = c;
+        }
+    }
+    p4_log("slaudit total %u KB, table %u KB\n", sl_bytes >> 10, (unsigned)(SL_SLOTS * sizeof *sl_table) >> 10);
+    for (int c = 0; c < A_N; c++)
+        p4_log("slaudit %s: %u lists %u KB (words %u KB) idle %u %u KB copies %u %u KB\n", name[c], row[c].n, row[c].bytes >> 10,
+               row[c].words >> 10, row[c].idle, row[c].idle_bytes >> 10, row[c].copies, row[c].copy_bytes >> 10);
+    for (int k = 0; k < 12 && top[k].g; k++)
+        p4_log("slaudit geometry %08x: %u lists %u B, class %u\n", (unsigned)top[k].g, top[k].n, top[k].bytes, top[k].cls);
+}
+#endif
 static void sl_report(void)
 {
+#ifdef P4_HW_PROFILE
+    { extern int p4_mem_audit; if (p4_mem_audit) sl_audit(); }
+#endif
     static_pack_report();
     p4_log("static UV pack %d check %d: vertices %u vertex_bytes_saved %u temp_bytes %u refused %u checks %u diffs %u per 256 frames\n",
            p4_static_uv_pack, p4_static_uv_check, static_uv_vertices, static_uv_bytes, static_uv_temp_bytes, static_uv_refused, static_uv_checks, static_uv_diffs);
@@ -1563,6 +1663,7 @@ static void sl_report(void)
     sl_memo_hits = 0;
     memset(sl_memo_why, 0, sizeof sl_memo_why);
     p4_log("static mesh lists %d per 256 frames: hits %u fallback %u builds %u\n", p4_static_mesh_lists, sl_mesh_hits, sl_mesh_fallback, sl_mesh_builds);
+    p4_log("static split retry %d: %u\n", p4_static_split_retry, sl_split_retries), sl_split_retries = 0; /* b581 */
     sl_mesh_hits = sl_mesh_fallback = sl_mesh_builds = 0;
     p4_log("static no-list draws (whole/parts) per 256 frames: unseen %u/%u view %u/%u churn %u/%u guard %u/%u late %u/%u keep %u/%u now %u/%u\n",
            sl_nolist[0], sl_nolist_parts[0], sl_nolist[1], sl_nolist_parts[1], sl_nolist[2], sl_nolist_parts[2], sl_nolist[3], sl_nolist_parts[3],

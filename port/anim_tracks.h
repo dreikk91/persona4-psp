@@ -31,6 +31,13 @@ int p4_anim_tracks = 1; /* b427: on (PSP b425 Entrance, profiled: frame 51.0 -> 
 int p4_anim_tracks_budget = 1 << 20;
 int p4_anim_tracks_reserve = 3 << 19; /* 1.5 MB: above the mesh cache's 1 MB, so tracks give way first */
 enum { TRACK_IDLE = 90 }; /* ticks, 3 s */
+/* b582 p4_anim_tracks_retry N (ticks, 0 off): a refused build is tried again N ticks later, the wait doubling up to
+   N x 32. Before, the refusal marker was found (and its stamp refreshed) every tick while the animation played, so it
+   never went idle: PSP b581, Junes loaded under memory pressure (p4_probe_bind_pose 6), then released: 5 animations
+   on tracks instead of 6 until the next field load, nodes per step 40 against 57, retail key walk 11,076 keys per
+   256 frames against 22, frame 51 ms against 38.8 after a reload. */
+int p4_anim_tracks_retry = 150;
+static unsigned track_retried;
 
 typedef struct { float time, q[4], t[3]; } TrackKey; /* 32 bytes: a key's time, its quaternion and translation */
 typedef struct {
@@ -42,6 +49,7 @@ typedef struct {
     unsigned short *first;  /* nodes + 1 entries */
     unsigned short *pos;    /* stream index -> position in key[] */
     unsigned short *sidx;   /* position in key[] -> stream index */
+    unsigned retry_at, wait; /* b582: a refusal marker (no keys) is built again at retry_at; wait doubles */
 } AnimTrack;
 enum { ANIM_TRACKS = 128 };
 static AnimTrack *anim_track;
@@ -183,6 +191,20 @@ static AnimTrack *track_find(const char *ip)
         if (e->anim == anim) {
             if (e->frames == frames && e->count == count && e->nodes == n) {
                 e->stamp = p4_anim_tick;
+                if (e->key || !p4_anim_tracks_retry || (int)(p4_anim_tick - e->retry_at) < 0)
+                    return e;
+                unsigned wait = e->wait; /* b582: a refusal marker that is due: build again */
+                memset(e, 0, sizeof *e);
+                track_retried++;
+                if (!track_build(e, ip)) {
+                    track_refused++;
+                    unsigned cap = (unsigned)p4_anim_tracks_retry * 32u;
+                    wait = wait * 2 > cap ? cap : wait * 2;
+                    e->anim = anim, e->frames = frames, e->count = count, e->nodes = n, e->stamp = p4_anim_tick;
+                    e->wait = wait, e->retry_at = p4_anim_tick + wait;
+                    return 0;
+                }
+                e->stamp = p4_anim_tick;
                 return e;
             }
             track_free(e); /* reused address: rebuild */
@@ -203,6 +225,7 @@ static AnimTrack *track_find(const char *ip)
         track_refused++;
         /* remember the refusal: a marker entry with no keys, so the build is not tried every tick */
         e->anim = anim, e->frames = frames, e->count = count, e->nodes = n, e->stamp = p4_anim_tick;
+        e->wait = p4_anim_tracks_retry > 0 ? (unsigned)p4_anim_tracks_retry : 1, e->retry_at = p4_anim_tick + e->wait;
         return 0;
     }
     e->stamp = p4_anim_tick;
@@ -318,7 +341,8 @@ static void anim_track_report(void)
     p4_log("anim tracks %d: steps %u (back %u, refused %u) nodes %u slerps %u fallbacks %u; builds %u refused %u (low memory %u) "
            "evictions %u idle %u emergencies %u; %d animations %u KB\n", p4_anim_tracks, track_steps, track_back, track_back_refused, track_nodes,
            track_slerps, track_fallbacks, track_builds, track_refused, track_low_memory, track_evictions, track_idle_freed, track_emergencies, used,
-           track_bytes >> 10);
+           track_bytes >> 10, track_retried);
+    track_retried = 0;
     track_back_refused = track_low_memory = track_idle_freed = 0;
     track_steps = track_back = track_nodes = track_slerps = track_fallbacks = track_builds = track_refused = track_evictions = 0;
 }

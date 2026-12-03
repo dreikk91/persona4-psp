@@ -26,7 +26,7 @@ PORT_ASM = ("kubridge", "video_nal")
 # video_nal.S supplies the first sceMpeg stub. Its remaining stubs must follow
 # immediately: psp-fixup-imports describes each library as one contiguous range
 # (b495: so kubridge.S comes before it, not between it and libpspmpeg).
-LIB_FLAGS = ["-lpspmpeg", "-lpspdmac", "-lpspsascore", "-lpspgum", "-lpspgu", "-lpspdebug", "-lpspdisplay", "-lpspge", "-lpspctrl", "-lpsppower", "-lpspaudio", "-Wl,-u,sceUtilityGetSystemParamInt", "-lpsputility", "-lm"]
+LIB_FLAGS = ["-lpspmpeg", "-lpspmpegbase", "-lpspdmac", "-lpspsascore", "-lpspgum", "-lpspgu", "-lpspdebug", "-lpspdisplay", "-lpspge", "-lpspctrl", "-lpsppower", "-lpspaudio", "-Wl,-u,sceUtilityGetSystemParamInt", "-lpsputility", "-lm"]
 
 
 def skin_code_hash(port=ROOT / "port"):
@@ -204,7 +204,8 @@ def main():
             run(BIN / "psp-objcopy.exe", *[f"--weaken-symbol={n}" for n in twins], path)
 
     # What has no C but a retail body comes from the executable.
-    native = {a: n for a, n in retail_to_native({n: n for n in defined | libs}).items() if inside(CODE, a)}
+    # A --wrap wrapper (__wrap_func_X) carries the address of what it wraps: an alias to it would call itself (b594).
+    native = {a: n for a, n in retail_to_native({n: n for n in defined | libs if not n.startswith("__wrap_")}).items() if inside(CODE, a)}
     roots = {}
     # A port override calling p4r_ at its own address wants the retail body: an alias would recurse forever.
     port_wants = {n for path in port_objects for n in symbols(path)[2] if n.startswith("p4r_")}
@@ -244,7 +245,7 @@ def main():
     rsp.write_text("\n".join('"' + p.as_posix() + '"' for p in objects) + "\n", encoding="utf-8")
     elf = OUT / "p4.elf"
     # ponytail: two CRI generations define the same names, first object wins; drop one set when audio lands.
-    run(BIN / "psp-gcc.exe", "-G0", f"-L{SDK / 'lib'}", "-Wl,-zmax-page-size=128", "-Wl,--allow-multiple-definition", "-Wl,--wrap=sdkSpriteRequestLoad", "-Wl,--wrap=sceGuGetMemory", "-Wl,--wrap=sceGuDrawArray", "-Wl,--wrap=sceGeListUpdateStallAddr", "-Wl,--wrap=func_00397c40", "-Wl,--wrap=sceKernelSleepThread", "-Wl,--wrap=sceKernelSleepThreadCB", *(f"-Wl,--wrap={f}" for f in ("malloc", "calloc", "realloc", "memalign", "free")),f"-Wl,-T,{(OUT / 'image.ld').as_posix()}",
+    run(BIN / "psp-gcc.exe", "-G0", f"-L{SDK / 'lib'}", "-Wl,-zmax-page-size=128", "-Wl,--allow-multiple-definition", "-Wl,--wrap=sdkSpriteRequestLoad", "-Wl,--wrap=sceGuGetMemory", "-Wl,--wrap=sceGuDrawArray", "-Wl,--wrap=sceGeListUpdateStallAddr", "-Wl,--wrap=func_00397c40", "-Wl,--wrap=func_003e22c0", "-Wl,--wrap=func_003e1ff0", "-Wl,--wrap=sceKernelSleepThread", "-Wl,--wrap=sceKernelSleepThreadCB", *(f"-Wl,--wrap={f}" for f in ("malloc", "calloc", "realloc", "memalign", "free")),f"-Wl,-T,{(OUT / 'image.ld').as_posix()}",
         *port_objects, OUT / "stubs.o", OUT / "reasm.o", f"@{rsp.as_posix()}", OUT / "symbols.ld", *LIB_FLAGS, "-o", elf)
     run(BIN / "psp-fixup-imports.exe", elf)
     check_import_ranges(elf)

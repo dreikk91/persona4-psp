@@ -4,6 +4,7 @@
 #include <pspdisplay.h>
 #include <psppower.h>
 #include <pspsuspend.h>
+#include <pspdmac.h>
 #include <pspgu.h>
 #include <pspge.h>
 #include <pspgum.h>
@@ -18,7 +19,11 @@
 #include "swizzle.h"
 /* b446: the functions every drawn atomic runs through, kept together in one block of code (the profile:
    ~84 instruction-cache misses an atomic, the code spread over the whole renderer) */
+#ifdef P4_PGO_USE /* b627: the profile places them (psp_hw_debug.py pgo_order), split like the others */
+#define P4_HOT
+#else
 #define P4_HOT __attribute__((section(".text.p4hot")))
+#endif
 
 #define R32(a) (*(volatile unsigned *)((a) + P4_K))
 #define R8(a) (*(volatile unsigned char *)((a) + P4_K))
@@ -54,6 +59,7 @@ int kwlnTaskRunUpdate(KwlnTask *task);
 int p4_shuffle_force_bonus = 0;
 #include "prof.h" /* the profiler and the task runner */
 #include "arena.h" /* b376: the caches' own memory */
+static void disk_jobs_reap(void); /* b535 disk_jobs.h */
 void p4_backtrace(void);
 
 /* DI/EI wrappers: game code runs in threads, nothing here races an interrupt handler yet. */
@@ -545,6 +551,8 @@ static int load_release_pending;
 int p4_load_release_late = 0; /* b510: off. b509 PSP: the curtain was there without it; it went missing only with b500's near drop, recorded into static lists during the room load */
 static unsigned load_release_late_at;
 static void load_release_check(void);
+static void vram_pool_check(void); /* b601 vram_pool.h */
+static void pressure_flush_check(void); /* b583 */
 static int frame_colour_pending, in_camera_clear; /* b379, im2d.h p4_keep_previous */
 static unsigned keep_previous_copies;
 extern int p4_cull_back; /* b381, bind_depth */
@@ -573,6 +581,7 @@ static void cloud_report(void);
 static void fx_report(void);
 static int fx_set_reg(void *atomic, int which, unsigned value);
 static void sk_report(void);
+static unsigned morph_drawn, morph_moving; /* atomic_render_body census, defined there */
 static void other_report(unsigned frames);
 static void hanim_report(void);
 extern int p4_frameskip_bones;
@@ -618,14 +627,16 @@ extern int p4_ge_skin;
 int p4_skin_alpha = 1; /* 0: skinned batches' alpha unknown, two TEST_1 passes, as b128 */
 int p4_bone_direct = 1; /* 0: sceGuBoneMatrix for every slot of every batch, as b123 */
 static unsigned bones_sent;
-static unsigned skin_ge_draws, skin_ge_batches, skin_ge_fallbacks, skin_ge_builds, skin_ge_bytes, skin_cpu_batches, skin_nonfinite_bones;
+extern int p4_skin_sane_vfpu; /* b619 skin.h */
+static unsigned skin_sane_fast, skin_sane_checks, skin_sane_diffs;
+static unsigned skin_ge_draws, skin_ge_batches, skin_ge_fallbacks, skin_ge_builds, skin_ge_bytes, skin_cpu_batches, skin_nonfinite_bones, skin_nan_bones, bind_pose_hits;
 static unsigned skin_build_us, skin_build_max_us, skin_build_max_v; /* b212: skin cache build time */
 int p4_skin_disk = 1; /* b514: see skin_disk.h */
 static unsigned skin_disk_hits, skin_disk_writes, skin_disk_misses, skin_disk_us;
 static unsigned strip_batches, strip_failed, strip_list_idx, strip_idx; /* b209 */
 static unsigned skin_far_builds, skin_far_bones_kept, skin_far_bones_in, skin_far_us, skin_far_fallbacks;
 int p4_skin_dummy = 0;
-static unsigned skin_free_waits, skin_dummies;
+static unsigned skin_free_waits, skin_dummies, skin_build_failed, skin_build_retries, skin_unskinned;
 /* b213: p4_strip_why 1 runs b210's whole-mesh diagnosis (two strips over every mesh: on the PSP most of the 7 s of a
    party's strip build); p4_strip_check 1 also runs b209's linear start search and compares the strips */
 extern int p4_strip_why, p4_strip_check;
@@ -649,7 +660,11 @@ static unsigned skin_guard_checks, skin_guard_diffs, skin_vfpu_unaligned, skin_v
 static float skin_vfpu_max_diff;
 int p4_ge_light = 1; /* 1: lit meshes the GE draws whole are lit by the GE; 0: shaded on the CPU, as b75 */
 static unsigned work_shaded, work_ge_emitted, work_cpu_emitted, work_ge_draws;
-enum { POOL_VERTICES = 125 * 1024 }; /* b193, b202, b232: 1 K vertices of room for .bss each (peak seen ~9.3k of 64k a half) */
+#ifdef P4_PGO_GEN /* b606: the training build's counters need .bss: half the pool (a normal scene uses a third of it) */
+enum { POOL_VERTICES = 64 * 1024 };
+#else
+enum { POOL_VERTICES = 125 * 1024 };
+#endif /* b193, b202, b232: 1 K vertices of room for .bss each (peak seen ~9.3k of 64k a half) */
 static Vertex3D vertex_store[POOL_VERTICES] __attribute__((aligned(64)));
 static Vertex3D *vertex_pool = vertex_store;
 static int vertex_cap = POOL_VERTICES;
@@ -752,6 +767,8 @@ int p4_guard_clip = 1; /* 0: every triangle goes to the GE as before, for A/B on
                            floor; b97 room: the guard cost 13.7 ms of CPU, so b99 made it cheap: p4_guard_compact) */
 static int index_used;
 static unsigned cache_bytes, cache_frame, cache_hits, cache_builds, cache_misses, cache_noslot, guard_mesh_draws;
+static unsigned cache_trimmed, cache_trimmed_bytes; /* b572: mesh.h p4_mesh_cache_trim */
+extern int p4_cache_trim;
 int p4_mesh_cache = 1; /* 0: build every frame, as b68 */
 int p4_lock_memo = 1; /* b167: unlocked geometry reuses its sampled key and UV shift (draw_meshes_body); 0: as b166 */
 static unsigned lock_memo_hits;
@@ -771,15 +788,6 @@ int func_003fe700(void)
 {
     gu_dirty(); /* raw sceGu below: the mesh state cache no longer holds */
     extern int p4_quiet;
-    if (!feedback_pixels) {
-        feedback_pixels = memalign(64, 512 * 512 * 4);
-        if (!feedback_pixels) {
-            p4_log("screen feedback allocation failed\n");
-            return 0;
-        }
-        memset(feedback_pixels, 0, 512 * 512 * 4);
-        sceKernelDcacheWritebackInvalidateRange(feedback_pixels, 512 * 512 * 4);
-    }
     if (!index_pool) {
         index_store = index_pool = memalign(64, POOL_INDICES * sizeof *index_pool);
         guard_clip = memalign(64, MAX_GUARDED * sizeof *guard_clip);
@@ -880,7 +888,9 @@ int func_00401aa0(void) { return 1; }
    pixels says the buffer is swizzled and how it is padded. A lock turns it back into rows. */
 enum { SWIZZLE_HEAD = 64, SWIZZLE_MAGIC = 0x5a1e5a1e };
 /* used: the palette entries the texels use (bit per entry); alpha_min: the smallest texel alpha, for draw_tested. */
-typedef struct { unsigned magic, check, wbytes, rows; unsigned char used[32]; unsigned alpha_min, levels, alpha_max; } SwizzleHead;
+typedef struct { unsigned magic, check, wbytes, rows; unsigned char used[32]; unsigned alpha_min, levels, alpha_max;
+    unsigned vram; /* b618 vram_span.h: what is added to the texels' address for the GE (0: RAM), in the head every bind reads anyway */
+} SwizzleHead;
 _Static_assert(sizeof(SwizzleHead) <= 64, "swizzle head");
 static unsigned swizzled_bytes, swizzled_textures, mip_bytes, mip_textures;
 
@@ -1020,14 +1030,16 @@ static void *scratch_alloc(unsigned n)
 }
 static unsigned swizzle_us, swizzle_n; /* b513: for hitch_check */
 static void hitch_check(void);
-static void swizzle_raster_body(Raster *r);
+static void swizzle_raster_body(Raster *r, int later);
+static void swz_retry_note(Raster *r);
 static void swizzle_raster(Raster *r)
 {
     unsigned t0 = sceKernelGetSystemTimeLow();
-    swizzle_raster_body(r);
+    swizzle_raster_body(r, 0);
     swizzle_us += sceKernelGetSystemTimeLow() - t0, swizzle_n++;
 }
-static void swizzle_raster_body(Raster *r)
+/* later: the rows may be in a list the GE has not finished (b572 retry): freed once it has */
+static void swizzle_raster_body(Raster *r, int later)
 {
     if (!r->originalPixels || swizzle_head(r->originalPixels))
         return;
@@ -1062,12 +1074,53 @@ static void swizzle_raster_body(Raster *r)
     raster_used_entries(r, head->used); /* the levels' texels are a subset of level 0's: same entries, alpha */
     head->alpha_min = raster_alpha_min(r, head->used, &head->alpha_max);
     sceKernelDcacheWritebackRange(base, SWIZZLE_HEAD + total);
-    p4a_free(r->originalPixels);
+    if (later)
+        ge_free_later(r->originalPixels);
+    else
+        p4a_free(r->originalPixels);
     r->originalPixels = pixels;
     swizzled_textures++;
     swizzled_bytes += wbytes * rows;
     if (levels > 1)
         mip_textures++, mip_bytes += total - wbytes * rows;
+}
+
+/* b572 p4_swizzle_retry 1: a native texture whose swizzle found no memory (the arena or heap full while it loaded)
+   stayed in rows for good. PSP b570, Junes loaded under p4_probe_bind_pose 6 then released: the GE sampled rows
+   (GE wait 0.4 -> 3 ms) and the raster's alpha was unknown (bound_alpha_min 0), so the static pack refused its
+   geometry (sp_why 15) and that geometry took RenderWare's body every frame ("world direct not kept: multi"
+   768 -> 4864 a window, ~3.9 ms a frame): 52 ms frames against 36.5 fresh, and a reload of the field kept it. Such
+   rasters are remembered and swizzled again at a frame's start, one a frame while that works, 64 frames after one
+   fails; the rows are freed once the GE is past the lists that may name them. 0: as b571. */
+int p4_swizzle_retry = 1;
+enum { SWZ_RETRY = 512 };
+static Raster **swz_retry; /* heap on first use (.bss is full) */
+static unsigned swz_retry_n, swz_retry_at, swz_retry_noted, swz_retry_done, swz_retry_failed, swz_retry_lost;
+static void swz_retry_frame(void);
+static void swz_retry_note(Raster *r)
+{
+    if (!p4_swizzle_retry || !r->originalPixels || swizzle_head(r->originalPixels))
+        return;
+    if (!swz_retry && !(swz_retry = calloc(SWZ_RETRY, sizeof *swz_retry))) {
+        swz_retry_lost++;
+        return;
+    }
+    for (unsigned i = 0; i < swz_retry_n; i++)
+        if (swz_retry[i] == r)
+            return;
+    if (swz_retry_n == SWZ_RETRY) {
+        swz_retry_lost++;
+        return;
+    }
+    swz_retry[swz_retry_n++] = r, swz_retry_noted++;
+}
+static void swz_retry_forget(Raster *r)
+{
+    for (unsigned i = 0; i < swz_retry_n; i++)
+        if (swz_retry[i] == r) {
+            swz_retry[i] = swz_retry[--swz_retry_n];
+            return;
+        }
 }
 
 /* 0 when there is no memory for the rows: the GE image and its head stay as they were */
@@ -1100,7 +1153,30 @@ enum { TYPE_CAMERA_TEXTURE = 5, RTT_SLOTS = 4, VRAM_END = 0x200000,
 int p4_rtt = 1;       /* 0: camera textures draw onto the screen, as before b165 */
 int p4_rtt_scale = 0; /* 0: full size if the free VRAM tail holds it, else half; 1: full size, taking the screen
                          copy's VRAM (feedback effects then copy the screen to RAM, p4_feedback_half 0); 2: half */
+/* b625 p4_vram_rtt (4 MB mode only, vram_span.h): 1: a camera texture that does not fit the free tail takes the last 256 KB
+   of the upper eDRAM at full size, instead of half size or the screen copy's place. 2: every new one does (test). The spans
+   keep out of that part while the switch is on. Off: as before. */
+int p4_vram_rtt = 0;
+enum { RTT_UPPER = 0x3C0000, RTT_UPPER_END = 0x400000 };
+static int vp_have(void);
+static int vs_rtt_room(void);
 extern int p4_feedback_half;
+/* b587: the RAM copy of the screen (1 MB) is read only while p4_feedback_half is 0; the default 1 keeps it in VRAM.
+   Taken when that mode starts (a camera texture over the VRAM copy, or a poke), never in a default run, and kept: the
+   GE may still read it a frame later. */
+static int feedback_ram_ready(void)
+{
+    if (!feedback_pixels) {
+        if (!(feedback_pixels = memalign(64, 512 * 512 * 4))) {
+            p4_log("screen feedback copy: no 1 MB in RAM\n");
+            return 0;
+        }
+        memset(feedback_pixels, 0, 512 * 512 * 4);
+        sceKernelDcacheWritebackInvalidateRange(feedback_pixels, 512 * 512 * 4);
+        p4_log("screen feedback copy: 1 MB in RAM at %x\n", (unsigned)feedback_pixels);
+    }
+    return 1;
+}
 typedef struct { Raster *raster; unsigned offset, bytes; int w, h, psm, scale, fade; } RttSlot; /* fade: b332 */
 static RttSlot rtt[RTT_SLOTS];
 static RttSlot *rtt_target; /* the camera texture being drawn into; 0: the screen */
@@ -1108,7 +1184,7 @@ static int rtt_restore;     /* a target vanished outside a list: the next list s
 static unsigned rtt_passes, rtt_clears, rtt_atomics, rtt_2d, rtt_sampled; /* per 256 frames, for the log */
 int p4_rtt_census = 0; /* b401: the geometries drawn into camera textures, logged with the rtt line */
 enum { RTT_CENSUS = 32 };
-static struct { const void *g; unsigned calls; int verts, skinned, w, h; } rtt_census[RTT_CENSUS];
+static struct { const void *g; unsigned calls; int verts, skinned, w, h; } *rtt_census; /* heap since b625: .bss is full */
 static int target_w = SCREEN_W, target_h = SCREEN_H;
 static float target_sx = SCREEN_W / 640.0f, target_sy = SCREEN_H / 448.0f; /* game 2D coordinates to target pixels */
 
@@ -1119,7 +1195,7 @@ static RttSlot *rtt_find(const Raster *r)
             return &rtt[i];
     return 0;
 }
-static int rtt_place(unsigned base, unsigned bytes, unsigned *at)
+static int rtt_place(unsigned base, unsigned bytes, unsigned *at, unsigned end)
 {
     unsigned candidates[RTT_SLOTS + 1];
     int n = 0;
@@ -1129,7 +1205,7 @@ static int rtt_place(unsigned base, unsigned bytes, unsigned *at)
             candidates[n++] = (rtt[i].offset + rtt[i].bytes + 0x1fff) & ~0x1fffu;
     for (int c = 0; c < n; c++) {
         unsigned a = candidates[c];
-        int ok = a + bytes <= VRAM_END;
+        int ok = a >= base && a + bytes <= end;
         for (int i = 0; ok && i < RTT_SLOTS; i++)
             if (rtt[i].raster && a < rtt[i].offset + rtt[i].bytes && rtt[i].offset < a + bytes)
                 ok = 0;
@@ -1155,8 +1231,17 @@ static RttSlot *rtt_get(Raster *r)
         full_h <<= 1;
     for (int scale = p4_rtt_scale == 2 ? 2 : 1; free_slot && scale <= 2; scale++) {
         int w = full_w / scale, h = full_h / scale;
+        unsigned up;
+        if (p4_vram_rtt && scale == 1 && (p4_vram_rtt == 2 || !rtt_place(RTT_TAIL, w * h * bpp, &up, VRAM_END)) && vp_have() && vs_rtt_room() &&
+            rtt_place(RTT_UPPER, w * h * bpp, &up, RTT_UPPER_END)) {
+            *free_slot = (RttSlot){ r, up, w * h * bpp, w, h, bpp == 2 ? GU_PSM_5551 : GU_PSM_8888, 1, 0 };
+            p4_log("rtt raster %x %dx%dx%d -> %dx%d at vram %x (upper eDRAM)\n", (unsigned)r, r->width, r->height, r->depth, w, h, up);
+            return free_slot;
+        }
         unsigned bytes = w * h * bpp, base = scale == 1 && p4_rtt_scale == 1 ? RTT_FULL_BASE : RTT_TAIL, at;
-        if (!rtt_place(base, bytes, &at))
+        if (!rtt_place(base, bytes, &at, VRAM_END))
+            continue;
+        if (base == RTT_FULL_BASE && !feedback_ram_ready()) /* b587: nowhere to move the copy: the half-size slot instead */
             continue;
         if (base == RTT_FULL_BASE)
             p4_feedback_half = 0;
@@ -1192,6 +1277,25 @@ static void rtt_bind_target(RttSlot *s)
     sceGuScissor(0, 0, target_w, target_h);
 }
 
+/* b586 memory audit: every raster with pixels (memstat builds only: MEMSTAT file), for the memaudit textures line */
+enum { RA_MAX = 4096 };
+static Raster **ra_list;
+static int ra_n;
+static void raster_audit_add(Raster *r)
+{
+    extern int p4_memstat;
+    if (!p4_memstat || (!ra_list && !(ra_list = calloc(RA_MAX, sizeof *ra_list))) || ra_n >= RA_MAX)
+        return;
+    ra_list[ra_n++] = r;
+}
+static void raster_audit_remove(Raster *r)
+{
+    for (int i = 0; i < ra_n; i++)
+        if (ra_list[i] == r) {
+            ra_list[i] = ra_list[--ra_n];
+            return;
+        }
+}
 static int raster_rows_scratch; /* b519: func_003fd940 creates a native texture */
 /* b519: rows the swizzle did not replace (switch off, no memory) are the raster's for good: off the arena */
 static void raster_rows_home(Raster *r)
@@ -1223,8 +1327,10 @@ int func_003f98a0(void *out, Raster *r, int flags)
     r->originalPixels = raster_rows_scratch ? scratch_alloc(r->stride * r->height) : memalign(64, r->stride * r->height);
     if (r->originalPixels && r->depth <= 8)
         r->palette = memalign(64, 4 << r->depth);
-    if (r->originalPixels && (r->depth > 8 || r->palette))
+    if (r->originalPixels && (r->depth > 8 || r->palette)) {
+        raster_audit_add(r); /* b586 */
         return 1;
+    }
     /* RwRasterCreate frees only the raster header on failure: no pixels without their palette
        (from the persona4-portable fork, perf02) */
     p4_log("TRACE raster no memory %dx%dx%d stride %d flags %x type %x\n", r->width, r->height, r->depth, r->stride, flags, r->cType);
@@ -1252,7 +1358,16 @@ static int sl_ntex; /* rasters bound while recording; > SL_TEX: too many, the li
 enum { RCHG = 32 };
 static struct { const void *r; unsigned gen; } rchg[RCHG];
 static unsigned rchg_n;
+static void vt_forget(const Raster *r); /* b605 vram_span.h */
+static void vt_choose(const Raster *const *hot, int n);
+static void raster_remake(const void *r);
 static void raster_changed(const void *r)
+{
+    vt_forget(r);
+    raster_remake(r);
+}
+/* every prepared list that binds r is made again (raster_changed's part that is not about the texels) */
+static void raster_remake(const void *r)
 {
     texture_generation++;
     rchg[rchg_n++ & (RCHG - 1)].r = r, rchg[(rchg_n - 1) & (RCHG - 1)].gen = texture_generation;
@@ -1302,6 +1417,8 @@ int func_003fb830(void *out, Raster *r)
         slot->raster = 0;
     }
     clut32_drop(r);
+    swz_retry_forget(r);
+    raster_audit_remove(r); /* b586 */
     if (!(r->cFlags & DONT_ALLOCATE)) {
         ge_free_later(swizzle_head(r->originalPixels) ? r->originalPixels - SWIZZLE_HEAD : r->originalPixels);
         ge_free_later(r->palette); /* b494: the list in flight may still read them */
@@ -1595,7 +1712,11 @@ int func_003f79b0(void *raster, void *device, int flags)
 #endif
     vertex_used = index_used = flat_taken = 0;
     hitch_check(); /* b513 */
+    disk_jobs_reap(); /* b535 */
     cache_frame++;
+    swz_retry_frame(); /* b572 */
+    pressure_flush_check(); /* b583 */
+    { void p4_mesh_cache_trim(void); p4_mesh_cache_trim(); } /* b572 */
     { extern volatile int p4_cache_flush_pending; extern unsigned p4_mesh_cache_release(void);
       if (p4_cache_flush_pending) p4_cache_flush_pending = 0, p4_mesh_cache_release(), load_release_pending = p4_load_release,
           load_release_late_at = p4_load_release_late ? cache_frame + p4_load_release_late : 0;
@@ -1707,6 +1828,7 @@ int func_003f79b0(void *raster, void *device, int flags)
         if (p4_swz_copy || swz_made)
             p4_log("swz copy %d prescale %d: binds %u made %u prescaled %u (pack %u)\n", p4_swz_copy, p4_swz_prescale, swz_binds,
                    swz_made, swz_prescaled, sprite_pack_hits), swz_binds = swz_made = swz_prescaled = sprite_pack_hits = 0;
+        p4_log("copy retry %d: refused %u retried %u\n", p4_copy_retry, copy_refused, copy_retried), copy_refused = copy_retried = 0; /* b572 */
         p4_log("hwperf n=%u ms=%u cpu_us=%u ge_wait_us=%u present_us=%u\n",
                samples, (after_present - window_start) / 1000,
                cpu_us / samples, ge_us / samples, vblank_us / samples);
@@ -1728,6 +1850,8 @@ int func_003f79b0(void *raster, void *device, int flags)
         extern void p4_memstat_report(void);
         p4_memstat_report();
         arena_report();
+        { void p4_mem_audit_report(void); p4_mem_audit_report(); } /* b584 */
+        { extern int p4_mem_audit; void p4_mem_audit_textures(void); if (p4_mem_audit) p4_mem_audit_textures(); } /* b586 */
         p4_log("frames %d atomics %d skipped %d ptanks %d/%d sectors %d skinned %d other %d tests %d out %d af48 %d\n", frames, atomics_drawn, atomics_skipped, ptanks_drawn, particles_drawn, sectors_drawn, skinned_drawn, pipeline_other, frustum_tests, frustum_out, G32(0xaf48 - 0x10000));
         p4_log("display list peak %u of %u words; draws refused for room %u\n", list_peak_words, (unsigned)LIST_WORDS, list_refused_draws);
         list_peak_words = list_refused_draws = 0;
@@ -1740,10 +1864,11 @@ int func_003f79b0(void *raster, void *device, int flags)
         uv_memo_hits = 0;
         if (rtt_passes)
             p4_log("rtt passes %u clears %u atomics %u 2d %u sampled %u\n", rtt_passes, rtt_clears, rtt_atomics, rtt_2d, rtt_sampled);
-        for (int i = 0; p4_rtt_census && i < RTT_CENSUS && rtt_census[i].g; i++) /* b401 */
+        for (int i = 0; p4_rtt_census && rtt_census && i < RTT_CENSUS && rtt_census[i].g; i++) /* b401 */
             p4_log("rtt census %d: geometry %p vertices %d %s into %dx%d, %u calls per 256 frames\n", i, rtt_census[i].g,
                    rtt_census[i].verts, rtt_census[i].skinned ? "skinned" : "static", rtt_census[i].w, rtt_census[i].h, rtt_census[i].calls);
-        memset(rtt_census, 0, sizeof rtt_census);
+        if (rtt_census)
+            memset(rtt_census, 0, RTT_CENSUS * sizeof *rtt_census);
         rtt_passes = rtt_clears = rtt_atomics = rtt_2d = rtt_sampled = 0;
         { extern void p4_blend_report(void); p4_blend_report(); }
         { extern void p4_census3d_report(void); p4_census3d_report(); }
@@ -1772,6 +1897,8 @@ int func_003f79b0(void *raster, void *device, int flags)
             p4_cache_budget = want;
         }
         p4_log("mesh cache on %d hits %u builds %u misses %u noslot %u bytes %u budget %u heap_free %u guarded_meshes %u\n", p4_mesh_cache, cache_hits, cache_builds, cache_misses, cache_noslot, cache_bytes, p4_cache_budget, heap_free, guard_mesh_draws);
+        p4_log("mesh cache trim %d: freed %u entries %u bytes\n", p4_cache_trim, cache_trimmed, cache_trimmed_bytes); /* b572 */
+        cache_trimmed = cache_trimmed_bytes = 0;
         p4_log("cache audit %d checks %u stale positions %u uvs %u prelight %u vertices %u\n", p4_cache_audit, audit_checks, audit_stale[0], audit_stale[1], audit_stale[2], audit_stale_vertices);
         audit_checks = audit_stale[0] = audit_stale[1] = audit_stale[2] = audit_stale_vertices = 0;
         p4_log("lock memo %d hits %u\n", p4_lock_memo, lock_memo_hits);
@@ -1783,6 +1910,8 @@ int func_003f79b0(void *raster, void *device, int flags)
         void p4_vu0_report(unsigned frames);
         p4_vu0_report(256);
         p4_log("textures swizzled %u bytes %u mipmapped %u mip_bytes %u\n", swizzled_textures, swizzled_bytes, mip_textures, mip_bytes);
+        p4_log("swizzle retry %d: waiting %u noted %u done %u failed %u lost %u\n", p4_swizzle_retry, swz_retry_n,
+               swz_retry_noted, swz_retry_done, swz_retry_failed, swz_retry_lost); /* b572 */
         tex_census_report(); /* b394 */
         churn_report(256);
         if (p4_churn_top)
@@ -1798,7 +1927,12 @@ int func_003f79b0(void *raster, void *device, int flags)
                    skin_disk_misses, skin_disk_us), skin_disk_hits = skin_disk_writes = skin_disk_misses = skin_disk_us = 0;
         if (p4_skin_diff)
             p4_log("skin diff per 256 frames: checked %u differing %u\n", skin_diff_checked, skin_diff_count), skin_diff_checked = skin_diff_count = 0;
-        p4_log("skin non-finite bones out %u per 256 frames\n", skin_nonfinite_bones), skin_nonfinite_bones = 0;
+        /* b564: "out" is past 1e7 (the game parks bones there to hide parts) or NaN/Inf; bind pose: sampled draws with every bone one matrix */
+        p4_log("skin non-finite bones out %u (nan/inf %u) per 256 frames; bind pose draws %u, unskinned %u; ge builds failed %u retried %u\n",
+               skin_nonfinite_bones, skin_nan_bones, bind_pose_hits, skin_unskinned, skin_build_failed, skin_build_retries),
+            p4_log("skin sane vfpu %d per window: fast %u checks %u diffs %u\n", p4_skin_sane_vfpu, skin_sane_fast, skin_sane_checks, skin_sane_diffs),
+            skin_sane_fast = skin_sane_checks = skin_sane_diffs = 0,
+            skin_nonfinite_bones = skin_nan_bones = bind_pose_hits = skin_unskinned = skin_build_failed = skin_build_retries = 0;
         if (strip_batches || strip_failed)
             p4_log("skin strip: batches built as strips %u (list indices %u -> %u), failed checks %u, took %u us; check %d: %u compared, %u differ\n",
                    strip_batches, strip_list_idx, strip_idx, strip_failed, strip_us, p4_strip_check, strip_checks, strip_check_diffs);
@@ -1839,6 +1973,9 @@ int func_003f79b0(void *raster, void *device, int flags)
         cloud_report();
         fx_report();
         sk_report();
+        if (morph_drawn)
+            p4_log("morph per 256 frames: %u atomics with several targets drawn (target 0 only), %u away from target 0\n", morph_drawn, morph_moving);
+        morph_drawn = morph_moving = 0;
         other_report(256);
         hanim_report();
         census2d_report(256);
@@ -1857,6 +1994,14 @@ int func_003f79b0(void *raster, void *device, int flags)
         replay_report(256);
         probe_report(256);
         topology_report(256);
+        { /* b587: since boot, next to the window's */
+            extern int p4_mem_audit;
+            static int boot_v, boot_i;
+            if (pipe_peak_v > boot_v) boot_v = pipe_peak_v;
+            if (pipe_peak_i > boot_i) boot_i = pipe_peak_i;
+            if (p4_mem_audit)
+                p4_log("memaudit pools since boot: vertices %d of %d indices %d of %d\n", boot_v, vertex_cap, boot_i, index_cap);
+        }
         p4_log("pipeline %d peak vertices %d/%d indices %d/%d texture waits %u\n", p4_pipeline, pipe_peak_v, vertex_cap, pipe_peak_i, index_cap, texture_waits);
         p4_log("flip event %d: idle wakeups %u error %x; list cached %d writebacks %u\n", p4_flip_event, flip_wakeups, flip_event_error, p4_list_cached, list_writebacks);
         p4_log("frameskip %d max %d: ticks %u skipped %u debt_us %d cap %d\n", p4_frameskip, p4_frameskip_max, skip_ticks, skipped_frames, skip_debt_us, skip_cap);
@@ -1937,6 +2082,7 @@ int func_003f79b0(void *raster, void *device, int flags)
 static unsigned sky_state[8];
 /* Prepared-list state key: invalidate at every writer, including saved passes. */
 static int sl_state_dirty = 1;
+static unsigned sl_state_seq; /* b621: changes of the render / Sky state so far (world_direct.h, clump direct) */
 
 /* b322 (from MeMeNT0xMoRii's fork, home19): the far fog plane (Sky state 4) comes as a pointer to a float in the
    retail setter; its value is kept, not the pointer. */
@@ -1947,7 +2093,7 @@ void RpSkyRenderStateSet(int state, uintptr_t value)
         memcpy(&value, (const void *)value, sizeof sky_state[state]);
     if (state >= 0 && state < 8 && sky_state[state] != value) {
         sky_state[state] = value;
-        sl_state_dirty = 1;
+        sl_state_dirty = 1, sl_state_seq++;
     }
 }
 
@@ -2036,7 +2182,9 @@ P4_HOT static void stall_flush(void)
         sceGeListUpdateStallAddr(ge_list_executed[0], gu_list->current);
     }
 }
-int p4_exp_scissor = 0; /* experiment: 1 = 3D meshes drawn into a 16x16 corner (vertex work stays, fill goes) */
+/* experiment: 1 = 3D meshes drawn into a 16x16 corner (vertex work stays, fill goes); b532: 2..99 = a centred box
+   that keeps that percentage of the screen's width and height (25: 1/16 of the pixels), for GE time against fill */
+int p4_exp_scissor = 0;
 static int exp_scissor_on;
 /* p4_2d_lean: a 2D draw's state setup leaves the stall address alone. gu_dirty moved it on every call, so each of the
    ~157 2D draws of a dialogue frame made a sceGeListUpdateStallAddr syscall; the draws themselves move it every
@@ -2065,7 +2213,11 @@ static void gu_dirty_body(int flush)
 P4_HOT static void gu_mesh_begin(void)
 {
     if (p4_exp_scissor && !exp_scissor_on) {
-        sceGuScissor(0, 0, 16, 16);
+        if (p4_exp_scissor >= 2 && p4_exp_scissor < 100) {
+            int w = SCREEN_W * p4_exp_scissor / 100, h = SCREEN_H * p4_exp_scissor / 100;
+            sceGuScissor((SCREEN_W - w) / 2, (SCREEN_H - h) / 2, (SCREEN_W + w) / 2, (SCREEN_H + h) / 2);
+        } else
+            sceGuScissor(0, 0, 16, 16);
         exp_scissor_on = 1;
     }
     ui_epoch++; /* b1401: 3D state follows */
@@ -2546,7 +2698,7 @@ static inline void ui_set_state(int state, int value)
 {
     if (render_state[state] != value) {
         render_state[state] = value;
-        sl_state_dirty = 1;
+        sl_state_dirty = 1, sl_state_seq++;
     }
 }
 
@@ -2576,7 +2728,7 @@ void p4_ui_sprite_state(void *raster, unsigned flags, int set_states)
         if (sky_state[2] != blend || sky_state[3] != test) {
             sky_state[2] = blend;
             sky_state[3] = test;
-            sl_state_dirty = 1;
+            sl_state_dirty = 1, sl_state_seq++;
         }
     }
     p4_ui_raster(raster);
@@ -2673,6 +2825,30 @@ int func_003fd520(void *out, Raster *r)
     return 1;
 }
 
+/* b572: see p4_swizzle_retry */
+static void swz_retry_frame(void)
+{
+    if (!p4_swizzle_retry || !swz_retry_n || (int)(cache_frame - swz_retry_at) < 0)
+        return;
+    Raster *r = swz_retry[swz_retry_n - 1];
+    if (r->privateFlags & (PIXELS_LOCKED_READ | PIXELS_LOCKED_WRITE | PALETTE_LOCKED_READ | PALETTE_LOCKED_WRITE)) {
+        swz_retry_at = cache_frame + 8; /* the game is writing it: later */
+        return;
+    }
+    if (!r->originalPixels || swizzle_head(r->originalPixels)) { /* swizzled since, or its pixels gone */
+        swz_retry_n--;
+        return;
+    }
+    unsigned t0 = sceKernelGetSystemTimeLow();
+    swizzle_raster_body(r, 1);
+    swizzle_us += sceKernelGetSystemTimeLow() - t0, swizzle_n++;
+    if (swizzle_head(r->originalPixels)) {
+        swz_retry_n--, swz_retry_done++;
+        raster_changed(r); /* lists, caches and the bound state that named the rows are made again */
+    } else
+        swz_retry_failed++, swz_retry_at = cache_frame + 64;
+}
+
 /* Native texture stream. Each level and the palette start with GIF packets; TRXREG says how wide the upload was. */
 typedef struct {
     int width, height, depth;
@@ -2762,6 +2938,7 @@ void *func_003fd940(void *stream)
         if (r->palette)
             func_003fd520(0, r);
         swizzle_raster(r);
+        swz_retry_note(r); /* b572: no memory for the swizzle: tried again later */
         raster_rows_home(r);
         free(blob);
         return r;
@@ -2899,7 +3076,9 @@ static void tex_census_report(void)
 {
     if (!p4_tex_census || !tex_census || !tc_frames)
         return;
-    static TexCensus *sorted[TC_SLOTS];
+    static TexCensus **sorted; /* heap since b625: .bss is full */
+    if (!sorted && !(sorted = malloc(TC_SLOTS * sizeof *sorted)))
+        return;
     int n = 0;
     float all = 0;
     for (int i = 0; i < TC_SLOTS; i++)
@@ -2908,6 +3087,13 @@ static void tex_census_report(void)
     qsort(sorted, n, sizeof *sorted, tc_order);
     p4_log("tex census %u frames: textures %d full %u; read estimate %u KB a frame (pixels x bits / 8)\n", tc_frames, n, tc_full,
            (unsigned)(all / 8 / 1024 / tc_frames));
+    { /* b605 p4_vram_tex: the ranking it waits for */
+        const Raster *hot[64];
+        int k = 0;
+        for (; k < n && k < 64; k++)
+            hot[k] = sorted[k]->r;
+        vt_choose(hot, k);
+    }
     float share = 0;
     unsigned bytes = 0;
     for (int i = 0; i < n && i < 32; i++) {
@@ -2972,6 +3158,7 @@ enum { GEOMETRY_NATIVE = 0x01000000, MESH_TRISTRIP = 1, MESH_PRIM_MASK = 0xf };
 #include "guard.h"
 #include "mesh.h"
 #include "hanim.h"
+#include "disk_jobs.h" /* b535: pack group reads and skin cache writes off the drawing thread */
 #include "skin.h"
 /* Probe: RwCameraFrustumTestSphere, counted */
 int func_003e8200(char *camera, const float *sphere)
@@ -3278,6 +3465,59 @@ static void matfx_env_log(const Material *material, const unsigned char *e)
            material->colour, (unsigned)texture, texture ? (unsigned)*texture : 0, *(const unsigned *)e,
            (int)(*(const float *)(e + 8) * 1000), *(const int *)(e + 0xc));
 }
+/* b593 p4_matfx_env_vfpu 1: the loop below on the VFPU (three dot products, a reciprocal square root) with the colour
+   computed once per run of equal prelight. Same formula, same vertices. PSP b590, tank battle: 21 env draws, 2,788
+   vertices a frame, inside the tank's OT 0x109 atomics. Not on the GE as skin_env_ge does: PSP b591 (tested and
+   removed): the camera's view matrix carries the view window's scale, so the rotation never has one length and the
+   GE, which normalizes before the matrix, gives other coordinates (all 5,376 draws of a window refused).
+   0: the scalar loop. Check 1 (profiling builds): both, the largest UV difference and colour differences logged. */
+int p4_matfx_env_vfpu = 1;
+#ifdef P4_HW_PROFILE
+int p4_matfx_env_vfpu_check = 0;
+#else
+enum { p4_matfx_env_vfpu_check = 0 };
+#endif
+static unsigned matfx_env_checked, matfx_env_colour_diffs;
+static float matfx_env_max_diff;
+static unsigned matfx_env_colour(unsigned prelit, int has, unsigned material_colour, float coef)
+{
+    unsigned base = modulate_colour(has ? double_colour(prelit) : 0xffffffff, material_colour), c = 0xff000000;
+    for (int s = 0; s < 24; s += 8)
+        c |= (unsigned)((base >> s & 0xff) * coef + 0.5f) << s;
+    return c;
+}
+P4_HOT static void matfx_env_fill_vfpu(Vertex3D *v, const V3 *positions, const V3 *normals, const unsigned *prelit, int count,
+                                       const float r[3][3], unsigned material_colour, float coef)
+{
+    const float half = 0.5f, tiny = 1e-20f;
+    /* C000 C010 C020: the columns of r (one per env axis); S030 1/2; S031 keeps a zero normal from dividing by zero */
+    __asm__ volatile(
+        "lv.s S000, 0(%0)\n lv.s S001, 12(%0)\n lv.s S002, 24(%0)\n"
+        "lv.s S010, 4(%0)\n lv.s S011, 16(%0)\n lv.s S012, 28(%0)\n"
+        "lv.s S020, 8(%0)\n lv.s S021, 20(%0)\n lv.s S022, 32(%0)\n"
+        "lv.s S030, 0(%1)\n lv.s S031, 0(%2)\n"
+        : : "r"(r), "r"(&half), "r"(&tiny), "m"(*(const float (*)[3][3])r), "m"(half), "m"(tiny));
+    unsigned last = prelit ? prelit[0] : 0, colour = matfx_env_colour(last, prelit != 0, material_colour, coef);
+    for (int j = 0; j < count; j++) {
+        if (prelit && prelit[j] != last)
+            last = prelit[j], colour = matfx_env_colour(last, 1, material_colour, coef);
+        __asm__ volatile(
+            "lv.s S100, 0(%1)\n lv.s S101, 4(%1)\n lv.s S102, 8(%1)\n"
+            "vdot.t S110, C000, C100\n vdot.t S111, C010, C100\n vdot.t S112, C020, C100\n"
+            "vdot.t S120, C110, C110\n"
+            "vadd.s S120, S120, S031\n"
+            "vrsq.s S120, S120\n"
+            "vmul.s S120, S120, S030\n"
+            "vscl.p C110, C110, S120\n"
+            "vadd.s S110, S110, S030\n vadd.s S111, S111, S030\n"
+            "sv.s S110, 0(%0)\n sv.s S111, 4(%0)\n"
+            : : "r"(&v[j]), "r"(&normals[j]) : "memory");
+        v[j].colour = colour;
+        const unsigned *p = (const unsigned *)&positions[j];
+        unsigned *o = (unsigned *)&v[j].x;
+        o[0] = p[0], o[1] = p[1], o[2] = p[2];
+    }
+}
 static void matfx_env_pass(const Geometry *g, const V3 *positions, const V3 *normals, const Matrix *model)
 {
     if (!normals) {
@@ -3326,7 +3566,20 @@ static void matfx_env_pass(const Geometry *g, const V3 *positions, const V3 *nor
         unsigned material_colour = modulate ? mesh->material->colour | 0xff000000 : 0xffffffff;
         Vertex3D *v = vertex_pool + vertex_used;
         vertex_used += count;
-        for (int j = 0; j < count; j++) {
+        if (p4_matfx_env_vfpu)
+            matfx_env_fill_vfpu(v, positions, normals, g->preLit, count, r, material_colour, coef);
+        for (int j = 0; p4_matfx_env_vfpu_check && p4_matfx_env_vfpu && j < count; j++) {
+            const V3 *n = &normals[j];
+            float q[3], l = 0;
+            for (int a = 0; a < 3; a++)
+                q[a] = n->x * r[0][a] + n->y * r[1][a] + n->z * r[2][a], l += q[a] * q[a];
+            float k = l > 1e-12f ? 0.5f / sqrtf(l) : 0, du = fabsf(0.5f + q[0] * k - v[j].u), dv = fabsf(0.5f + q[1] * k - v[j].v);
+            if (!(du <= matfx_env_max_diff)) matfx_env_max_diff = du;
+            if (!(dv <= matfx_env_max_diff)) matfx_env_max_diff = dv;
+            matfx_env_colour_diffs += v[j].colour != matfx_env_colour(g->preLit ? g->preLit[j] : 0, g->preLit != 0, material_colour, coef);
+            matfx_env_checked++;
+        }
+        for (int j = 0; j < count && !p4_matfx_env_vfpu; j++) {
             const V3 *n = &normals[j];
             float x = n->x * r[0][0] + n->y * r[1][0] + n->z * r[2][0];
             float y = n->x * r[0][1] + n->y * r[1][1] + n->z * r[2][1];
@@ -3369,11 +3622,17 @@ static void matfx_env_pass(const Geometry *g, const V3 *positions, const V3 *nor
     }
 }
 
+#include "env_list.h" /* b616 */
 void p4_matfx_report(void)
 {
+    el_report();
     if (matfx_env_atomics || matfx_env_no_normals || matfx_env_ge_skin)
         p4_log("matfx env %d atomics %u draws %u vertices %u no normals %u ge skin %u; on the GE %d: batches %u\n", p4_matfx_env, matfx_env_atomics,
                matfx_env_draws, matfx_env_vertices, matfx_env_no_normals, matfx_env_ge_skin, p4_matfx_env_ge, matfx_env_ge_draws);
+    if (p4_matfx_env_vfpu_check && matfx_env_checked)
+        p4_log("matfx env vfpu check: vertices %u, largest uv difference %d/1e6, colours differing %u\n", matfx_env_checked,
+               (int)(matfx_env_max_diff * 1e6f), matfx_env_colour_diffs);
+    matfx_env_checked = matfx_env_colour_diffs = 0, matfx_env_max_diff = 0;
     if (matfx_env_atomics)
         p4_log("matfx env skinned atomics %u (lit %u)\n", matfx_env_skinned, matfx_env_skinned_lit);
     matfx_env_ge_draws = matfx_env_skinned = matfx_env_skinned_lit = 0;
@@ -3388,11 +3647,13 @@ void p4_matfx_report(void)
    lies would explain the 4/17 cupboard: inside by its sphere, crossing the near plane by its vertices. Logged: the
    geometry once, and each 256th frame such an atomic is drawn with its sphere beyond the near plane and a vertex
    in front of it. */
-static struct { const Geometry *g; float over; } sphere_lie_seen[64];
+static struct { const Geometry *g; float over; } *sphere_lie_seen; /* 64, heap since b623: .bss is full */
 static unsigned sphere_lie_n, sphere_lie_hits;
 static void sphere_lie_check(const Geometry *g, char *frame)
 {
     if (!g || SKIN_OF_GEOMETRY(g) || !g->morphTarget || !g->morphTarget->verts || g->numVertices <= 0)
+        return;
+    if (!sphere_lie_seen && !(sphere_lie_seen = calloc(64, sizeof *sphere_lie_seen)))
         return;
     const float *s = g->morphTarget->sphere;
     int k = 0;
@@ -3436,6 +3697,25 @@ static void sphere_lie_check(const Geometry *g, char *frame)
         p4_log("sphere lie drawn: geometry %p sphere beyond near (centre %d, r %d), nearest vertex %d, near %d\n", (const void *)g,
                (int)zc, (int)(s[3] * scale), (int)zmin, (int)near);
 }
+int p4_shadow_draw_off = 0; /* b545 diagnostic: sheared character shadows (mdlUpdateDrawState) not drawn at all */
+/* 2026-11-30 census (docs/dissidia_012_render.md, GE MORPHWEIGHT): every 3D path (atomic_draw, static lists) takes
+   morph target 0 only. Atomics drawn here whose geometry has more targets, and how many of them RW's interpolator
+   (RpAtomic +0x4c: flags, start and end target s16, time, recipTime, position) has away from target 0; the first few
+   are logged. */
+static unsigned morph_drawn, morph_moving, morph_logged;
+static void morph_census(const void *atomic, const Geometry *g)
+{
+    const char *a = atomic;
+    short start = *(const short *)(a + 0x50), end = *(const short *)(a + 0x52);
+    float time = *(const float *)(a + 0x54);
+    int moving = start != 0 || (end != 0 && time != 0);
+    morph_drawn++, morph_moving += moving;
+    if (moving && morph_logged < 16) {
+        morph_logged++;
+        p4_log("morph atomic %p geometry %p v%d targets %d start %d end %d time %d/1000\n", atomic, (const void *)g, g->numVertices,
+               g->numMorphTargets, start, end, (int)(time * 1000));
+    }
+}
 static void *atomic_render_body(void *atomic)
 {
     if (!list_room()) /* b325: the frame list is nearly full */
@@ -3450,7 +3730,7 @@ static void *atomic_render_body(void *atomic)
     cull_atomic_flags = g ? (int)(g->flags & 0xffff) : -1;
     ib_before(g); /* b254: a batch of other atomics is drawn first, so the order holds */
     rtt_atomics += rtt_target != 0;
-    if (rtt_target && p4_rtt_census && g) /* b401: what the game draws into camera textures (the field shadow camera) */
+    if (rtt_target && p4_rtt_census && g && (rtt_census || (rtt_census = calloc(RTT_CENSUS, sizeof *rtt_census)))) /* b401: what the game draws into camera textures (the field shadow camera) */
         for (int i = 0; i < RTT_CENSUS; i++)
             if (!rtt_census[i].g || rtt_census[i].g == g) {
                 rtt_census[i].g = g, rtt_census[i].calls++, rtt_census[i].verts = g->numVertices;
@@ -3465,6 +3745,8 @@ static void *atomic_render_body(void *atomic)
         atomics_skipped++;
         return atomic;
     }
+    if (g->numMorphTargets > 1)
+        morph_census(atomic, g);
     /* p4_fx_direct: effect geometry rebuilt every frame takes its own path (fx_direct.h) */
     if (p4_fx_direct && !shadow_shear_m && fx_marked(atomic)) {
         if (fx_draw(atomic, g, frame)) {
@@ -3473,6 +3755,8 @@ static void *atomic_render_body(void *atomic)
         }
         fx_fallback++;
     }
+    if (shadow_shear_m && p4_shadow_draw_off) /* b545 diagnostic: no character shadows at all (the most they cost) */
+        return atomic;
     if (p4_shadow_capsule && shadow_shear_m && capsule_shadow(atomic, g, frame))
         return atomic;
     if ((p4_probe_flags & 1) || (unsigned)g == p4_probe_geometry || (unsigned)g == p4_probe_geometry2 ||
@@ -3569,6 +3853,7 @@ static void *atomic_render_body(void *atomic)
     prof_begin(PROF_AENV); /* b280: sections for the static atomic's way to its list (aenv aib afp asl) */
     int env = !shadow_shear_m && matfx_geometry_env(g);
     prof_end(PROF_AENV);
+    sp_why = env ? 30 : 98; /* b554 p4_world_prof: where the body went (98: past the env test, no list path taken) */
     matfx_env_atomics += env;
     if (!env) { /* b254 far_lod.h: repeated small scenery in one draw; far static scenery as one untextured mesh */
         int skinned = SKIN_OF_GEOMETRY(g) != 0;
@@ -3577,20 +3862,44 @@ static void *atomic_render_body(void *atomic)
         if (!taken && ib.count)
             ib_flush();
         prof_end(PROF_AIB);
-        if (taken)
+        if (taken) {
+            sp_why = 31;
             return atomic;
-        if (!skinned && sl_memo_try(g, model, normals))
+        }
+        if (!skinned && sl_memo_try(g, model, normals)) {
+            sp_why = 32;
             return atomic;
+        }
         prof_begin(PROF_AFP);
         taken = fp_try(atomic, g, model, normals, skinned);
         prof_end(PROF_AFP);
-        if (taken)
+        if (taken) {
+            sp_why = 33;
             return atomic;
+        }
         prof_begin(PROF_ASL);
         taken = !skinned && sl_try(atomic, g, model, normals); /* b258: one CALL to a prepared list */
         prof_end(PROF_ASL);
         if (taken)
             return atomic;
+    }
+    if (env && p4_env_list & 1 && !SKIN_OF_GEOMETRY(g)) { /* b616 env_list.h: the base draw from a list, the env pass right after it */
+        if (ib.count)
+            ib_flush();
+        int locked = g->locked;
+        sl_env_base = 1;
+        prof_begin(PROF_ASL);
+        int taken = sl_try(atomic, g, model, normals);
+        prof_end(PROF_ASL);
+        sl_env_base = 0;
+        if (taken) {
+            el_base++;
+            prof_begin(PROF_ENVP);
+            if (!el_try(g, g->morphTarget->normals, model, locked))
+                matfx_env_pass(g, g->morphTarget->verts, g->morphTarget->normals, model);
+            prof_end(PROF_ENVP);
+            return atomic;
+        }
     }
     /* the cover ranking is a diagnostic (b121 Heaven: 0.42 Mcycles a frame): only for the experiments that print it */
     int cover_on = p4_cover_stats || p4_exp_ge_time || p4_probe_census;
@@ -3623,7 +3932,8 @@ static void *atomic_draw(void *atomic, Geometry *g, char *frame, const Matrix *m
     if (skin && skin->skinToBone && hierarchy && hierarchy->matrices && !(hierarchy->flags & HIERARCHY_NO_MATRICES)) {
         int env_ge = env && p4_matfx_env_ge && !normals && g->morphTarget->normals; /* b359: the env pass on the GE */
         matfx_env_skinned += env != 0, matfx_env_skinned_lit += env && normals;
-        if (p4_ge_skin && (!normals || g->morphTarget->normals) && !(env && p4_matfx_env_skin && !env_ge)) {
+        skin_why_now = !p4_ge_skin ? CW_GE_OFF : CW_ENV; /* b565: why the CPU skins it, if it does */
+        if (p4_ge_skin && (!normals || g->morphTarget->normals) && !(env && p4_matfx_env_skin && !env_ge) && p4_probe_bind_pose != 2) {
             prof_begin(PROF_GESKIN);
             draw_site = DS_SKIN;
             int done = draw_skinned_ge(g, skin, hierarchy, model, normals != 0, g->flags & 0x40, env_ge);
@@ -3635,8 +3945,9 @@ static void *atomic_draw(void *atomic, Geometry *g, char *frame, const Matrix *m
                 return atomic;
             }
         }
-        const V3 *skinned = skin_vertices(g, skin, hierarchy, 0);
+        const V3 *skinned = p4_probe_bind_pose == 2 ? 0 : skin_vertices(g, skin, hierarchy, 0);
         if (skinned) {
+            skin_cpu_why[skin_why_now]++, skin_cpu_verts += g->numVertices;
             positions = skinned;
             churn_atomic_skinned = 1;
             if (normals) normals = skin_vertices(g, skin, hierarchy, 1);
@@ -3644,15 +3955,37 @@ static void *atomic_draw(void *atomic, Geometry *g, char *frame, const Matrix *m
             skinned_drawn++;
             if (!(hierarchy->flags & HIERARCHY_LOCAL_SPACE))
                 model = shadow_shear_m; /* the bones already stand in the world (b186: a shadow shears them) */
+        } else { /* b564 (issue #28): neither skin path took it, the bind-pose vertices are drawn */
+            static const void *seen[16];
+            static unsigned next, lines;
+            int known = 0;
+            for (int i = 0; i < 16; i++)
+                known |= seen[i] == g;
+            skin_unskinned++;
+            if (!known && (seen[next++ & 15] = g, lines++ < 32))
+                p4_log("bind pose: skinned geometry %p (%d vertices, %d bones) drawn unskinned, hierarchy %p nodes %d\n", (void *)g, g->numVertices,
+                       skin->numBones, (void *)hierarchy, hierarchy->numNodes);
         }
+    } else if (skin) {
+        static unsigned logged;
+        skin_unskinned++;
+        if (logged++ < 8)
+            p4_log("bind pose: skinned geometry %p drawn without bone matrices, hierarchy %p flags %x\n", (void *)g, (void *)hierarchy,
+                   hierarchy ? hierarchy->flags : 0);
     }
     /* the morph target's sphere is in the geometry's space; skinned vertices are not */
     draw_geometry = positions == g->morphTarget->verts ? g : 0; /* CPU-skinned arrays change without a lock */
     draw_meshes(g->mesh, positions, g->numTexCoordSets ? g->texCoords[0] : 0, g->preLit, g->numVertices, model, g->flags & 0x40, normals,
                 positions == g->morphTarget->verts && p4_guard_sphere ? g->morphTarget->sphere : 0);
     draw_geometry = 0;
-    if (env)
-        matfx_env_pass(g, positions, env_normals, model);
+    if (env) {
+        prof_begin(PROF_ENVP);
+        if (positions != g->morphTarget->verts || !el_try(g, env_normals, model, churn_atomic_locked))
+            matfx_env_pass(g, positions, env_normals, model);
+        prof_end(PROF_ENVP);
+    }
+    if (churn_atomic_skinned)
+        skin_tmp_release(); /* b565: the CPU-skinned arrays were read by the draw only */
     churn_atomic_g = 0, churn_atomic_skinned = 0;
     return atomic;
 }
@@ -3916,7 +4249,9 @@ int p4_video_renderer_begin(void)
     gate_at_present = 0;
     sceGuSync(GU_SYNC_FINISH, GU_SYNC_WHAT_DONE);
     unsigned lists, proxies, cluts, released = caches_release_all(&lists, &proxies, &cluts);
-    p4_log("video renderer idle, released %u bytes of caches (static lists %u, far stand-ins %u, clut8 %u)\n", released, lists, proxies, cluts);
+    unsigned groups = static_group_release_all(); /* b530: not at a field load (they hold arena, not heap) */
+    p4_log("video renderer idle, released %u bytes of caches (static lists %u, far stand-ins %u, clut8 %u, static pack groups %u)\n",
+           released + groups, lists, proxies, cluts, groups);
     return 0;
 }
 /* every cache; the GE must have finished every list that reads them */
@@ -3933,10 +4268,51 @@ static unsigned caches_release_all(unsigned *lists, unsigned *proxies, unsigned 
         for (int i = 0; i < SKIN_GEOMETRIES; i++) skin_free(&skin_cache[i]);
     /* b375: the prepared static lists, far stand-ins and CLUT8 copies too (b373: 13 MB of caches, 9.5 MB of them
        never released, while a battle load was refused 545 KB) */
-    *lists = sl_release_all(), *proxies = fp_release_all(), *cluts = clut32_release_all();
+    *lists = sl_release_all() + el_release(1), *proxies = fp_release_all(), *cluts = clut32_release_all();
     while (ge_free_tail != ge_free_head) /* b494: the GE is idle here, the deferred blocks go too (a movie needs them) */
         p4a_free(ge_free_q[ge_free_tail++ & (GE_FREE_N - 1)].p);
     return released + *lists + *proxies + *cluts;
+}
+/* b583 p4_pressure_flush N (frames, 0 off): once memory pressure is over (an arena block or a heap request refused,
+   then N frames without one), every cache is released once, as at a field load, and rebuilt in the room the scene
+   has now. What was built while memory was refused stays in its fallback shape for its life otherwise (static lists
+   recorded with float UVs and uncompiled words, meshes split, entries on RenderWare's body), and the GE's extra reads
+   slow every CPU cache miss through the shared bus. PSP b582, Junes loaded under p4_probe_bind_pose 6, released:
+   56.8 ms CPU (profiled) against 44.6 after a reload; a poked flush took it to 49.3 and the GE wait 2.3 -> 0.06 ms;
+   p4_exp_scissor 1 (no GE fill) left only 2.8 ms of the 11.7 ms gap. A flush is at most once per episode, and the
+   next one waits pf_gap frames (doubling, 1 to 16 minutes at 30 FPS) so memory that stays short cannot make it a
+   cycle. p4_pressure_flush_groups 1: the static pack groups go too (read again from the pack). p4_flush_now (poke):
+   1 caches, 2 caches and groups, at the next frame. */
+int p4_pressure_flush = 300;
+int p4_pressure_flush_groups = 1;
+volatile int p4_flush_now = 0;
+unsigned p4_heap_short_total;
+extern unsigned p4_arena_fail_total;
+static unsigned pf_seen, pf_last, pf_next, pf_gap = 1800, pf_flushes;
+static int pf_episode, pf_groups;
+static void pressure_flush_check(void)
+{
+    extern volatile int p4_cache_flush_pending;
+    if (p4_flush_now) {
+        pf_groups = p4_flush_now >= 2, p4_flush_now = 0;
+        p4_cache_flush_pending = 1;
+        p4_log("pressure flush: poked (groups %d)\n", pf_groups);
+        return;
+    }
+    unsigned total = p4_arena_fail_total + p4_heap_short_total;
+    if (total != pf_seen) {
+        pf_seen = total, pf_last = cache_frame, pf_episode = 1;
+        return;
+    }
+    if (!p4_pressure_flush || !pf_episode || cache_frame - pf_last < (unsigned)p4_pressure_flush || (int)(cache_frame - pf_next) < 0)
+        return;
+    pf_episode = 0, pf_flushes++;
+    pf_next = cache_frame + pf_gap;
+    pf_gap = pf_gap < 28800 ? pf_gap * 2 : 28800;
+    pf_groups = p4_pressure_flush_groups;
+    p4_cache_flush_pending = 1;
+    p4_log("pressure flush %u: %u refusals, quiet %d frames: caches%s released once\n", pf_flushes, total, p4_pressure_flush,
+           pf_groups ? " and static groups" : "");
 }
 static void load_release_check(void)
 {
@@ -3947,8 +4323,10 @@ static void load_release_check(void)
     while ((int)(ge_queued - ge_finished) > 0) /* every queued list done: nothing the GE reads is freed (no list is open) */
         sceKernelDelayThread(100);
     unsigned lists, proxies, cluts, released = caches_release_all(&lists, &proxies, &cluts);
-    p4_log("load release: %u bytes of caches (static lists %u, far stand-ins %u, clut8 %u) in %u us\n", released, lists, proxies, cluts,
-           sceKernelGetSystemTimeLow() - t0);
+    unsigned groups = pf_groups ? static_group_release_all() : 0; /* b583: the GE is idle here */
+    pf_groups = 0;
+    p4_log("load release: %u bytes of caches (static lists %u, far stand-ins %u, clut8 %u, static groups %u) in %u us\n", released, lists,
+           proxies, cluts, groups, sceKernelGetSystemTimeLow() - t0);
 }
 
 /* b340 (issue #12): the last resort of main.c's malloc wrappers for a big block (F023_003.P01 wanted 1.89 MB with
@@ -3981,7 +4359,7 @@ void p4_video_renderer_end(void)
    it held: file reads (any thread), texture swizzles, mesh cache builds, skin builds, static list recording, CLUT8
    copies, 2D copies. "rest" is the frame minus those: the game's own work (parsing what it read, scripts) and the
    draw. What an offline pack could take off a load or a first appearance. 0: off. */
-int p4_hitch_ms = 50;
+int p4_hitch_ms = 0; /* 2026-11-30: off by default (PSP b560 tank battle: on 15.2 FPS, off 21.0; it logs over USB every slow frame); 50 to log */
 static void hitch_check(void)
 {
     extern unsigned p4_io_us, p4_io_bytes;
@@ -4001,4 +4379,163 @@ static void hitch_check(void)
                d[CLUT_MS], d[CLUT_N], d[SWZ_N], (int)ms - (int)known, hitches, total_ms);
     }
     last = now;
+}
+
+/* b584 memory audit: what each port cache holds now (bytes), next to memstat (heap by caller / game tag) and the
+   arena census (p4_arena_sites). One line every 256 frames while p4_mem_audit is set. */
+int p4_mem_audit = 0;
+/* b598 p4_rw_res_probe (poke, test): an entry in the RenderWare resource arena through the wrapped calls, as a path that
+   instances would ask. 1: grow, two entries with a pattern, read back, freed; 2: the same with the growth refused (the
+   wanted size far above the heap). The result line is logged; the poke resets itself. Run 2 first: 1 leaves 3.5 MB. */
+int p4_rw_res_probe = 0;
+static void rw_res_probe(int mode);
+#ifdef P4_PGO_GEN
+volatile int p4_pgo_dump = 0; /* b606 (training build): a poke writes the counters so far to rwsky.gcda (main.c) */
+void p4_pgo_write(void);
+#endif
+void p4_mem_audit_report(void)
+{
+#ifdef P4_PGO_GEN
+    if (p4_pgo_dump)
+        p4_pgo_dump = 0, p4_pgo_write();
+#endif
+    if (p4_rw_res_probe) {
+        int mode = p4_rw_res_probe;
+        p4_rw_res_probe = 0;
+        rw_res_probe(mode);
+    }
+    if (!p4_mem_audit)
+        return;
+    struct mallinfo m = mallinfo();
+    extern unsigned p4_heap_unclaimed(void);
+    p4_log("memaudit caches KB: mesh %u skin_ge %u static_lists %u pack_groups %u pack_local %u anim_tracks %u far %u guard %u\n",
+           cache_bytes >> 10, skin_ge_bytes >> 10, sl_bytes >> 10, sg_live_bytes >> 10, sb_live_bytes >> 10, track_bytes >> 10,
+           fp_bytes >> 10, gr_bytes >> 10);
+    p4_log("memaudit more KB: shadow_mesh %u ptank_spill %u display_lists %u arena used %u of %u\n", sm_bytes >> 10,
+           ptank_spill_bytes >> 10, (unsigned)(2 * sizeof *list_store) >> 10, arena_used >> 10, (unsigned)(arena_end - arena_base) >> 10);
+    p4_log("memaudit heap KB: used %u free %u unclaimed %u | sys free %u max %u\n", m.uordblks >> 10, m.fordblks >> 10,
+           p4_heap_unclaimed() >> 10, (unsigned)sceKernelTotalFreeMemSize() >> 10, (unsigned)sceKernelMaxFreeMemSize() >> 10);
+}
+/* b587 RenderWare's resource arena (PS2 instance data): 3.5 MB that the PSP paths do not fill. psp_hw_debug.py and
+   psp_link.py wrap both calls: the engine start gets p4_rw_res_kb, and every entry request is counted. The first
+   request grows the arena to the game's size before it is served (nothing is in it then), so a path that does
+   instance behaves as before; without room for that the small arena answers.
+   b599: "without room" is found out here, before the engine call: the game's allocator asserts and writes to address 0
+   when it has no memory (chkmemAllocate, b598 probe on the PSP), so RwResourcesSetArenaSize must never be let fail. */
+int p4_rw_res_kb = 16; /* read once, at the engine start; 0: the game's own 3584 KB */
+static unsigned rw_res_game_size, rw_res_size, rw_res_calls, rw_res_failed, rw_res_max, rw_res_retry, rw_res_refused;
+int __real_func_003e22c0(unsigned size);
+int __wrap_func_003e22c0(unsigned size)
+{
+    rw_res_game_size = rw_res_size = size;
+    if (p4_rw_res_kb > 0 && (unsigned)p4_rw_res_kb << 10 < size)
+        rw_res_size = (unsigned)p4_rw_res_kb << 10;
+    return __real_func_003e22c0(rw_res_size);
+}
+void *__real_func_003e1ff0(void *owner, void **ref, int size, void *notify);
+void *__wrap_func_003e1ff0(void *owner, void **ref, int size, void *notify)
+{
+    rw_res_calls++;
+    if ((unsigned)size > rw_res_max)
+        rw_res_max = size;
+    if (rw_res_size < rw_res_game_size && (int)(cache_frame - rw_res_retry) >= 0) {
+        void *room = (malloc)(rw_res_game_size + 64 * 1024); /* the game heap, not the cache arena (the macros above): it releases caches first, returns 0 */
+        if (room) {
+            *(volatile char *)room = 0; /* the compiler may not drop the pair */
+            (free)(room);
+        } else {
+            rw_res_retry = cache_frame + 1800; /* a minute: a low-memory scene must not ask at every request */
+            rw_res_refused++;
+            p4_log("rw resource arena: entry of %d bytes, caller %x: no room for %u KB, the %u KB arena answers\n", size,
+                   (unsigned)__builtin_return_address(0), rw_res_game_size >> 10, rw_res_size >> 10);
+            goto serve;
+        }
+        int grown = __real_func_003e22c0(rw_res_game_size);
+        p4_log("rw resource arena: first entry (%d bytes, caller %x), %u -> %u KB: %s\n", size,
+               (unsigned)__builtin_return_address(0), rw_res_size >> 10, rw_res_game_size >> 10, grown ? "done" : "no memory");
+        if (grown)
+            rw_res_size = rw_res_game_size;
+        else if (!__real_func_003e22c0(rw_res_size)) { /* the old block is gone: no heap to allocate from */
+            rw_res_failed++;
+            if (ref)
+                *ref = 0;
+            return 0;
+        }
+    }
+serve:;
+    void *e = __real_func_003e1ff0(owner, ref, size, notify);
+    rw_res_failed += !e;
+    return e;
+}
+static void rw_res_probe(int mode)
+{
+    extern int func_003e1ea0(void *);
+    static void *ref[2];
+    enum { BYTES = 100 * 1024 };
+    unsigned game = rw_res_game_size, size = rw_res_size;
+    extern int func_003e23e0(void);
+    int before = func_003e23e0();
+    if (mode == 2) { /* a size no heap has: no growth, the small arena must still answer */
+        rw_res_game_size = 0x7000000;
+        rw_res_retry = cache_frame;
+    }
+    void *e[2] = { 0, 0 };
+    int bad = 0;
+    for (int i = 0; i < 2; i++) {
+        e[i] = __wrap_func_003e1ff0(&ref[i], &ref[i], mode == 2 ? 1024 : BYTES, 0);
+        if (e[i]) { /* the caller's data follows the 24-byte RwResEntry header */
+            unsigned *d = (unsigned *)((char *)e[i] + 24), n = (mode == 2 ? 1024 : BYTES) / 4;
+            for (unsigned k = 0; k < n; k++)
+                d[k] = 0x5a5a0000u + i * 0x10000u + k;
+        }
+    }
+    for (int i = 0; i < 2; i++)
+        for (unsigned k = 0; e[i] && k < (mode == 2 ? 1024 : BYTES) / 4u; k++)
+            bad += ((unsigned *)((char *)e[i] + 24))[k] != 0x5a5a0000u + i * 0x10000u + k;
+    int used = func_003e23e0();
+    for (int i = 0; i < 2; i++)
+        if (e[i])
+            func_003e1ea0(e[i]);
+    p4_log("rw resource arena probe %d: entries %x %x refs %x %x, bad words %d, used %d -> %d -> %d bytes, arena %u -> %u KB, failed %u\n",
+           mode, (unsigned)e[0], (unsigned)e[1], (unsigned)ref[0], (unsigned)ref[1], bad, before, used, func_003e23e0(), size >> 10, rw_res_size >> 10, rw_res_failed);
+    if (mode == 2)
+        rw_res_game_size = game, rw_res_retry = cache_frame;
+}
+static void rw_res_report(void)
+{
+    extern int func_003e23e0(void);
+    p4_log("memaudit rw resource arena %u KB used %d bytes; entries asked since boot %u (largest %u) failed %u, growth refused %u\n",
+           rw_res_size >> 10, func_003e23e0(), rw_res_calls, rw_res_max, rw_res_failed, rw_res_refused);
+}
+
+/* b586: rasters by the shape their texels are kept in (KB): swizzled (with mip levels), rows (never swizzled: 2D and
+   locked textures, non-power-of-two), palettes; and the RenderWare resource arena's use (RwResourcesGetArenaUsage) */
+void p4_mem_audit_textures(void)
+{
+    unsigned n_swz = 0, b_swz = 0, b_mip = 0, n_rows = 0, b_rows = 0, n_pal = 0, b_pal = 0, n_npot = 0, b_npot = 0, n_big = 0, b_big = 0;
+    for (int i = 0; i < ra_n; i++) {
+        const Raster *r = ra_list[i];
+        if (!r->originalPixels)
+            continue;
+        const SwizzleHead *h = swizzle_head(r->originalPixels);
+        unsigned level0 = (unsigned)r->stride * r->height;
+        if (h) {
+            unsigned total = h->wbytes * h->rows;
+            int w, hh;
+            for (unsigned l = 1; l < h->levels; l++)
+                b_mip += mip_level_size(r, l, &w, &hh);
+            n_swz++, b_swz += total;
+        } else {
+            n_rows++, b_rows += level0;
+            if ((r->width & (r->width - 1)) || (r->height & (r->height - 1)))
+                n_npot++, b_npot += level0;
+            if (level0 >= 64 * 1024)
+                n_big++, b_big += level0;
+        }
+        if (r->palette && r->depth <= 8)
+            n_pal++, b_pal += 4u << r->depth;
+    }
+    p4_log("memaudit textures KB: swizzled %u in %u (+mips %u) | rows %u in %u (npot %u in %u, >=64K %u in %u) | palettes %u in %u\n",
+           b_swz >> 10, n_swz, b_mip >> 10, b_rows >> 10, n_rows, b_npot >> 10, n_npot, b_big >> 10, n_big, b_pal >> 10, n_pal);
+    rw_res_report();
 }

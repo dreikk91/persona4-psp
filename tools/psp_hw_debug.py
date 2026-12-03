@@ -8,6 +8,7 @@ hardware profiling and emits p4data.bin; tools/psp_release.py packages it.
 import os
 import re
 import struct
+import subprocess
 import shutil
 import tempfile
 import argparse
@@ -24,14 +25,36 @@ from psp_xref import find_gp
 LOAD_BASE = 0x08804000  # main checks the loader used this base before touching retail data
 
 
+def pgo_order(binpath, obj):
+    """b627: linker script lines that put the renderer's hot code together and its cold halves away from it.
+
+    The SDK's script takes .text.* in file order, and there every function's cold part sat right before its hot part (b624:
+    all 218 pairs shared a cache line). A conditional branch into the cold part reaches 128 KB, so the order is cold A,
+    hot A, hot B, cold B, both halves in the same order: no function is further from its cold part than the larger half.
+    ld stops with "relocation truncated" if one does not reach."""
+    size = {}
+    for line in run(binpath / "psp-objdump.exe", "-h", obj).splitlines():
+        f = line.split()
+        if len(f) > 3 and f[0].isdigit() and f[1].startswith(".text.") and int(f[2], 16):
+            size[f[1]] = int(f[2], 16)
+    hot = [n[10:] for n in size if n.startswith(".text.hot.")]
+    total, at, a, b = sum(size[".text.hot." + n] + size.get(".text.unlikely." + n, 0) for n in hot), 0, [], []
+    for n in hot:
+        (a if at < total / 2 else b).append(n)
+        at += size[".text.hot." + n] + size.get(".text.unlikely." + n, 0)
+    order = [".text.unlikely." + n for n in a] + [".text.hot." + n for n in a + b] + [".text.unlikely." + n for n in b]
+    print(f"profile: hot code {sum(size['.text.hot.' + n] for n in hot) >> 10} KB in {len(hot)} functions, kept together", flush=True)
+    return "".join(f"    *rwsky.o({n})\n" for n in order if n in size)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, default=ROOT / "build" / "psplink_diag")
     parser.add_argument("--release", action="store_true", help="Build an XMB release without hardware profiling")
-    parser.add_argument("--asset-packs", type=Path, help="Directory containing p4strips.bin, p4clut.bin and optional p4static.bin, p4sprite.bin")
+    parser.add_argument("--asset-packs", type=Path, help="Directory containing p4strips.bin, p4clut.bin, p4static.bin and optional p4sprite.bin")
     args = parser.parse_args()
-    if args.asset_packs and not all((args.asset_packs / name).is_file() for name in ("p4strips.bin", "p4clut.bin")):
-        parser.error("--asset-packs requires both p4strips.bin and p4clut.bin")
+    if args.asset_packs and not all((args.asset_packs / name).is_file() for name in ("p4strips.bin", "p4clut.bin", "p4static.bin")):
+        parser.error("--asset-packs requires p4strips.bin, p4clut.bin and p4static.bin")
     sdkroot = Path(os.environ["PSPDEV"])
     binpath, sdk = sdkroot / "bin", sdkroot / "psp" / "sdk"
     base = ROOT / "build" / "psp"
@@ -54,11 +77,48 @@ def main():
              f"-I{sdk / 'include'}", f"-I{ROOT / 'port'}"]
     if not args.release:
         flags.append("-DP4_HW_PROFILE=1")
+    # b606 P4_PGO: the renderer (rwsky.c) laid out from an execution profile. gen: counters (poke p4_pgo_dump on the PSP
+    # writes ms0 rwsky.gcda); use: compile with tools/pgo/rwsky.gcda (or P4_PGO_FILE). Unset: as before. Growing
+    # transformations stay off: the instruction cache is 16 KB and the frame's misses are its size.
+    pgo = os.environ.get("P4_PGO", "")
+    pgo_flags = []
+    # GCC names a static function in the profile by the source path and the dump name: the default dump name holds this
+    # build's random folder, and then no static function finds its counters (698 of 900). Source path: the same machine's.
+    pgo_name = ["-dumpdir", "p4pgo-", "-dumpbase", "rwsky.c", "-dumpbase-ext", ".c"]
+    if pgo == "gen":
+        pgo_flags = [*pgo_name, "-fprofile-arcs", "-fprofile-update=single", "-fprofile-info-section=p4_gcov_info", "-DP4_PGO_GEN=1"]
+        flags.append("-DP4_PGO_MAIN=1")
+    elif pgo == "use":
+        profile = Path(os.environ.get("P4_PGO_FILE", ROOT / "tools" / "pgo" / "rwsky.gcda"))
+        if not profile.is_file():
+            raise FileNotFoundError(profile)
+        shutil.copyfile(profile, out / "p4pgo-rwsky.gcda") # where -fprofile-use looks: dump name, working folder (the compile runs in out)
+        pgo_flags = [*pgo_name, "-DP4_PGO_USE=1", "-fprofile-use", "-ffunction-sections", "-fno-dwarf2-cfi-asm", "-mno-explicit-relocs", "-fprofile-correction", "-Wmissing-profile",  # no path: GCC takes one as a folder; rwsky.gcda lies by the object
+                     # function sections: a function and its cold part stay neighbours (a branch reaches 128 KB); dwarf2 cfi: the
+                     # assembler refuses the split functions' frame directives
+                     "-Wcoverage-mismatch", "-Wno-error=coverage-mismatch", "-fno-unroll-loops", "-fno-peel-loops", "-fno-tracer", "-fno-vpt", "-freorder-blocks-and-partition", "-fno-inline-functions",
+                     "-fno-ipa-cp-clone", "-fno-split-loops", "-fno-unswitch-loops", "-fno-tree-vectorize", "-fno-tree-loop-distribute-patterns"]
+    elif pgo:
+        raise SystemExit("P4_PGO is gen or use")
     source_hashes = {}
     for name in PORT:
         source_path = ROOT / "port" / f"{name}.c"
         source_hashes[str(source_path.relative_to(ROOT))] = hashlib.sha256(source_path.read_bytes()).hexdigest()
-        run(binpath / "psp-gcc.exe", *flags, "-c", ROOT / "port" / f"{name}.c", "-o", out / f"{name}.o")
+        command = [binpath / "psp-gcc.exe", *flags, *(pgo_flags if name == "rwsky" else []), "-c", ROOT / "port" / f"{name}.c", "-o", out / f"{name}.o"]
+        if pgo == "use" and name == "rwsky": # say what the profile covered: a profile that is not found changes nothing, silently
+            r = subprocess.run([str(c) for c in command], capture_output=True, text=True, errors="replace", cwd=out)
+            missing = r.stderr.count("not found in profile")
+            if r.returncode or "count data file not found" in r.stderr:
+                raise SystemExit(f"profile-guided build failed:\n{r.stderr[-3000:]}")
+            from psp_reloc_pairs import orphans
+            total, bad, _ = orphans(out / "rwsky.o")
+            (out / 'pgo_warnings.txt').write_text(r.stderr) # which functions lost their counters
+            if bad:
+                raise SystemExit(f"{bad} of {total} HI16 relocations lost their LO16: the PSP would relocate them wrong (psp_reloc_pairs.py)")
+            print(f"profile: {missing} functions without counters, {r.stderr.count('may be out of date')} on other lines since (counters used), "
+                  f"{r.stderr.count('does not match its profile')} with another control flow (counters dropped)", flush=True)
+        else:
+            run(*command)
     for name in PORT_ASM:
         source_path = ROOT / "port" / f"{name}.S"
         source_hashes[str(source_path.relative_to(ROOT))] = hashlib.sha256(source_path.read_bytes()).hexdigest()
@@ -69,6 +129,10 @@ def main():
     assert link_script.count("  _end = .;") == 1
     link_script = link_script.replace("  _end = .;",
         f"  .p4image {PSP_IMAGE - LOAD_BASE:#x} (NOLOAD) : {{ *(.p4image) }}\n  _end = .;")
+    if pgo == "use" and os.environ.get("P4_PGO_ORDER", "1") != "0": # 0: the SDK script's order, for an A/B
+        script = "    *(.text .stub .text.* .gnu.linkonce.t.*)"
+        assert link_script.count(script) == 1
+        link_script = link_script.replace(script, pgo_order(binpath, out / "rwsky.o") + script)
     (stage / "linkfile.prx").write_text(link_script)
     symbols = correct_retail_data_symbols((stage / "symbols.ld").read_text())  # Rush/Stop anchor (persona4-portable 1d0ceec)
     symbols = re.sub(r"= (0x[0-9a-f]+);", lambda m: f"= {int(m[1], 16) - LOAD_BASE:#x};", symbols)
@@ -83,6 +147,7 @@ def main():
     port = [out / f"{name}.o" for name in (*PORT, *PORT_ASM)] + [crash_prx_object(binpath, sdk, out)]  # b495
     wraps = ["sdkSpriteRequestLoad", "sceGuGetMemory", "sceGuDrawArray", "sceGeListUpdateStallAddr", "func_00397c40",
              "malloc", "calloc", "realloc", "memalign", "free",  # b166 memory census (main.c), as psp_link
+             "func_003e22c0", "func_003e1ff0",  # b587 RenderWare resource arena (rwsky.c)
              "sceKernelSleepThread", "sceKernelSleepThreadCB"]  # b416 ee.c: every sleep in the watchdog's ring
     if not args.release:
         wraps += ["mdlQueueModelForDraw", "mdlComputeIndexedAttachMatrix", "qsort",
@@ -91,7 +156,7 @@ def main():
                   "FldResource_QueueDrawCallbacksSecondary", "PrimAllocQueueNode", "PrimAppendNode",
                   "func_003d5bc0", "func_003d5e40", "func_003d5e90", "func_003d5840", "func_003e9680",
                   "p4r_003ed7e0", "func_003e9cb0", "mdlEffectListInvokeEach",  # b263 frame sync, RwFrameTransform
-                  "func_003e9700", "p4r_003e9700",
+                  "func_003e9700", "p4r_003e9700", "func_003bfae0", "RwCameraFrustumTestSphere",  # b567 shadow walk timing (shadow_capsules.h)
                   "func_00394d70", "func_00394e70", "FldFrame_RaycastFieldWorlds", "FldFrame_RaycastSelectedWorld",  # b464 collision
                   "mdlEffectListSetUniformScale", "mdlEffectListReleaseHandles", "mdlEffectListRefreshHandles",
                   "mdlSetWrapperValue", "mdlClearWrapperHandle", "mdlRefreshSecondaryEffect", "mdlHasActiveMode",  # b475
@@ -110,7 +175,7 @@ def main():
         f"-specs={sdk / 'lib' / 'prxspecs'}", f"-Wl,-q,-T{(stage / 'linkfile.prx').as_posix()}",
         "-Wl,--allow-multiple-definition", *[f"-Wl,--wrap={name}" for name in wraps],
         *port, sdk / "lib" / "prxexports.o", marks[0],
-        stage / "stubs.o", stage / "reasm.o", f"@{rsp.as_posix()}", marks[1], stage / "symbols.ld", *LIB_FLAGS, "-o", elf)
+        stage / "stubs.o", stage / "reasm.o", f"@{rsp.as_posix()}", marks[1], stage / "symbols.ld", *(["-lgcov"] if pgo == "gen" else []), *LIB_FLAGS, "-o", elf)
     run(binpath / "psp-fixup-imports.exe", elf)
     print(f"Validated {check_import_ranges(elf)} PSP import libraries", flush=True)
     nm = run(binpath / "psp-nm.exe", elf)

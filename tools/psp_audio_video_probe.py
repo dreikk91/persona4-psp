@@ -34,7 +34,7 @@ def main():
         elf = work / 'probe.elf'
         run(binaries / 'psp-gcc.exe', '-G0', f'-L{sdk / "lib"}', '-Wl,-zmax-page-size=128',
             f'-specs={sdk / "lib/prxspecs"}', f'-Wl,-q,-T{sdk / "lib/linkfile.prx"}',
-            *objects, sdk / 'lib/prxexports.o', '-lpspmpeg', '-lpspdmac', '-lpspsascore',
+            *objects, sdk / 'lib/prxexports.o', '-lpspmpeg', '-lpspmpegbase', '-lpspdmac', '-lpspsascore',
             '-Wl,-u,sceUtilityGetSystemParamInt', '-lpsputility', '-lpspaudio', '-lpspdisplay',
             '-lpspctrl', '-lpspdebug', '-lpspge', '-lpsppower', '-lm', '-o', elf)
         run(binaries / 'psp-fixup-imports.exe', elf)

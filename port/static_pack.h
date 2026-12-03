@@ -5,8 +5,20 @@
 #include <math.h>
 
 enum { P4ST_MAGIC = 0x54533450, P4ST_ENTRY = 0x31534750, P4ST_WORLD = 0x32534750,
-       P4ST_MAX_BYTES = 1 << 20, P4ST_BATCH_TRIANGLES = 64, P4ST_BATCH_WORDS = 6 };
+       P4ST_MAX_BYTES = 1 << 20, P4ST_BATCH_TRIANGLES = 64 };
 typedef struct { uint32_t key, check, offset, bytes, hash; } P4StaticIndex;
+/* b530 v2: one row a disc file (tools/psp_static_pack.py): its entries, read in one go when the game opens the file */
+typedef struct { uint32_t path, offset, bytes, count; } P4StaticGroup;
+/* b532 v3: local entries in the GE's own compact form, as the static lists' b393/b411 rewrite: no index buffers (the
+   vertices in drawing order) and 5650 colour (local entries are opaque). PSP, Heaven: the v2 entries' indexed 8888
+   vertices cost the GE +10 ms a frame while their triangles were drawn (docs/static_pack_ge.md). World packets keep
+   their indexed 8888 batches (CPU clip reads them). */
+enum { P4ST_VERSION = 3 };
+/* a local entry's vertex: u16 UV, 5650 colour, s8 normal (lit), s8/s16 position; GE alignment (each part on its own
+   size, the vertex on its largest part) */
+static unsigned p4_static_local_type(unsigned lit, unsigned bits) { return 2 | 4 << 2 | (lit ? 1 << 5 : 0) | (bits == 8 ? 1 : 2) << 7; }
+static unsigned p4_static_local_position(unsigned lit, unsigned bits) { return lit ? (bits == 8 ? 9 : 10) : 6; }
+static unsigned p4_static_local_stride(unsigned lit, unsigned bits) { return lit ? (bits == 8 ? 12 : 16) : (bits == 8 ? 10 : 12); }
 typedef struct {
     uint32_t magic, vertices, meshes, lit, bits, stride, vtype, mesh_offset;
     float centre[3], scale, uv[4], lo[3], hi[3];
@@ -32,51 +44,42 @@ static int p4_static_range(unsigned offset, unsigned count, unsigned stride, uns
 
 static unsigned p4_static_align(unsigned bytes) { return (bytes + 15) & ~15u; }
 
+/* b538 world v3: per mesh, runs of plain vertices back to back (a strip or a list each, no index buffer), a batch row
+   per run (box, the run's vertex offset, its PRIM), and one prepared list VTYPE, BASE, VADDR, the PRIMs, RET */
 static int p4_static_validate_world(const P4StaticHeader *h, unsigned bytes, const P4StaticMesh *m, unsigned start)
 {
     const char *base = (const void *)h;
     if (h->batch_offset != start || !h->batches ||
         !p4_static_range(start, h->batches, sizeof(P4StaticBatch), bytes)) return 0;
     const P4StaticBatch *b = (const void *)(base + start);
-    unsigned vertex = p4_static_align(start + h->batches * sizeof *b);
-    unsigned packed = m->vertices;
-    if (packed < h->vertices || packed > 65535 || !p4_static_range(vertex, packed, h->stride, bytes)) return 0;
-    unsigned next = p4_static_align(vertex + packed * h->stride), first = 0;
+    unsigned first = 0, at = p4_static_local_position(h->lit, 16), next = p4_static_align(start + h->batches * sizeof *b);
     float step = h->scale / 32768;
     for (unsigned i = 0; i < h->meshes; i++, m++) {
-        if (m->vertex != vertex || m->vertices != packed || m->vtype != (h->vtype | 2 << 11) ||
-            m->index != next || m->prim != first || m->words < 7 || (m->words - 1) % P4ST_BATCH_WORDS ||
-            !p4_static_range(m->index, m->count, 2, bytes) ||
-            m->commands != p4_static_align(m->index + m->count * 2) ||
-            !p4_static_range(m->commands, m->words, 4, bytes)) return 0;
+        unsigned runs = m->words - 4;
+        if (m->vertex != next || m->index || m->vtype != h->vtype || m->prim != first || m->words < 5 || runs > h->batches - first ||
+            !p4_static_range(m->vertex, m->vertices, h->stride, bytes) || m->count != m->vertices ||
+            m->commands != p4_static_align(m->vertex + m->vertices * h->stride) || !p4_static_range(m->commands, m->words, 4, bytes))
+            return 0;
         const uint32_t *w = (const void *)(base + m->commands);
-        unsigned batches = (m->words - 1) / P4ST_BATCH_WORDS, end = m->index + m->count * 2;
-        if (batches > h->batches - first || w[m->words - 1] != 0x0b000000) return 0;
-        for (unsigned j = 0; j < batches; j++, w += P4ST_BATCH_WORDS, b++, first++) {
+        if (w[0] != (0x12000000 | m->vtype) || w[1] != 0x10000000 || w[2] != (0x01000000 | m->vertex) || w[m->words - 1] != 0x0b000000)
+            return 0;
+        unsigned vertex = m->vertex;
+        for (unsigned j = 0; j < runs; j++, b++, first++) {
             unsigned prim = b->command >> 16, count = b->command & 0xffff;
-            if (b->index != next || count < 3 || count > P4ST_BATCH_TRIANGLES * 3 ||
-                (prim != 4 && (prim != 3 || count % 3)) ||
-                !p4_static_range(next, count, 2, end) ||
-                w[0] != (0x12000000 | m->vtype) || w[1] != 0x10000000 || w[2] != (0x01000000 | vertex) ||
-                w[3] != 0x10000000 || w[4] != (0x02000000 | next) || w[5] != (0x04000000 | b->command)) return 0;
+            if (b->index != vertex || count < 3 || count > P4ST_BATCH_TRIANGLES * 3 || (prim != 4 && (prim != 3 || count % 3)) ||
+                w[3 + j] != (0x04000000 | b->command)) return 0;
             for (int k = 0; k < 3; k++)
                 if (!(b->lo[k] >= h->lo[k] && b->hi[k] <= h->hi[k] && b->lo[k] <= b->hi[k])) return 0;
-            const uint16_t *ix = (const void *)(base + next);
-            unsigned triangles = 0;
             for (unsigned k = 0; k < count; k++) {
-                if (ix[k] >= packed) return 0;
-                if (prim == 4 && k >= 2 && ix[k] != ix[k-1] && ix[k] != ix[k-2] && ix[k-1] != ix[k-2])
-                    triangles++;
-                const int16_t *p = (const void *)(base + vertex + ix[k] * h->stride + 8 + h->lit * 4);
+                const int16_t *q = (const void *)(base + vertex + k * h->stride + at);
                 for (int axis = 0; axis < 3; axis++) {
-                    float x = h->centre[axis] + p[axis] * step;
+                    float x = h->centre[axis] + q[axis] * step;
                     if (x < b->lo[axis] || x > b->hi[axis]) return 0;
                 }
             }
-            if (prim == 4 && (!triangles || triangles > P4ST_BATCH_TRIANGLES)) return 0;
-            next += count * 2;
+            vertex += count * h->stride;
         }
-        if (next != end) return 0;
+        if (vertex != m->vertex + m->vertices * h->stride) return 0;
         next = p4_static_align(m->commands + m->words * 4);
     }
     return first == h->batches && next == p4_static_align(bytes);
@@ -91,8 +94,11 @@ static int p4_static_validate(const void *data, unsigned bytes)
     if ((!world && h->magic != P4ST_ENTRY) || !h->vertices || h->vertices > 65535 || !h->meshes || h->meshes > 32 || h->lit > 1 ||
         (h->bits != 8 && h->bits != 16) || h->mesh_offset != sizeof *h ||
         !p4_static_range(h->mesh_offset, h->meshes, sizeof(P4StaticMesh), bytes)) return 0;
-    unsigned type = 2 | 7 << 2 | (h->lit ? 1 << 5 : 0) | (h->bits == 8 ? 1 : 2) << 7;
-    unsigned stride = 8 + h->lit * 4 + (h->bits == 8 ? 4 : 8);
+    /* b538: world packets in the local vertex layout too, 5650 or (translucent prelight) 4444 colour */
+    unsigned type = p4_static_local_type(h->lit, h->bits);
+    if (world && h->vtype == (type & ~(7u << 2) | 6u << 2))
+        type = h->vtype;
+    unsigned stride = p4_static_local_stride(h->lit, h->bits);
     if (h->vtype != type || h->stride != stride || !(h->scale > 0) || !isfinite(h->scale) ||
         (world ? (h->bits != 16 || (h->scale != 8192 && h->scale != 16384)) :
          h->scale != 0.25f * (h->bits == 8 ? 128 : 32768))) return 0;
@@ -104,17 +110,11 @@ static int p4_static_validate(const void *data, unsigned bytes)
     unsigned start = h->mesh_offset + h->meshes * sizeof *m;
     if (world) return p4_static_validate_world(h, bytes, m, start);
     for (unsigned i = 0; i < h->meshes; i++, m++) {
-        int indexed = m->index != 0;
-        if (!m->vertices || m->vertices > 65535 || !m->count || m->count > 65535 ||
+        if (!m->vertices || m->vertices > 65535 || m->count != m->vertices || m->index ||
             (m->prim != 3 && m->prim != 4) || (m->prim == 3 && m->count % 3) || m->count < 3 ||
-            m->vtype != (type | (indexed ? 2 << 11 : 0)) || m->words != (indexed ? 13u : 11u) ||
-            (m->vertex & 15) || (m->commands & 15) || (m->index & 15) || m->vertex < start || m->commands < start ||
+            m->vtype != type || m->words != 11u ||
+            (m->vertex & 15) || (m->commands & 15) || m->vertex < start || m->commands < start ||
             !p4_static_range(m->vertex, m->vertices, stride, bytes) || !p4_static_range(m->commands, m->words, 4, bytes)) return 0;
-        if (indexed) {
-            if (m->index < start || !p4_static_range(m->index, m->count, 2, bytes)) return 0;
-            const uint16_t *ix = (const void *)((const char *)data + m->index);
-            for (unsigned j = 0; j < m->count; j++) if (ix[j] >= m->vertices) return 0;
-        } else if (m->vertices != m->count) return 0;
         const uint32_t *w = (const void *)((const char *)data + m->commands);
         unsigned box = w[2] & 0xffffff, ret = m->commands + (m->words - 1) * 4;
         if (box < start || (box & 15) || !p4_static_range(box, 8, 6, bytes) ||
@@ -122,7 +122,6 @@ static int p4_static_validate(const void *data, unsigned bytes)
             w[4] != 0x10000000 || w[5] != (0x09000000 | ret) || w[6] != (0x12000000 | m->vtype) ||
             w[7] != 0x10000000 || w[8] != (0x01000000 | m->vertex) ||
             w[m->words - 2] != (0x04000000 | m->prim << 16 | m->count) || w[m->words - 1] != 0x0b000000) return 0;
-        if (indexed && (w[9] != 0x10000000 || w[10] != (0x02000000 | m->index))) return 0;
     }
     return 1;
 }
@@ -189,11 +188,8 @@ static void p4_static_relocate(void *data, uint32_t address)
     P4StaticMesh *m = (void *)((char *)data + h->mesh_offset);
     for (unsigned i = 0; i < h->meshes; i++, m++) {
         uint32_t *w = (void *)((char *)data + m->commands);
-        if (h->magic == P4ST_WORLD) {
-            for (unsigned j = 0; j + 1 < m->words; j += P4ST_BATCH_WORDS) {
-                p4_static_address(w + j + 1, w + j + 2, address + m->vertex);
-                p4_static_address(w + j + 3, w + j + 4, address + (w[j + 4] & 0xffffff));
-            }
+        if (h->magic == P4ST_WORLD) { /* b538: one VADDR a mesh; the batch rows keep offsets (static_world.h adds the block) */
+            p4_static_address(w + 1, w + 2, address + m->vertex);
             continue;
         }
         p4_static_address(w + 1, w + 2, address + (w[2] & 0xffffff));
@@ -201,5 +197,52 @@ static void p4_static_relocate(void *data, uint32_t address)
         p4_static_address(w + 7, w + 8, address + m->vertex);
         if (m->index) p4_static_address(w + 9, w + 10, address + m->index);
     }
+}
+/* b530: p4_static_relocate undone (a P4ST_ENTRY packet relocated at address back to offsets), to save a copy */
+static void p4_static_unrelocate(void *data, uint32_t address)
+{
+    P4StaticHeader *h = data;
+    P4StaticMesh *m = (void *)((char *)data + h->mesh_offset);
+    for (unsigned i = 0; i < h->meshes; i++, m++) {
+        uint32_t *w = (void *)((char *)data + m->commands);
+        static const int pair[4][2] = { { 1, 2 }, { 4, 5 }, { 7, 8 }, { 9, 10 } };
+        for (int k = 0; k < (m->index ? 4 : 3); k++) {
+            uint32_t *base = w + pair[k][0], *low = w + pair[k][1];
+            p4_static_address(base, low, ((*base & 0xf0000) << 8 | (*low & 0xffffff)) - address);
+        }
+    }
+}
+/* b531: the words of one recorded pack draw (static_pack_keep): state words and CALLs to the packet's own templates
+   only. No vertex/index addresses, jumps, ends, signals or matrices (the caller sets the model, the frame the
+   camera), and no template that CALLs again: frame list -> recorded list -> template is the GE's two return
+   addresses (RADR1/RADR2). 1: the words may be kept; 0: none; -(k + 1): word k may not. */
+static uint32_t p4_static_list_delta; /* b605 p4_vram_lists: templates CALLed from their eDRAM copy (0: from RAM) */
+static int p4_static_list_words(const P4StaticHeader *h, const uint32_t *w, int n)
+{
+    const P4StaticMesh *p = (const void *)((const char *)h + h->mesh_offset);
+    uint32_t base = 0;
+    for (int k = 0; k < n; k++) {
+        uint32_t c = w[k] >> 24;
+        if (c == 0x10)
+            base = w[k];
+        if (c == 0x01 || c == 0x02 || c == 0x08 || c == 0x09 || c == 0x0b || c == 0x0c || c == 0x0e || c == 0x0f ||
+            (c >= 0x3a && c <= 0x3f))
+            return -(k + 1);
+        if (c != 0x0a)
+            continue;
+        uint32_t at = (base & 0xf0000) << 8 | (w[k] & 0xffffff);
+        int found = 0;
+        for (uint32_t i = 0; i < h->meshes && !found; i++)
+            if ((((uint32_t)(uintptr_t)h + p[i].commands + p4_static_list_delta) & 0x0fffffff) == at) {
+                const uint32_t *t = (const void *)((const char *)h + p[i].commands);
+                for (uint32_t j = 0; j < p[i].words; j++)
+                    if (t[j] >> 24 == 0x0a)
+                        return -(k + 1);
+                found = 1;
+            }
+        if (!found)
+            return -(k + 1);
+    }
+    return n > 0;
 }
 #endif

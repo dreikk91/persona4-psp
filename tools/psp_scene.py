@@ -133,8 +133,28 @@ def main():
     if 'p4_scene_req' not in symbols:
         raise SystemExit(f'{elf} has no p4_scene_req: build b290 or later')
     req = symbols['p4_scene_req']
-    lines = [f'pokew 0x{req + 4 * (i + 1):08x} 0x{n & 0xffffffff:08x}' for i, n in enumerate(numbers)]
-    lines += [f'pokew 0x{req:08x} 0x{code:08x}', 'dcache w']
+    # 2026-12-03: the arguments are read back before the trigger goes: they share a cache line with words the game
+    # writes, and b613 once saw field 9 / room 0 for a request of room 4 (a black scene that hangs the next reset).
+    args_poke = [f'pokew 0x{req + 4 * (i + 1):08x} 0x{n & 0xffffffff:08x}' for i, n in enumerate(numbers)] + ['dcache w']
+    flush = [f'echo DBG_FLUSH_A{i}' for i in range(30)]
+    for attempt in range(6):
+        mark = log.stat().st_size
+        with (session / 'commands.txt').open('a', encoding='utf-8') as f:
+            f.write('\n'.join(args_poke + [f'peekw 0x{req + 4 * (i + 1):08x}' for i in range(4)] + flush) + '\n')
+        until = time.time() + 15
+        seen = 0
+        while time.time() < until and seen < 4:
+            time.sleep(0.5)
+            with log.open('rb') as f:
+                f.seek(mark)
+                new = f.read().decode('utf-8', 'replace')
+            seen = sum(bool(re.search(rf'0x{req + 4 * (i + 1):08X}: 0x{n & 0xffffffff:08X}', new, re.I)) for i, n in enumerate(numbers))
+        if seen == 4:
+            break
+        print(f'arguments not confirmed ({seen} of 4), again', flush=True)
+    else:
+        raise SystemExit('the arguments were never read back: no request sent')
+    lines = [f'pokew 0x{req:08x} 0x{code:08x}', 'dcache w']
     start = len(text)
     with (session / 'commands.txt').open('a', encoding='utf-8') as f:
         f.write('\n'.join(lines) + '\n' + ''.join(f'echo DBG_FLUSH_{i}\n' for i in range(40)))

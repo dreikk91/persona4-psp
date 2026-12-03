@@ -22,9 +22,15 @@
    0: the retail passes' logic (every entry through the body), as b452. */
 int p4_world_direct_check = 0; /* b461: on (PSP Heaven 41.0 -> 37.9 ms, Junes 52.8 -> 44.4 ms, profiled; picture unchanged, check 0 list diffs) */
 
-enum { WD_NONE, WD_CALL, WD_CULL };
+/* b538 WD_PACK: an atomic whose body drew a world packet (P4ST_WORLD) partly inside the guard band: next frames
+   call static_pack_try with the entry's matrix directly (runs inside as prepared PRIM ranges, crossing runs cut in
+   place), no RenderWare body. list holds the packet header it was learned with. */
+enum { WD_NONE, WD_CALL, WD_CULL, WD_PACK };
+int p4_world_pack = 1; /* b538: 0 = the body as before for those atomics (A/B) */
+static unsigned wd_pack;
 typedef struct {
     const void *node, *atomic, *frame, *g, *e, *eatom;
+    const EnvList *el; unsigned elbuilt; /* b617: the env pass right after the base list (0: none) */
     const unsigned *list;
     unsigned draws, built, state, bits, light, texgen, epoch, camkey, materials;
     const void *camera;
@@ -47,7 +53,7 @@ static unsigned wd_stale, wd_rechecked, wd_direct, wd_moved, wd_culled, wd_body,
 static unsigned wd_why_us[W_N], wd_not_us[N_N]; /* b457: the body's time by reason (us per 256 frames) */
 /* b457: the geometries that take the body most (not kept, or crossing the guard band), by time */
 enum { WD_TOP = 8 };
-static struct { const Geometry *g; unsigned calls, us; int why, env, has, list, slwhy, split, meshes, retry, nv, nm, gflags; } wd_top[WD_TOP]; /* b488: the geometry's numbers taken when noted: it may be freed by the report (b485-b487 crash after a scene change) */
+static struct { const Geometry *g; unsigned calls, us; int why, env, has, list, slwhy, split, meshes, retry, nv, nm, gflags, sp; } wd_top[WD_TOP]; /* b488: the geometry's numbers taken when noted: it may be freed by the report (b485-b487 crash after a scene change) */
 static const StaticList *wd_sl_peek(const void *atomic) /* sl_find without making an entry */
 {
     if (!sl_table)
@@ -68,7 +74,7 @@ static void wd_top_note(const void *atomic, const Geometry *g, unsigned us, int 
     if (!wd_top[k].g)
         wd_top[k].g = g, wd_top[k].calls = wd_top[k].us = 0, wd_top[k].why = why;
     wd_top[k].calls++, wd_top[k].us += us;
-    wd_top[k].nv = g->numVertices, wd_top[k].nm = g->mesh->numMeshes, wd_top[k].gflags = g->flags;
+    wd_top[k].nv = g->numVertices, wd_top[k].nm = g->mesh->numMeshes, wd_top[k].gflags = g->flags, wd_top[k].sp = sp_why;
     const StaticList *e = wd_sl_peek(atomic);
     wd_top[k].env = matfx_geometry_env(g), wd_top[k].has = e != 0, wd_top[k].list = e && e->list, wd_top[k].slwhy = e ? e->why : -1;
     wd_top[k].split = e && e->split, wd_top[k].meshes = e && e->meshes, wd_top[k].retry = e ? (int)(e->retry - cache_frame) : 0;
@@ -120,6 +126,11 @@ static float wd_cover(const float *s, const Matrix *model)
     return c > 1 ? 1 : c;
 }
 
+/* b578 p4_wd_trim N: a list not drawn for N frames gives its entry array back. Before, a slot kept its array for the
+   next owner and a scene's lists stayed until all 96 slots had been taken: PSP b577 (p4_arena_sites), Junes and a
+   battle in turn, +250 KB of arena a trip from these arrays (96 -> 192 -> 232 KB at one site). 0: as b577. */
+int p4_wd_trim = 300;
+static unsigned wd_trimmed;
 static WdList *wd_list(const void *record, int head)
 {
     if (!wd_lists && !(wd_lists = calloc(WD_LISTS, sizeof *wd_lists)))
@@ -127,6 +138,11 @@ static WdList *wd_list(const void *record, int head)
     WdList *free_slot = 0, *old = 0;
     for (int i = 0; i < WD_LISTS; i++) {
         WdList *l = &wd_lists[i];
+        if (p4_wd_trim > 0 && l->record && l->record != record && cache_frame - l->used > (unsigned)p4_wd_trim) {
+            free(l->e);
+            memset(l, 0, sizeof *l);
+            wd_trimmed++;
+        }
         if (l->record == record && l->head == head) {
             l->used = cache_frame;
             return l;
@@ -275,6 +291,7 @@ extern float *func_003bfae0(void *atomic); /* RpAtomicGetWorldBoundingSphere */
 extern void *func_003c21e0(void *geometry, void *callback, void *data); /* RpGeometryForAllMaterials */
 extern int K_Clump_CheckSentinelFrameCb(void *material, int *found);
 
+enum { WD_NOGATE = 1000 }; /* b617: not from a bucket (clump direct) */
 /* the retail entry body: sphere, frustum, vertex alpha, gate, callback. 1: the callback ran, 0: gate off, -1: outside */
 static int wd_body_call(const unsigned char *node, int gate)
 {
@@ -287,7 +304,7 @@ static int wd_body_call(const unsigned char *node, int gate)
         D_00887304[0](0xE, &saved);
         D_00887300[0](0xE, 0);
     }
-    if ((&iGpffffaf60)[gate] == 1) {
+    if (gate == WD_NOGATE || (&iGpffffaf60)[gate] == 1) {
         ((void *(*)(void *))*(void **)((char *)atomic + 0x48))(atomic);
         ran = 1;
     }
@@ -304,7 +321,8 @@ static void wd_learn(WdEntry *w, const unsigned char *node, int gate, int why)
     const Geometry *g = *(Geometry **)((char *)atomic + ATOMIC_GEOMETRY);
     WdEntry old = *w;
     w->kind = WD_NONE, w->vis_known = 0;
-    wd_seen = 0, wd_watch = 1;
+    wd_seen = 0, wd_watch = 1, el_seen = 0;
+    sp_why = 99; /* stays 99: the body never asked sl_try */
     unsigned calls = mesh_draw_calls, t0 = sceKernelGetSystemTimeLow();
     int ran = wd_body_call(node, gate);
     unsigned us = sceKernelGetSystemTimeLow() - t0;
@@ -328,7 +346,7 @@ static void wd_learn(WdEntry *w, const unsigned char *node, int gate, int why)
     if (n < 0)
         n = wd_seen == 0 ? N_NONE : wd_seen != 1 ? N_MULTI : !g ? N_NONE :
             *(void **)((char *)atomic + 0x48) != (void *)func_003be9f0 ? N_CB :
-            mesh_draw_calls - calls != wd_got.draws || !wd_got.model ? N_DRAWS : -1;
+            mesh_draw_calls - calls != wd_got.draws + (el_seen && wd_got.memo == 0 ? (unsigned)el_seen->draws : 0) || !wd_got.model ? N_DRAWS : -1;
     if (n >= 0) {
         wd_not[n] += ran > 0;
         wd_not_us[n] += us;
@@ -337,8 +355,13 @@ static void wd_learn(WdEntry *w, const unsigned char *node, int gate, int why)
         return;
     }
     const StaticList *e = wd_got.e;
-    w->kind = WD_CALL, w->atomic = atomic, w->frame = *(void **)((char *)atomic + ATOMIC_FRAME), w->g = g, w->e = e;
+    if (wd_got.memo == 2 && !p4_world_pack) {
+        wd_not[N_NONE] += ran > 0;
+        return;
+    }
+    w->kind = wd_got.memo == 2 ? WD_PACK : WD_CALL, w->atomic = atomic, w->frame = *(void **)((char *)atomic + ATOMIC_FRAME), w->g = g, w->e = e;
     w->eatom = e->atomic, w->valpha = *(const int *)(node + 4) == 1, w->materials = sl_material_key(g);
+    w->el = el_seen, w->elbuilt = el_seen ? el_seen->built : 0;
     w->list = wd_got.list, w->draws = wd_got.draws, w->built = e->built;
     w->lit = wd_got.lit, w->memo = wd_got.memo, w->flags = g->flags & 0xffff;
     w->model = *wd_got.model;
@@ -348,7 +371,7 @@ static void wd_learn(WdEntry *w, const unsigned char *node, int gate, int why)
     w->state = wd_got.state, w->bits = wd_got.bits, w->light = w->lit ? wd_light() : 0;
     /* b456: a far stand-in candidate keeps fp_try's decision (its list is the stand-in's when far, or the atomic's
        own when near or when the stand-in was refused); taken again here when the camera or the matrix moved */
-    w->fp = p4_far_proxy > 0 && g->numVertices >= p4_far_proxy_min_vertices && g->mesh->numMeshes >= 2;
+    w->fp = w->kind == WD_CALL && p4_far_proxy > 0 && g->numVertices >= p4_far_proxy_min_vertices && g->mesh->numMeshes >= 2;
     if (w->fp) {
         float size = wd_cover(w->sphere, &w->model) * 100000.0f;
         int was = e->atomic == (const char *)atomic + 1;
@@ -356,7 +379,7 @@ static void wd_learn(WdEntry *w, const unsigned char *node, int gate, int why)
     }
     w->texgen = texture_generation, w->epoch = texture_epoch, w->camera = current_camera;
     w->camkey = wd_camkey, w->vis = 1, w->vis_known = 1, w->inside = 1; /* it was drawn whole just now */
-    if (old.kind != WD_CALL)
+    if (old.kind != w->kind)
         wd_learned++;
     else if (old.e != w->e || old.list != w->list || old.draws != w->draws || !wd_same_matrix(&old.model, &w->model))
         wd_diff[old.e != w->e ? 0 : old.list != w->list ? 1 : old.draws != w->draws ? 2 : 3]++;
@@ -373,7 +396,7 @@ static int wd_direct_draw(WdEntry *w, const unsigned char *node, int *why)
     prof_begin(PROF_WLTM);
     const Matrix *model = p4r_003e9700((void *)w->frame);
     int same = wd_same_matrix(model, &w->model);
-    if (!same && w->kind == WD_CALL) { /* b455: a moving frame (the list is in model space): new matrix and sphere */
+    if (!same && (w->kind == WD_CALL || w->kind == WD_PACK)) { /* b455: a moving frame (the list is in model space): new matrix and sphere */
         w->model = *model;
         wd_fold(w->e, &w->model, &w->gemodel);
         memcpy(w->world, func_003bfae0((void *)w->atomic), sizeof w->world);
@@ -401,7 +424,7 @@ static int wd_direct_draw(WdEntry *w, const unsigned char *node, int *why)
         wd_culled++;
         return -1;
     }
-    if (w->kind != WD_CALL) {
+    if (w->kind != WD_CALL && w->kind != WD_PACK) {
         *why = W_VISIBLE;
         return 0;
     }
@@ -414,7 +437,9 @@ static int wd_direct_draw(WdEntry *w, const unsigned char *node, int *why)
         *why = W_CAMERA;
         return 0;
     }
-    if (e->list != w->list || !w->list || e->built != w->built || (w->memo ? e->g != w->g : e->atomic != w->eatom)) {
+    if (w->kind == WD_PACK ? !p4_world_pack || !e->offline || (const void *)((const StaticPackRef *)e->offline)->h != (const void *)w->list ||
+                             e->atomic != w->eatom :
+        e->list != w->list || !w->list || e->built != w->built || (w->memo ? e->g != w->g : e->atomic != w->eatom)) {
         *why = W_LIST;
         return 0;
     }
@@ -440,6 +465,37 @@ static int wd_direct_emit(WdEntry *w, int *why)
     prof_end(PROF_WKEY);
     if (r >= 0) {
         *why = r;
+        return 0;
+    }
+    if (w->kind == WD_PACK) { /* in place: after the queued entries, before the ones after it */
+        wd_flush();
+        if (!list_room()) /* b627: as the body: nothing drawn */
+            return -1;
+        prof_begin(PROF_WEMIT);
+        cull_atomic_flags = w->flags;
+        ib_before(w->g);
+        begin_frame();
+        gu_mesh_begin();
+        if (!wd_cam_ok) {
+            set_camera();
+            wd_cam_ok = 1;
+        }
+        const Geometry *g = w->g;
+        wp_on = p4_world_prof != 0;
+        int drawn = static_pack_try((StaticList *)e, g, &w->model, w->lit ? g->morphTarget->normals : 0);
+        wp_on = 0;
+        prof_end(PROF_WEMIT);
+        if (drawn <= 0) {
+            *why = W_LIST;
+            return 0;
+        }
+        atomics_drawn++;
+        wd_direct++, wd_pack++;
+        return 1;
+    }
+    const EnvList *el = w->el;
+    if (el && (el->g != w->g || !el->list || el->built != w->elbuilt || !(p4_env_list & 2) || !sl_tex_same(&el->k, texture_generation))) {
+        *why = W_LIST;
         return 0;
     }
     if (w->inside < 0) {
@@ -487,6 +543,13 @@ static void wd_emit_now(WdEntry *w)
         if (e->atomic == w->atomic) /* not a stand-in's entry (fp_try leaves the memo alone) */
             sl_memo_set(e, w->g, w->lit ? (const V3 *)w->g : 0); /* only tested for null */
     }
+    if (w->el) { /* b617 */
+        ((EnvList *)w->el)->stamp = cache_frame;
+        el_call(w->el, &w->model);
+        wd_cam_ok = 1;
+    }
+    if (e->pack) /* b531: a pack draw's list CALLs into its group: drawn, so not freed for room */
+        static_pack_touch(e->offline);
     atomics_drawn++;
     wd_direct++;
     mesh_draw_calls += w->draws;
@@ -558,7 +621,8 @@ static void wd_head(const unsigned char *record, int head, int gate, int mode, i
             const char *a = (const char *)w->atomic;
             const Geometry *g = *(Geometry **)(a + ATOMIC_GEOMETRY);
             recheck = a == atomic && *(void **)(a + ATOMIC_FRAME) == w->frame &&
-                      (w->kind == WD_CULL || (g == w->g && *(void **)(a + 0x48) == (void *)func_003be9f0 && sl_material_key(g) == w->materials));
+                      (w->kind == WD_CULL || (g == w->g && *(void **)(a + 0x48) == (void *)func_003be9f0 && sl_material_key(g) == w->materials &&
+                                                  (!w->el || el_materials(g) == w->el->materials)));
             wd_rechecked += recheck;
         }
         if (w->kind != WD_NONE && !check && (recheck || ((unsigned)i + cache_frame) & 31)) {
@@ -615,8 +679,116 @@ void movieNativeDrawPass1(unsigned char *bucket) { wd_pass(bucket, wd_pass1, siz
 void movieNativeDrawPass2(unsigned char *bucket) { wd_pass(bucket, wd_pass2, sizeof wd_pass2 / sizeof *wd_pass2); }
 void movieNativeDrawPass3(unsigned char *bucket) { wd_pass(bucket, wd_pass3, sizeof wd_pass3 / sizeof *wd_pass3); }
 
+/* b617 p4_clump_direct: whole clumps (OT node 9: RpClumpForAllAtomics with K_Clump_RenderAtomicIfVisibleCb; the tank
+   battle's enemy and party, 48 atomics a frame) through the same learned entries. PSP b604, profiled: 8.4 ms, 12,500 i-cache
+   misses: every atomic ran atomic_render_body, sl_try and static_pack_try (8.5 KB of code for a list hit, 19 k cycles) and
+   evicted its own code for the next one. An entry is kept by the atomic; its keys are the buckets' ones, taken again when
+   anything else wrote to the display list in between. An atomic whose body was not one list CALL (skinned, crossing the
+   guard band) keeps taking the body. 0: the body for all, as b616. */
+int p4_clump_direct = 1;
+enum { CD_SLOTS = 256 };
+static WdEntry *cd_table;
+static unsigned cd_direct, cd_body, cd_resets, cd_evicted, cd_thrash;
+/* b632: more clump atomics a frame than the table holds (warp-entered field 63: ~970 a frame, 279,040 evictions per 256
+   frames, 217 ms against 188 without the path) evict every entry before its next use: each atomic then pays the watch and
+   gets nothing. A frame that evicts more than CD_THRASH entries turns the path off for CD_REST frames. */
+enum { CD_THRASH = 32, CD_REST = 128 };
+static unsigned cd_evict_frame, cd_evict_n, cd_rest_until;
+static const unsigned *cd_at; /* where the display list ended after the last atomic */
+static const void *cd_clump;
+static unsigned cd_frame, cd_seq, cd_mask;
+static int cd_ok;
+void *K_Clump_RenderAtomicIfVisibleCb(void *item, void *data)
+{
+    (void)data;
+    char *atomic = item;
+    const Geometry *geometry = *(Geometry **)(atomic + ATOMIC_GEOMETRY);
+    if (!(atomic[2] & 4) || !geometry)
+        return item;
+    if (SKIPPING) /* b621: func_003be9f0's own test, which a direct draw does not pass: b617-b619 wrote GE words on skipped ticks */
+        return item;
+    const unsigned node[2] = { (unsigned)item, 0 };
+    /* skinned atomics never end in one list CALL: their body at once, without the learning around it. Shadow and camera
+       texture passes too, asked for every atomic: they can start without a word in the display list */
+    if (!p4_clump_direct || shadow_shear_m || rtt_target || SKIN_OF_GEOMETRY(geometry) || !geometry->mesh ||
+        (int)(cd_rest_until - cache_frame) > 0) {
+        wd_body_call((const unsigned char *)node, WD_NOGATE);
+        cd_body++;
+        return item;
+    }
+    begin_frame();
+    const void *clump = *(void **)(atomic + 0x3c);
+    if (cd_at != gu_list->current || cd_frame != cache_frame || cd_clump != clump || cd_seq != sl_state_seq || cd_mask != pixel_mask) {
+        cd_frame = cache_frame, cd_clump = clump, cd_seq = sl_state_seq, cd_mask = pixel_mask;
+        cd_ok = wd_global_ok() && (cd_table || (cd_table = calloc(1, CD_SLOTS * sizeof *cd_table + 16)));
+        if (cd_ok)
+            wd_camkey = wd_camera_key();
+        wd_pass_light_valid = wd_pass_valid = wd_cam_ok = 0;
+        wd_q_list = 0, wd_qn = 0;
+        cd_resets++;
+    }
+    if (!cd_ok) {
+        wd_body_call((const unsigned char *)node, WD_NOGATE);
+        cd_at = gu_list->current;
+        return item;
+    }
+    WdEntry *t = (WdEntry *)(((unsigned)cd_table + 15) & ~15u), *w = &t[(((unsigned)item >> 4) * 2654435761u >> 24) & ~1u];
+    if (w->node != item) {
+        if (w[1].node == item)
+            w++;
+        else {
+            cd_evicted += w->node && w[1].node;
+            if (w->node && w[1].node) {
+                if (cd_evict_frame != cache_frame)
+                    cd_evict_frame = cache_frame, cd_evict_n = 0;
+                if (++cd_evict_n > CD_THRASH)
+                    cd_rest_until = cache_frame + CD_REST, cd_thrash++;
+            }
+            if (w->node && (!w[1].node || (cache_frame & 1)))
+                w++;
+            memset(w, 0, sizeof *w);
+            w->node = item;
+        }
+    }
+    if (w->kind != WD_NONE && (w->atomic != item || *(void *const *)(atomic + ATOMIC_FRAME) != w->frame ||
+                               (w->kind != WD_CULL && *(Geometry *const *)(atomic + ATOMIC_GEOMETRY) != w->g)))
+        w->kind = WD_NONE, wd_stale++;
+    if (w->kind == WD_NONE && (int)(w->built - cache_frame) > 0) { /* could not be learned lately */
+        wd_body_call((const unsigned char *)node, WD_NOGATE);
+        cd_body++;
+        cd_at = gu_list->current, cd_seq = sl_state_seq;
+        return item;
+    }
+    int r = 0, why = w->kind == WD_NONE ? W_NEW : W_FORCED;
+    if (w->kind == WD_CALL || w->kind == WD_PACK) {
+        const Geometry *g = w->g;
+        if (g->locked || *(void **)(atomic + 0x48) != (void *)func_003be9f0 || sl_material_key(g) != w->materials ||
+            (w->el && el_materials(g) != w->el->materials)) /* every frame: a hit enemy flashes by its material colours */
+            w->kind = WD_NONE, why = W_NEW;
+    }
+    if (w->kind != WD_NONE) {
+        prof_begin(PROF_WDIR);
+        r = wd_direct_draw(w, (const unsigned char *)node, &why);
+        prof_end(PROF_WDIR);
+    }
+    if (!r) {
+        wd_learn(w, (const unsigned char *)node, WD_NOGATE, why);
+        cd_body++;
+        if (w->kind == WD_NONE)
+            w->built = cache_frame + 8;
+    } else
+        cd_direct += r > 0;
+    cd_at = gu_list->current, cd_seq = sl_state_seq;
+    return item;
+}
+
 void p4_wd_report(void)
 {
+    if (p4_clump_direct)
+        p4_log("clump direct %d per 256 frames: direct %u body %u key resets %u evicted %u, rests %u\n", p4_clump_direct, cd_direct, cd_body, cd_resets, cd_evicted, cd_thrash);
+    cd_direct = cd_body = cd_resets = cd_evicted = cd_thrash = 0;
+    if (wd_trimmed) /* b578 */
+        p4_log("world direct trim %d: lists freed %u\n", p4_wd_trim, wd_trimmed), wd_trimmed = 0;
     if (wd_direct || wd_body)
     { /* three lines: p4_log cuts long ones */
         p4_log("world direct check %d per 256 frames: direct %u stale %u rechecked %u moved %u culled %u body %u learned %u checks %u diffs e/list/draws/matrix %u/%u/%u/%u\n",
@@ -625,8 +797,8 @@ void p4_wd_report(void)
         p4_log("world direct body why: new %u forced %u valpha %u matrix %u visible %u list %u camera %u state %u light %u tex %u guard %u fade %u off %u far %u\n",
                wd_why[W_NEW], wd_why[W_FORCED], wd_why[W_VALPHA], wd_why[W_MATRIX], wd_why[W_VISIBLE], wd_why[W_LIST], wd_why[W_CAMERA],
                wd_why[W_STATE], wd_why[W_LIGHT], wd_why[W_TEX], wd_why[W_GUARD], wd_why[W_FADE], wd_why[W_OFF], wd_why[W_FAR]);
-        p4_log("world direct not kept: gate %u none %u multi %u far %u cb %u draws %u valpha %u off %u\n", wd_not[N_GATE], wd_not[N_NONE],
-               wd_not[N_MULTI], wd_not[N_FAR], wd_not[N_CB], wd_not[N_DRAWS], wd_not[N_VALPHA], wd_not[N_OFF]);
+        p4_log("world direct not kept: gate %u none %u multi %u far %u cb %u draws %u valpha %u off %u; world packets direct %u\n", wd_not[N_GATE], wd_not[N_NONE],
+               wd_not[N_MULTI], wd_not[N_FAR], wd_not[N_CB], wd_not[N_DRAWS], wd_not[N_VALPHA], wd_not[N_OFF], wd_pack);
     }
 #ifdef P4_HW_PROFILE
     {
@@ -641,13 +813,13 @@ void p4_wd_report(void)
                wd_why_us[W_GUARD], wd_why_us[W_FADE], wd_not_us[N_NONE], wd_not_us[N_MULTI], wd_not_us[N_DRAWS], wd_not_us[N_CB]);
         for (int k = 0; k < WD_TOP; k++)
             if (wd_top[k].g)
-                p4_log("world direct top %s: geometry %p v%d meshes %d flags %x calls %u us %u env %d entry %d list %d why %d split %d meshes %d retry %d\n",
+                p4_log("world direct top %s: geometry %p v%d meshes %d flags %x calls %u us %u env %d entry %d list %d why %d split %d meshes %d retry %d pack %d\n",
                        wd_top[k].why == N_N ? "guard" : wd_top[k].why == N_NONE ? "none" : wd_top[k].why == N_MULTI ? "multi" : "other",
                        (const void *)wd_top[k].g, wd_top[k].nv, wd_top[k].nm, wd_top[k].gflags,
                        wd_top[k].calls, wd_top[k].us, wd_top[k].env, wd_top[k].has, wd_top[k].list, wd_top[k].slwhy,
-                       wd_top[k].split, wd_top[k].meshes, wd_top[k].retry);
+                       wd_top[k].split, wd_top[k].meshes, wd_top[k].retry, wd_top[k].sp);
     }
     memset(wd_top, 0, sizeof wd_top), memset(wd_why_us, 0, sizeof wd_why_us), memset(wd_not_us, 0, sizeof wd_not_us);
-    wd_stale = wd_rechecked = wd_direct = wd_moved = wd_culled = wd_body = wd_learned = wd_checks = 0;
+    wd_stale = wd_rechecked = wd_direct = wd_moved = wd_culled = wd_body = wd_learned = wd_checks = wd_pack = 0;
     memset(wd_why, 0, sizeof wd_why), memset(wd_not, 0, sizeof wd_not), memset(wd_diff, 0, sizeof wd_diff);
 }

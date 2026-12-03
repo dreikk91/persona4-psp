@@ -21,7 +21,7 @@ def release_fixture(folder, build=164):
     prx = b'locally generated PRX'
     pbp = b'\0PBP' + struct.pack('<I8I', 0x10000, *([40] * 7 + [40 + len(prx)])) + prx
     for name, data in {'EBOOT.PBP': pbp, 'p4.prx': prx, 'p4.elf': b'ELF',
-                       'p4data.bin': b'data', 'p4str.bin': b'strings'}.items():
+                       'p4data.bin': b'data', 'p4str.bin': b'strings', 'p4static.bin': b'static pack'}.items():
         (folder / name).write_bytes(data)
     builder.save_json(folder / 'manifest.json', dict(build=build, release=True,
                      artifact_sha256={n: builder.digest(folder / n) for n in builder.ARTIFACTS}))
@@ -187,6 +187,11 @@ class SourceBuildTests(unittest.TestCase):
             marker.write_text('existing complete installation marker')
             prepare(self.iso, self.folder / 'output', self.bundle, build_only=True)
             self.assertEqual(marker.read_text(), 'existing complete installation marker')
+            bare = self.folder / 'bare'  # b632: packs off installs only the launch files
+            result = prepare(self.iso, bare, self.bundle, build_only=True, packs=False)
+            self.assertFalse([n for n in ('p4strips.bin', 'p4clut.bin', 'p4static.bin', 'p4sprite.bin') if (result / n).exists()])
+            self.assertEqual(sorted(json.loads((result / 'build_manifest.json').read_text())['files']),
+                             ['EBOOT.PBP', 'p4data.bin', 'p4str.bin'])
 
     def test_player_pictures_go_into_the_installed_eboot_only(self):
         from PIL import Image
@@ -274,6 +279,19 @@ class SourceBuildTests(unittest.TestCase):
         self.assertEqual((compiler / 'bin/psp-gcc.exe').read_text(), 'gcc')
         builder.clean_cache(self.cache, include_downloads=True)
         self.assertFalse((root / 'toolchain').exists())
+
+
+class CertificateFallback(unittest.TestCase):
+    def test_certificate_failure_retries_with_curl(self):
+        import ssl, urllib.error
+        failure = urllib.error.URLError(ssl.SSLCertVerificationError('unable to get local issuer certificate'))
+        done = builder.subprocess.CompletedProcess([], 0)
+        with patch('urllib.request.urlopen', side_effect=failure),                 patch.object(builder.os, 'name', 'nt'),                 patch.object(builder.shutil, 'which', return_value='curl.exe'),                 patch.object(builder.subprocess, 'CREATE_NO_WINDOW', 0x08000000, create=True),                 patch.object(builder.subprocess, 'run', return_value=done) as run:
+            builder.fetch('https://example.invalid/a.zip', Path('a.download'))
+        self.assertEqual(run.call_args.args[0][0], 'curl.exe')
+        with patch('urllib.request.urlopen', side_effect=urllib.error.URLError('offline')):
+            with self.assertRaises(urllib.error.URLError):
+                builder.fetch('https://example.invalid/a.zip', Path('a.download'))
 
 
 class WindowedWorkers(unittest.TestCase):

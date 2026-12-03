@@ -20,6 +20,11 @@
    subset call is compared with the full call (the triangles' vertices, in order): diffs. The full call is the one
    that reaches the game then. 0: every query goes to RW, as b465. */
 int p4_col_cull_check = 0;
+/* b541 p4_col_grid: the b467/b472 subset (a big geometry's triangles by an XZ grid) off by default. PSP b539-b540,
+   Heaven 9th floor: for a 152-211 triangle piece the subset found 0 triangles where RW found the floor or a wall
+   (sphere and line queries, also with a grid built that moment): the party rose into the air and walked out of the
+   map. The box skip (whole atomics a query cannot reach) stays: its check showed 0 diffs. 1: the subset again. */
+int p4_col_grid = 0;
 static unsigned col_skipped, col_passed, col_built, col_diffs;
 static unsigned col_other[7], col_rw_calls, col_subset_calls, col_subset_tris, col_full_tris, col_sub_diffs;
 
@@ -292,7 +297,11 @@ void *func_00394e70(void *atomic, void *intersection, void *callback, void *data
     }
     Geometry *g = *(Geometry **)((char *)atomic + ATOMIC_GEOMETRY);
     char *frame = *(char **)((char *)atomic + ATOMIC_FRAME);
-    if (!g || !frame || !g->morphTarget || !g->morphTarget->verts || g->numVertices <= 0 ||
+    /* b540: a morphing geometry (numMorphTargets > 1) is tested by RW between its targets (the atomic's interpolator),
+       while the box and the grid come from target 0: PSP b539, Heaven 9th floor, a 174-vertex 211-triangle piece:
+       RW reported 1 triangle where the subset had 0 (floor and wall queries), and the party rose into the air or
+       walked out of the map. Those go to RW whole. */
+    if (!g || !frame || !g->morphTarget || !g->morphTarget->verts || g->numVertices <= 0 || g->numMorphTargets != 1 ||
         (!col_box && !(col_box = calloc(COL_BOXES, sizeof *col_box)))) {
         col_other[!g ? 2 : !frame ? 3 : !g->morphTarget ? 4 : !g->morphTarget->verts ? 5 : 6]++;
         return p4r_00394e70(atomic, intersection, callback, data);
@@ -326,7 +335,7 @@ void *func_00394e70(void *atomic, void *intersection, void *callback, void *data
         }
         b->atomic = atomic, b->g = g, b->verts = g->morphTarget->verts, b->tris = g->triangles;
         memcpy(b->m, words, sizeof words);
-        if (g->numTriangles >= COL_GRID_MIN)
+        if (g->numTriangles >= COL_GRID_MIN && p4_col_grid)
             b->grid = col_grid_build(g, m, b);
         col_built++;
     }
@@ -351,14 +360,27 @@ void *func_00394e70(void *atomic, void *intersection, void *callback, void *data
         return atomic;
     }
     col_passed++;
-    if (b->grid) {
+    if (b->grid && p4_col_grid) {
         if (p4_col_cull_check) { /* the full call reaches the game; the subset's triangles are compared with it */
             static ColTrace full, part;
             full.n = part.n = 0;
             p4r_00394e70(atomic, intersection, (void *)col_trace_cb, &full);
             if (col_subset(b, g, atomic, intersection, (void *)col_trace_cb, &part) &&
-                (full.n != part.n || memcmp(full.v, part.v, (full.n < 64 ? full.n : 64) * sizeof full.v[0])))
+                (full.n != part.n || memcmp(full.v, part.v, (full.n < 64 ? full.n : 64) * sizeof full.v[0]))) {
                 col_sub_diffs++;
+                static unsigned logged;
+                if (logged < 24) { /* b539: what differs, and whether a grid built now agrees (a stale grid) */
+                    static ColTrace again;
+                    again.n = 0;
+                    col_grid_free(b->grid);
+                    b->grid = col_grid_build(g, m, b);
+                    int redone = b->grid && col_subset(b, g, atomic, intersection, (void *)col_trace_cb, &again);
+                    int same = redone && again.n == full.n && !memcmp(full.v, again.v, (full.n < 64 ? full.n : 64) * sizeof full.v[0]);
+                    p4_log("collision subset diff: geometry %p v%d t%d type %d full %u subset %u; grid built now: %s (%u)\n", (void *)g,
+                           g->numVertices, g->numTriangles, type, full.n, part.n, !redone ? "none" : same ? "same" : "still differs", again.n);
+                    logged++;
+                }
+            }
             return p4r_00394e70(atomic, intersection, callback, data);
         }
         prof_begin(PROF_CGRID);

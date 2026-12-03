@@ -46,7 +46,7 @@ class Meshopt:
         source = (C.c_uint * len(indices))(*indices)
         out = (C.c_uint * len(indices))()
         achieved = C.c_float()
-        if error >= 0 and len(indices) >= 12:
+        if error > 0 and len(indices) >= 12:  # b530: 0 leaves the triangles as they are
             pos = (C.c_float * (nv * 3))(*(v for p in positions for v in p))
             attr = (C.c_float * (nv * na))(*(v for a in attributes for v in a))
             weights = (C.c_float * na)(512, 512, 4, 4, 4, 255, 255, 255, 255)

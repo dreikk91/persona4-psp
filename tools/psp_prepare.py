@@ -187,7 +187,7 @@ def bundle_ffmpeg(bundle, cache=None):
 
 
 def prepare(iso, output, bundle=BUNDLE, workers=min(16, os.cpu_count() or 4), *, pspdev=None, build_cache=None,
-            upstream_archive=None, build_only=False, icon0=None, pic1=None):
+            upstream_archive=None, build_only=False, icon0=None, pic1=None, packs=True):
     from psp_audio import available_rows, build_encoder, catalogue, convert as convert_audio, copy_banks, pack_audio
     from psp_video import convert as convert_video, movies
 
@@ -292,7 +292,11 @@ def prepare(iso, output, bundle=BUNDLE, workers=min(16, os.cpu_count() or 4), *,
         destination.mkdir(exist_ok=True)
         save_json(state_path, state)
         if build_only:
-            print('Installing the locally built launch files...', flush=True)
+            # b632: packs (strips, CLUT, static, sprites) on by default: their format changes between builds, and a player
+            # updating an older installation keeps its audio and video but needs the packs that match the new EBOOT
+            if not packs:
+                extras = {}
+            print('Installing the locally built launch files' + (' and resource packs (' + ', '.join(extras) + ')' if extras else '') + '...', flush=True)
             (destination / 'p4data.bin').write_bytes(data)
             (destination / 'p4str.bin').write_bytes(strings)
             shutil.copyfile(eboot, destination / 'EBOOT.PBP')
@@ -305,7 +309,8 @@ def prepare(iso, output, bundle=BUNDLE, workers=min(16, os.cpu_count() or 4), *,
                     raise ValueError('Launch file verification failed: ' + name)
             save_json(destination / 'build_manifest.json', dict(identity, build=recipe['build'], files=hashes,
                                                                verification=verification))
-            print(f'Build ready: {destination}. Game resources are still required.', flush=True)
+            print(f'Build ready: {destination}. Game archives, audio and video come from a full preparation'
+                  ' (an older installation keeps working ones).', flush=True)
             return destination
         (destination / 'installation.json').unlink(missing_ok=True)
         print('Step 1/4: extracting game files', flush=True)
@@ -381,7 +386,7 @@ class LogWriter:
         self.log.flush()
 
 
-def gui(bundle, *, pspdev=None, build_cache=None, upstream_archive=None, build_only=False):
+def gui(bundle, *, pspdev=None, build_cache=None, upstream_archive=None, build_only=False, packs=True):
     import tkinter as tk
     from tkinter import filedialog, messagebox, ttk
     window = tk.Tk()
@@ -391,7 +396,7 @@ def gui(bundle, *, pspdev=None, build_cache=None, upstream_archive=None, build_o
     ttk.Label(frame, text='Prepare Persona 4 for your PSP', font=('Segoe UI', 16)).pack(anchor='w')
     ttk.Label(frame, text='Choose your Persona 4 USA / supported UNDUB ISO and an output folder.').pack(anchor='w', pady=(8, 16))
     iso, output = tk.StringVar(), tk.StringVar(value=str(Path.home() / 'Persona4-PSP'))
-    only_build = tk.BooleanVar(value=build_only)
+    only_build, with_packs = tk.BooleanVar(value=build_only), tk.BooleanVar(value=packs)
     selectors = []
     icon0, pic1 = tk.StringVar(), tk.StringVar()
     pictures = [('Pictures', '*.png *.jpg *.jpeg *.bmp *.webp'), ('All files', '*.*')]
@@ -415,6 +420,15 @@ def gui(bundle, *, pspdev=None, build_cache=None, upstream_archive=None, build_o
     mode_button = ttk.Checkbutton(frame, text='Build EBOOT only (skip game archive, audio and movie preparation)',
                                   variable=only_build)
     mode_button.pack(anchor='w', pady=(8, 0)); selectors.append(mode_button)
+    packs_button = ttk.Checkbutton(frame, text='Also prepare strips and other resource packs (p4strips, p4clut, p4static, '
+                                   'p4sprite; not audio or video). Keep it on when updating an older installation.',
+                                   variable=with_packs)
+    packs_button.pack(anchor='w', padx=(24, 0)); selectors.append(packs_button)
+
+    def mode_changed(*_):  # the packs choice only means something in EBOOT-only mode (a full preparation installs them)
+        packs_button.configure(state='normal' if only_build.get() else 'disabled')
+    only_build.trace_add('write', mode_changed)
+    mode_changed()
     status = tk.StringVar(value='Ready. Interrupted preparation can be resumed with the same ISO and output folder.')
     ttk.Label(frame, textvariable=status, wraplength=730).pack(anchor='w', pady=(14, 8))
     progress = ttk.Progressbar(frame, mode='indeterminate'); progress.pack(fill='x')
@@ -422,7 +436,7 @@ def gui(bundle, *, pspdev=None, build_cache=None, upstream_archive=None, build_o
     messages, running = queue.Queue(), [False]
 
     def start():
-        source, target, launch_only = iso.get(), output.get(), only_build.get()
+        source, target, launch_only, launch_packs = iso.get(), output.get(), only_build.get(), with_packs.get()
         icon, background = icon0.get().strip() or None, pic1.get().strip() or None
         if not Path(source).is_file() or not target.strip():
             messagebox.showerror('Choose files', 'Select an existing ISO and an output folder.'); return
@@ -443,7 +457,7 @@ def gui(bundle, *, pspdev=None, build_cache=None, upstream_archive=None, build_o
                         try:
                             prepare(source, target, bundle, pspdev=pspdev,
                                     build_cache=build_cache, upstream_archive=upstream_archive,
-                                    build_only=launch_only, icon0=icon, pic1=background)
+                                    build_only=launch_only, icon0=icon, pic1=background, packs=launch_packs)
                         except Exception:
                             traceback.print_exc(); raise
                 messages.put(('built' if launch_only else 'done', str(Path(target) / 'P4')))
@@ -525,6 +539,7 @@ def gui(bundle, *, pspdev=None, build_cache=None, upstream_archive=None, build_o
             if isinstance(value, tuple):
                 running[0] = False; progress.stop()
                 for widget in selectors + [start_button]: widget.configure(state='normal')
+                mode_changed()
                 kind, content = value
                 if kind == 'done':
                     status.set('Ready! Copy the P4 folder to PSP/GAME/ on your memory card.')
@@ -568,6 +583,7 @@ def main():
     parser.add_argument('--build-cache', type=Path, help='Local compiler workspace/cache directory')
     parser.add_argument('--upstream-archive', type=Path, help='Pinned upstream ZIP for offline builds')
     parser.add_argument('--build-only', action='store_true', help='Build/install launch files without converting game resources')
+    parser.add_argument('--no-packs', action='store_true', help='With --build-only, install only EBOOT.PBP, p4data.bin and p4str.bin (no strip, CLUT, static or sprite packs)')
     parser.add_argument('--icon0', type=Path, help='Your XMB icon picture, best 144x80 (default: made from the ISO title screen)')
     parser.add_argument('--pic1', type=Path, help='Your XMB background picture, best 480x272 (default: made from the ISO title screen)')
     cache_actions = parser.add_mutually_exclusive_group()
@@ -642,13 +658,13 @@ def main():
                 try:
                     prepare(args.iso, args.output, args.bundle, args.workers, pspdev=args.pspdev,
                             build_cache=args.build_cache, upstream_archive=args.upstream_archive,
-                            build_only=args.build_only, icon0=args.icon0, pic1=args.pic1)
+                            build_only=args.build_only, icon0=args.icon0, pic1=args.pic1, packs=not args.no_packs)
                 except Exception:
                     traceback.print_exc()
                     raise SystemExit(1)
     else:
         gui(args.bundle, pspdev=args.pspdev, build_cache=args.build_cache,
-            upstream_archive=args.upstream_archive, build_only=args.build_only)
+            upstream_archive=args.upstream_archive, build_only=args.build_only, packs=not args.no_packs)
 
 
 if __name__ == '__main__':

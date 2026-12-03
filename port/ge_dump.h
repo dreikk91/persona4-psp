@@ -545,11 +545,13 @@ static void gd_record(unsigned start, unsigned end, unsigned display)
 }
 
 /* each frame, after the pad was read: L + R + SQUARE starts a dump (once per press) */
+volatile int p4_ge_dump_now = 0; /* b604: a poke starts one, as the combo does */
 static void gd_poll(unsigned buttons)
 {
     static int held;
     const unsigned combo = PSP_CTRL_LTRIGGER | PSP_CTRL_RTRIGGER | PSP_CTRL_SQUARE;
-    int now = (buttons & combo) == combo;
+    int now = (buttons & combo) == combo || p4_ge_dump_now;
+    p4_ge_dump_now = 0;
     if (now && !held && !gd.stage) {
         gd.saved_pipeline = p4_pipeline;
         p4_pipeline = 0; /* frames one after another, so the GE is idle between them */

@@ -438,6 +438,27 @@ unsigned p4_mesh_cache_release(void)
     return freed;
 }
 
+/* b572 p4_cache_trim N: an entry not drawn for N frames is freed (CACHE_SLOTS / 64 slots looked at a frame, the whole
+   table every 64 frames). Before, an idle entry was only reused as a spare, never freed: PSP b570, Junes loaded under
+   p4_probe_bind_pose 6 (every character skinned on the CPU, new positions each frame) left 1.56 MB of dead entries
+   against 0.24 MB fresh, held after the pressure and over a reload of the field. 0: as b571. */
+int p4_cache_trim = 240;
+static unsigned cache_trim_at;
+void p4_mesh_cache_trim(void)
+{
+    if (!p4_cache_trim || cache_thread < 0 || sceKernelGetThreadId() != cache_thread)
+        return;
+    for (int n = CACHE_SLOTS / 64; n > 0; n--) {
+        MeshCache *e = &mesh_cache[cache_trim_at++ & (CACHE_SLOTS - 1)];
+        if (!e->v || cache_frame - e->frame <= (unsigned)p4_cache_trim)
+            continue;
+        free(e->v);
+        cache_trimmed++, cache_trimmed_bytes += e->capacity;
+        cache_bytes -= e->capacity;
+        e->v = 0, e->idx = 0, e->capacity = 0, e->mesh = 0, e->key = 0;
+    }
+}
+
 /* Contents change in place (scrolling UVs, skinned vertices): a few elements spread over the array stand for it. */
 static unsigned hash_sample(unsigned h, const void *data, int count, int bytes)
 {

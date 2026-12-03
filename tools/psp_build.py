@@ -11,6 +11,7 @@ import os
 import re
 from pathlib import Path, PurePosixPath
 import shutil
+import ssl
 import struct
 import subprocess
 import sys
@@ -37,8 +38,9 @@ WORKER_SCRIPTS = {'psp_census.py', 'psp_ptr_proof.py', 'psp_link.py',
                   'psp_make_data.py', 'psp_address_audit.py', 'psp_hw_debug.py', 'psp_strips.py', 'psp_clut.py', 'psp_static_pack.py', 'psp_sprites.py', 'psp_icons.py'}
 TOOLS = ('psp-gcc', 'psp-nm', 'psp-as', 'psp-ld', 'psp-objcopy', 'psp-objdump',
          'psp-size', 'psp-strip', 'psp-fixup-imports', 'psp-prxgen', 'mksfoex', 'pack-pbp')
-ARTIFACTS = {'EBOOT.PBP', 'p4.prx', 'p4.elf', 'p4data.bin', 'p4str.bin'}
-OPTIONAL_ARTIFACTS = {'p4strips.bin', 'p4clut.bin', 'p4static.bin', 'p4sprite.bin'}
+# b530: p4static.bin required (the EBOOT without it makes the entries itself on the first visit of each place)
+ARTIFACTS = {'EBOOT.PBP', 'p4.prx', 'p4.elf', 'p4data.bin', 'p4str.bin', 'p4static.bin'}
+OPTIONAL_ARTIFACTS = {'p4strips.bin', 'p4clut.bin', 'p4sprite.bin'}
 # Hash of canonical paths and file contents, independent of ZIP packaging.
 UPSTREAM_TREE_SHA256 = 'b1a5681e7b30280b558c2deb438b2815b414eee4e6a59da55e551778ead45bc0'
 _cancelled = threading.Event()
@@ -338,9 +340,7 @@ def upstream_archive(cache, config, supplied=None):
         print('Downloading the pinned Persona 4 decompilation sources...', flush=True)
         temporary = path.with_suffix('.download')
         try:
-            with urllib.request.urlopen(UPSTREAM_URL, timeout=60) as response, temporary.open('wb') as out:
-                for block in iter(lambda: response.read(1 << 20), b''):
-                    out.write(block)
+            fetch(UPSTREAM_URL, temporary)
             verify_upstream(temporary, wanted)
         except (OSError, ValueError, urllib.error.URLError) as error:
             temporary.unlink(missing_ok=True)
@@ -351,6 +351,25 @@ def upstream_archive(cache, config, supplied=None):
                                'A different revision will not be substituted.') from error
         os.replace(temporary, path)
     return path
+
+
+def fetch(url, path):
+    """Download url to path. Python only reads the Windows root store as it is, while Windows
+    adds missing roots on demand for its own TLS (issue #26), so a certificate failure retries
+    with the system curl.exe. Callers check the SHA256 either way."""
+    try:
+        with urllib.request.urlopen(url, timeout=60) as response, path.open('wb') as out:
+            shutil.copyfileobj(response, out, 1 << 20)
+        return
+    except urllib.error.URLError as error:
+        curl = shutil.which('curl.exe') if os.name == 'nt' else None
+        if not curl or not isinstance(getattr(error, 'reason', None), ssl.SSLCertVerificationError):
+            raise
+        print('Python could not verify the certificate; retrying with the Windows curl.exe...', flush=True)
+    result = subprocess.run([curl, '-fL', '--ssl-revoke-best-effort', '--retry', '2', '-o', str(path), url],
+                            creationflags=subprocess.CREATE_NO_WINDOW)
+    if result.returncode:
+        raise OSError(f'curl.exe failed with exit code {result.returncode}')
 
 
 FFMPEG_URL = 'https://github.com/GyanD/codexffmpeg/releases/download/9.0.1/ffmpeg-9.0.1-essentials_build.zip'
@@ -371,8 +390,7 @@ def download_tool(cache, kind, url, archive_sha, top, label, hint, keep=lambda n
             print(f'Downloading {label} (once)...', flush=True)
             temporary = path.with_suffix('.download')
             try:
-                with urllib.request.urlopen(url, timeout=60) as response, temporary.open('wb') as out:
-                    shutil.copyfileobj(response, out, 1 << 20)
+                fetch(url, temporary)
                 if digest(temporary) != archive_sha:
                     raise ValueError('archive SHA256 mismatch')
             except (OSError, ValueError, urllib.error.URLError) as error:

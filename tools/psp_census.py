@@ -39,6 +39,19 @@ DROP_LOCAL = {
     "src/rw/skyblit.c": ["func_003ec330"],
 }
 FIXES = {
+    # b584 memory audit: chkmemAllocSiteTag(file, line) is retail's empty debug hook before a game allocation; keep
+    # the tag so main.c's memstat books the block to its source file and line instead of chkmemAllocate.
+    "src/Kernel/sdkChkmem.c": [
+        ("void chkmemAllocSiteTag(const void *file, s32 line) {}",
+         "const void *p4_ms_tag_file; s32 p4_ms_tag_line;\nvoid chkmemAllocSiteTag(const void *file, s32 line) { p4_ms_tag_file = file; p4_ms_tag_line = line; }\n"
+         "/* b585: an untagged allocation (RenderWare's RwMalloc calls) is booked to the caller of chkmem*: line -1 */\n"
+         "#define P4MSRA (p4_ms_tag_file ? 0 : (p4_ms_tag_file = __builtin_return_address(0), p4_ms_tag_line = -1))"),
+        ("    block = (ChkMemEntry *)malloc(allocationAddressOrSize);", "    P4MSRA;\n    block = (ChkMemEntry *)malloc(allocationAddressOrSize);"),
+        ("    block = (ChkMemEntry *)malloc(allocationSize);", "    P4MSRA;\n    block = (ChkMemEntry *)malloc(allocationSize);"),
+        ("        block = (s32)malloc(allocationSize);", "        P4MSRA;\n        block = (s32)malloc(allocationSize);"),
+        ("        newBlock = (s32)malloc(newAllocationSize);", "        P4MSRA;\n        newBlock = (s32)malloc(newAllocationSize);"),
+        ("    block = (s32)malloc(allocationAddressOrSize);", "    P4MSRA;\n    block = (s32)malloc(allocationAddressOrSize);"),
+    ],
     # Velvet Room after a fusion (from persona4-portable 29b0fcf): the return reloads field 8/3 room 1 but, unlike
     # the normal entry (y_fclCombine.c, US 0x310f20), never restarts anim 13, so Margaret stood instead of sitting.
     "src/unplaced/unplaced_inferred_0033d310.c": [
@@ -252,7 +265,7 @@ FIXES["src/Kosaka/Field/k_fldFrame.c"] = [("    u8 *objects[1];\n", "    u8 *obj
 FIXES["src/Kosaka/k_clump/k_clump_inferred.c"] = [
     ('    void (*endCallback)(u8 *, s32, void *);\n    extern void RwCameraClear(s32, s8 *, s32);\n', '    void (*endCallback)(u8 *, s32, void *);\n    u32 p4OtStart;\n    extern void RwCameraClear(s32, s8 *, s32);\n'),
     ('            startCallback(bucket + 0x1C, MEMBER(s32, bucket, OtPrimitiveNode, callbackData), (void *)startCallback);\n', '            { extern u32 p4_ot_begin(void); extern void p4_ot_end(u32, u32); u32 p4t = p4_ot_begin();\n            startCallback(bucket + 0x1C, MEMBER(s32, bucket, OtPrimitiveNode, callbackData), (void *)startCallback);\n            p4_ot_end(p4t, (u32)startCallback); }\n'),
-    ('        type = ((OtPrimitiveNode *)bucket)->command;\n', '        type = ((OtPrimitiveNode *)bucket)->command;\n        { extern u32 p4_ot_begin(void); p4OtStart = p4_ot_begin(); }\n'),
+    ('        type = ((OtPrimitiveNode *)bucket)->command;\n', '        type = ((OtPrimitiveNode *)bucket)->command;\n        { extern u32 p4_ot_begin_type(u32); p4OtStart = p4_ot_begin_type(type); }\n'),
     ('        endCallback = (void (*)(u8 *, s32, void *))(u32)((OtPrimitiveNode *)bucket)->endCallback;\n', '        { extern void p4_ot_end(u32, u32); p4_ot_end(p4OtStart, type == 4 ? (u32)((struct RpAtomic *)((OtPrimitiveNode *)bucket)->primitive)->renderCallBack\n                                                   : type == 9 ? 0x109u : type); }\n        endCallback = (void (*)(u8 *, s32, void *))(u32)((OtPrimitiveNode *)bucket)->endCallback;\n'),
     ('            endCallback(bucket + 0x1C, MEMBER(s32, bucket, OtPrimitiveNode, endCallbackData), (void *)endCallback);\n', '            { extern u32 p4_ot_begin(void); extern void p4_ot_end(u32, u32); u32 p4t = p4_ot_begin();\n            endCallback(bucket + 0x1C, MEMBER(s32, bucket, OtPrimitiveNode, endCallbackData), (void *)endCallback);\n            p4_ot_end(p4t, (u32)endCallback); }\n'),
 ]
@@ -416,6 +429,10 @@ FIXES["src/Battle/btlEffect_inferred_00202c60.c"] = [
      '    f32 progress;\n    extern float p4_panel_scale; f32 scale = p4_panel_scale;\n'),
     ('    s16 growthFrame;\n    f32 scale;\n\n    glyphs',
      '    s16 growthFrame;\n    extern float p4_panel_scale; f32 scale = p4_panel_scale;\n\n    glyphs'),
+    # b535: btlUnitGetAttachedSphereCenter writes an RwV3d (12 bytes) into Frame.sphereCenter, which held two floats:
+    # z landed on the stack word holding glyphs, and btlUiSetOrigin stored through a float (PSP b534: R in a battle,
+    # exception 5 in btlUiSetOrigin, badvaddr 0x4229dd83 = glyphs + 4, from btlSelectionDrawTargetFrame).
+    ('        f32 sphereCenter[2];\n', '        f32 sphereCenter[4];\n'),
 ]
 # b202 p4_anim_lazy (rwsky.c): the readers of an interpolator's frames. The layer blend and the rebase may be recorded
 # instead of run (the port replays them through the p4_ bodies); look-at materialises and runs its own RtAnim calls
