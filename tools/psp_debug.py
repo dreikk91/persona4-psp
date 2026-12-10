@@ -9,7 +9,7 @@ from pathlib import Path
 from PIL import Image
 from psp_data_census import ROOT
 
-PORT = 12345
+PORT = int(os.environ.get("PPSSPP_PORT", 12345))  # a PPSSPP whose web server uses RemoteISOPort (e.g. 56779)
 
 
 def screenshot_image(reply):

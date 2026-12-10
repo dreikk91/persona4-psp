@@ -16,7 +16,15 @@ int p4_clut32 = 1, p4_clut32_build = 1, p4_clut32_min = 0;
 int p4_clut_pack = 1; /* b530: p4clut.bin (psp_prepare, the player's ISO) covers all 34 32-bit textures; no pack: built here */
 enum { CLUT32_SLOTS = 256, CLUT32_PROBE = 8 };
 struct SwzJob;
-typedef struct { const Raster *of; const unsigned char *pixels; Raster copy; unsigned short pw, ph; struct SwzJob *job; unsigned retry; } Clut32; /* pw, ph: b491 prescaled image size; job: b495 prescale in progress; retry: b572 */
+typedef struct {
+    const Raster *of;
+    const unsigned char *pixels;
+    Raster copy;
+    unsigned char *owned_palette;
+    unsigned short pw, ph;
+    struct SwzJob *job;
+    unsigned retry;
+} Clut32;
 /* b572 p4_copy_retry N: a copy refused for memory (clut32 or swz copy) is tried again N frames later. Before, the
    refusal was remembered for the raster's life: PSP b570, Junes loaded under p4_probe_bind_pose 6 kept a texture of
    a 16-times instanced geometry in rows after the pressure (its alpha unknown: the static pack refused it, sp_why
@@ -101,6 +109,7 @@ static void clut32_install(const Raster *r, Clut32 *slot, int depth, unsigned ch
     if (!swizzle_head(copy.originalPixels))
         sceKernelDcacheWritebackRange(copy.originalPixels, copy.stride * copy.height);
     slot->of = r, slot->pixels = r->originalPixels, slot->copy = copy;
+    slot->owned_palette = palette;
 }
 
 static int clut_pack_read(const Raster *r, const unsigned char *rows, Clut32 *slot)
@@ -144,14 +153,17 @@ static int clut_pack_read(const Raster *r, const unsigned char *rows, Clut32 *sl
 
 static void clut32_free_copy(Clut32 *s)
 {
-    if (!s->of)
-        return;
-    swz_job_free(s->job); /* b495: CPU-only buffers, the GE never read them */
-    unsigned char *p = s->copy.originalPixels;
-    ge_free_later(swizzle_head(p) ? p - SWIZZLE_HEAD : p); /* b494: the list in flight may still read it */
-    if (s->copy.palette != s->of->palette) /* b484: a swizzled copy shares the raster's own palette */
-        ge_free_later(s->copy.palette);
+    /* (persona4-portable fork, b651) A field teardown, cache sweep or raster lock can retire a copy. Clear
+       the slot before any of the releases below can yield to another caller. */
+    int intr = pspSdkDisableInterrupts();
+    Clut32 retired = *s;
     memset(s, 0, sizeof *s);
+    pspSdkEnableInterrupts(intr);
+    swz_job_free(retired.job);
+    unsigned char *p = retired.copy.originalPixels;
+    ge_free_later(swizzle_head(p) ? p - SWIZZLE_HEAD : p); /* b494: the list in flight may still read it */
+    /* Only the CLUT conversion allocates a palette. Indexed swizzle copies borrow it. */
+    ge_free_later(retired.owned_palette);
 }
 
 /* GE idle (p4_video_renderer_begin): every copy freed; made again at its next bind. b375 */

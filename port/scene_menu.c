@@ -191,6 +191,17 @@ static void where_now(Where *w)
     w->slot = datGetTimeSlot();
 }
 
+/* b722: where the game is, for the display list report (rwsky.c list_hunt.h): sequence, field, room and, in a battle,
+   its encounter (the battle state's DatUnitEc at +0xC68, encountId at +8; -1 outside a battle) */
+void p4_scene_where(int *sequence, int *field, int *room, int *encounter)
+{
+    Where w;
+    where_now(&w);
+    *sequence = w.sequence, *field = w.field, *room = w.room;
+    unsigned record = BATTLE_CONTEXT ? word_at(BATTLE_CONTEXT, 0xC68) : 0;
+    *encounter = record >= 0x08800000u && record < 0x0C000000u ? (int)(word_at(record, 8) & 0xffff) : -1;
+}
+
 /* NULL when the player stands idle in a field or floor, else why not */
 static const char *not_ready(const Where *w)
 {
@@ -557,7 +568,13 @@ static void observe(void)
         date_split(w.date, &month, &day);
         p4_log("SCENE now sequence %d field %d room %d step %d root %d date %d (%d/%d %s)\n", w.sequence, w.field,
                w.room, w.step, w.root, w.date, month, day, slot_names[w.slot % 6]);
+        /* b809: no p4_render_scene_boundary here. Groups go at level loads only (platform.c, field/pack .p00): every
+           field room and battle arena is one, and the game asks for the field's .p00 again after a battle or an event
+           (issue #42 log), where a held group is taken again without a read. A sequence change alone (event, menu)
+           released the field's groups and the return read them again. */
         last = w;
+        void p4_col_flush(void); /* b734 collision.h: boxes and grids of the old scene go */
+        p4_col_flush();
     }
 }
 

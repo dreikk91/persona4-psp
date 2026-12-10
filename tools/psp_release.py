@@ -57,6 +57,10 @@ def main():
     planned = {}
     if 'p4static.bin' not in manifest['artifact_sha256']:  # b530: the update always carries it
         raise ValueError('Build p4static.bin first (python tools/psp_static_pack.py), then the release')
+    want = int(re.search(r'P4ST_VERSION = (\d+)', (ROOT / 'port/static_pack.h').read_text())[1])
+    got = int.from_bytes((out / 'p4static.bin').read_bytes()[4:8], 'little')
+    if got != want:  # b771: the runtime rejects any other version and makes its own entries (b764-b769 ship builds)
+        raise ValueError(f'p4static.bin is version {got}, the runtime reads version {want}')
     artifacts = ['EBOOT.PBP', 'p4data.bin', 'p4str.bin', 'p4static.bin']
     artifacts.extend(name for name in ('p4strips.bin', 'p4clut.bin', 'p4sprite.bin') if name in manifest['artifact_sha256'])
     for name in artifacts:

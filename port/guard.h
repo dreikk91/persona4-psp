@@ -312,7 +312,44 @@ static void anim_seen_at(const void *hierarchy, float depth, const Matrix *model
 /* The guard planes (near, then the four sides of GUARD x the view) as world-space 4-vectors: a world point p is inside
    plane k when W[k] . (p, 1) > 0 (near: > near). guard_sphere_inside builds model x view x projection for every array
    (b86 Heaven: 200 calls, 10.5 k cycles each); these change only with the camera. */
-static struct { unsigned key[18]; float w[5][4], len[5]; Mat4 vp; int known; } guard_world;
+static struct { unsigned key[18]; float w[5][4], len[5]; Mat4 vp; int known; float s[5][4], slen[5]; } guard_world; /* s: b706 the screen itself (band 1) */
+/* b740 p4_move_census (profiling builds): does each camera's view really change from one drawn frame to the next?
+   Per camera (up to 4): frames seen, frames whose view (rows, position, near, far) differs from that camera's previous
+   frame, the largest position step and the largest change of a rotation element. */
+int p4_move_census = 1;
+typedef struct { const void *cam; float m[17]; unsigned last, frames, changed, pos_only, rot_only; float dpos, drot; } CamWatch;
+static CamWatch cam_watch[4];
+static void cam_watch_note(const unsigned *key)
+{
+    const void *cam = (const void *)key[0];
+    CamWatch *w = 0;
+    for (int i = 0; i < 4 && !w; i++)
+        if (cam_watch[i].cam == cam || !cam_watch[i].cam)
+            w = &cam_watch[i];
+    if (!w || w->last == cache_frame)
+        return;
+    float m[17];
+    memcpy(m, key + 1, sizeof m);
+    if (w->cam) {
+        float dp = 0, dr = 0;
+        for (int j = 0; j < 3; j++) {
+            float d = fabsf(m[12 + j] - w->m[12 + j]);
+            dp = d > dp ? d : dp;
+        }
+        for (int j = 0; j < 12; j++) {
+            if ((j & 3) == 3)
+                continue; /* pad words */
+            float d = fabsf(m[j] - w->m[j]);
+            dr = d > dr ? d : dr;
+        }
+        int changed = memcmp(m, w->m, sizeof m) != 0;
+        w->frames++, w->changed += changed;
+        w->pos_only += changed && dr == 0, w->rot_only += changed && dp == 0;
+        w->dpos = dp > w->dpos ? dp : w->dpos, w->drot = dr > w->drot ? dr : w->drot;
+    }
+    w->cam = cam, w->last = cache_frame;
+    memcpy(w->m, m, sizeof m);
+}
 P4_HOT static void guard_world_planes(void)
 {
     unsigned key[18];
@@ -320,6 +357,10 @@ P4_HOT static void guard_world_planes(void)
     memcpy(key + 1, (char *)current_camera + CAMERA_VIEW, 15 * 4); /* right, up, at (each + a pad word), pos */
     memcpy(key + 16, (char *)current_camera + CAMERA_NEAR, 4);
     memcpy(key + 17, (char *)current_camera + CAMERA_FAR, 4);
+#ifdef P4_HW_PROFILE
+    if (p4_move_census)
+        cam_watch_note(key);
+#endif
     if (guard_world.known && !memcmp(key, guard_world.key, sizeof key))
         return;
     memcpy(guard_world.key, key, sizeof key);
@@ -333,6 +374,10 @@ P4_HOT static void guard_world_planes(void)
         for (int j = 0; j < 4; j++)
             w[j] = vp[j][0] * coef[k][0] + vp[j][1] * coef[k][1] + vp[j][2] * coef[k][2] + vp[j][3] * coef[k][3];
         guard_world.len[k] = sqrtf(w[0] * w[0] + w[1] * w[1] + w[2] * w[2]);
+        float *s = guard_world.s[k], c3 = k ? 1.0f : coef[k][3];
+        for (int j = 0; j < 4; j++)
+            s[j] = vp[j][0] * coef[k][0] + vp[j][1] * coef[k][1] + vp[j][2] * coef[k][2] + vp[j][3] * c3;
+        guard_world.slen[k] = sqrtf(s[0] * s[0] + s[1] * s[1] + s[2] * s[2]);
     }
 }
 /* The sphere (model space) wholly inside every plane. The model's largest row length scales the radius, so a
@@ -369,6 +414,72 @@ P4_HOT static int guard_sphere_world(const Matrix *model, const float *sphere, f
     return 1;
 }
 
+/* b700 p4_guard_trace_nv N + p4_guard_trace_left K (poke both): the next K arrays of N vertices log why they are or
+   are not guarded: the sphere in model and world space, the model's stretch, each band plane's distance against the
+   scaled radius. Diagnostic only. */
+int p4_guard_trace_nv = 0, guard_trace_left = 0;
+static void guard_sphere_trace(const Matrix *model, const float *sphere, float near, int box_mode, int guarded, int small_enough, int clip_on)
+{
+    if (!sphere) {
+        p4_log("TRACE guardsph no sphere guarded %d box %d\n", guarded, box_mode);
+        return;
+    }
+    guard_world_planes();
+    float x = sphere[0], y = sphere[1], z = sphere[2], r = sphere[3], s = 1;
+    if (model) {
+        const Matrix *m = model;
+        float wx = x * m->right.x + y * m->up.x + z * m->at.x + m->pos.x;
+        float wy = x * m->right.y + y * m->up.y + z * m->at.y + m->pos.y;
+        float wz = x * m->right.z + y * m->up.z + z * m->at.z + m->pos.z;
+        float a = m->right.x * m->right.x + m->right.y * m->right.y + m->right.z * m->right.z;
+        float b = m->up.x * m->up.x + m->up.y * m->up.y + m->up.z * m->up.z;
+        float c = m->at.x * m->at.x + m->at.y * m->at.y + m->at.z * m->at.z;
+        float big = a > b ? a : b;
+        s = sqrtf(big > c ? big : c);
+        x = wx, y = wy, z = wz;
+    }
+    int d[5], rl[5];
+    for (int k = 0; k < 5; k++) {
+        const float *w = guard_world.w[k];
+        d[k] = (int)(w[0] * x + w[1] * y + w[2] * z + w[3] - (k ? 0 : near));
+        rl[k] = (int)(r * s * guard_world.len[k]);
+    }
+    p4_log("TRACE guardsph guarded %d box %d small_ok %d clip %d sphere %d %d %d r %d (x1000) stretch %d/1000 world %d %d %d near %d; "
+           "plane d/r near %d/%d l %d/%d r %d/%d b %d/%d t %d/%d cam %p\n", guarded, box_mode, small_enough, clip_on,
+           (int)(sphere[0] * 1000), (int)(sphere[1] * 1000), (int)(sphere[2] * 1000), (int)(r * 1000), (int)(s * 1000),
+           (int)x, (int)y, (int)z, (int)near, d[0], rl[0], d[1], rl[1], d[2], rl[2], d[3], rl[3], d[4], rl[4], (void *)current_camera);
+}
+/* b706: the sphere (model space) wholly outside the screen: beyond one side of the view (band 1, not GUARD) or wholly
+   in front of the near plane. The radius is scaled as guard_sphere_world does (largest stretch), so a stretched model
+   is only kept more often. */
+P4_HOT static int guard_sphere_offscreen(const Matrix *model, const float *sphere, float near)
+{
+    guard_world_planes();
+    float x = sphere[0], y = sphere[1], z = sphere[2], r = sphere[3];
+    if (model) {
+        const Matrix *m = model;
+        float wx = x * m->right.x + y * m->up.x + z * m->at.x + m->pos.x;
+        float wy = x * m->right.y + y * m->up.y + z * m->at.y + m->pos.y;
+        float wz = x * m->right.z + y * m->up.z + z * m->at.z + m->pos.z;
+        float a = m->right.x * m->right.x + m->right.y * m->right.y + m->right.z * m->right.z;
+        float b = m->up.x * m->up.x + m->up.y * m->up.y + m->up.z * m->up.z;
+        float c = m->at.x * m->at.x + m->at.y * m->at.y + m->at.z * m->at.z;
+        float ab = fabsf(m->right.x * m->up.x + m->right.y * m->up.y + m->right.z * m->up.z);
+        float ac = fabsf(m->right.x * m->at.x + m->right.y * m->at.y + m->right.z * m->at.z);
+        float bc = fabsf(m->up.x * m->at.x + m->up.y * m->at.y + m->up.z * m->at.z);
+        a += ab + ac, b += ab + bc, c += ac + bc;
+        float big = a > b ? a : b;
+        r *= sqrtf(big > c ? big : c);
+        x = wx, y = wy, z = wz;
+    }
+    for (int k = 0; k < 5; k++) {
+        const float *s = guard_world.s[k];
+        float d = s[0] * x + s[1] * y + s[2] * z + s[3] - (k ? 0 : near);
+        if (d < -r * guard_world.slen[k])
+            return 1;
+    }
+    return 0;
+}
 /* guard_matrix with view x projection kept per camera (b97 Heaven: 91 classifies a frame rebuilt it each time). */
 static void guard_matrix_cached(Mat4 m, const Matrix *model)
 {
@@ -489,7 +600,6 @@ int p4_gs_test = 1; /* 0: fixed alpha test GREATER 8 for every 3D mesh, as b64 *
    texture alpha x smallest vertex alpha reaches the reference), or FB_ONLY without depth writes (both passes paint
    the same colour: one pass without the test), or ZB_ONLY without depth writes (pass 2 writes nothing). */
 extern int p4_alpha_x2;
-int p4_gs_test_raw_prelit = 0; /* 1: raw reference for prelit arrays (experiment, b93 Heaven sky: no visible change) */
 int p4_gs_test_skip = 1; /* 0: always two passes, as b76 */
 static const unsigned *draw_prelit; /* the mesh's source alpha for draw_tested; draw_alpha_known 0: not known */
 static int draw_count, draw_alpha_known;
@@ -528,11 +638,19 @@ static int draw_vertex_alpha(int vtype, int count, const void *indices, const vo
         return 1;
     }
     int short_position = (vtype & GU_VERTEX_BITS) == GU_VERTEX_16BIT;
+    /* the bounds of the vertex colours alone (b177: kept so in cache entries, whose key no longer has the material) */
+    unsigned m = 255, big = 0;
+    /* b812: known bounds need no scan, whatever the vertex colour: world packets (4444/5650, static_pack_runtime.h
+       r->alpha) were refused here, so every alpha-tested mesh of theirs drew both passes. GE dumps s812: Heaven's fog
+       planes all fail the test (RW lists: one untested pass, no depth), packets drew them twice (+815k fragments,
+       world GE +4 ms). */
+    if (draw_fixed_alpha && draw_slot_v != vertices && vertices && count > 0 && !(vtype & GU_WEIGHT_BITS)) {
+        m = draw_fixed_alpha[0], big = draw_fixed_alpha[1];
+        goto bounds;
+    }
     if ((!short_position && (vtype & GU_VERTEX_BITS) != GU_VERTEX_32BITF) || (vtype & GU_COLOR_BITS) != GU_COLOR_8888 || (vtype & GU_WEIGHT_BITS) ||
         ((vtype & GU_INDEX_BITS) && (vtype & GU_INDEX_BITS) != GU_INDEX_16BIT) || !vertices || count <= 0)
         return 0;
-    /* the bounds of the vertex colours alone (b177: kept so in cache entries, whose key no longer has the material) */
-    unsigned m = 255, big = 0;
     if (draw_slot_v == vertices && draw_slot_alpha[0] >= 0) {
         m = draw_slot_alpha[0], big = draw_slot_alpha[1];
     } else if (draw_fixed_alpha) { /* a subset (or cut pieces) of a cache entry whose bounds are known: they still bound it */
@@ -550,6 +668,7 @@ static int draw_vertex_alpha(int vtype, int count, const void *indices, const vo
         if (draw_slot_v == vertices)
             draw_slot_alpha[0] = m, draw_slot_alpha[1] = big;
     }
+bounds:
     if ((vtype & GU_NORMAL_BITS) || draw_material_ge) { /* GE-lit: the vertex colour is the ambient term, the material alpha comes on top */
         m = m * draw_material_alpha / 255;
         big = (big * draw_material_alpha + 254) / 255;
@@ -559,8 +678,7 @@ static int draw_vertex_alpha(int vtype, int count, const void *indices, const vo
 }
 static unsigned draw_alpha_reference(unsigned test)
 {
-    int raw = p4_gs_test_raw_prelit && draw_alpha_known && draw_prelit && !p4_alpha_x2;
-    unsigned ref = (test >> 4 & 0xff) << !raw;
+    unsigned ref = (test >> 4 & 0xff) << 1;
     return ref > 255 ? 255 : ref;
 }
 static void draw_tested(int prim, int vtype, int count, const void *indices, const void *vertices)
@@ -652,6 +770,10 @@ static inline signed char normal_s8(float c);
    corners carry the interpolated normal, so cut triangles are lit by the GE like the rest of the mesh. */
 /* Codes computed on demand (only the vertices of partly visible chunks): the FPU form of guard_vfpu. */
 typedef struct { float m[4][4]; const char *pos; int stride; } GuardLazy;
+/* b754 p4_guard_batch (classification experiment, off): a guarded mesh with partly visible chunks has its vertex codes
+   computed for every vertex at once by guard_vfpu (the batch VFPU transform), not on demand per vertex of the partial
+   chunks on the FPU (guard_code_lazy, the default). 2: batch only when a quarter or more of the chunks are partial. */
+int p4_guard_batch = 0; /* counters: rwsky.c */
 static unsigned short *guard_stamp, guard_gen = 1;
 static inline void guard_code_lazy(const GuardLazy *z, int i, float near)
 {
@@ -680,6 +802,21 @@ static void draw_guarded(int prim, const unsigned short *idx, int nidx, const vo
     draw_guarded_chunks(prim, idx, nidx, vertices, vtype, near, material, modulate, light, 0, 0, 0);
 }
 extern int p4_guard_loop2;
+/* b750 p4_guard_runs 1 (direct-render experiment, off): a triangle-list mesh's chunks inside the band are not copied
+   into a new index buffer each frame; consecutive inside chunks become one draw that points into the mesh's own
+   (static) indices. Only the kept triangles of partial chunks go to the pool, in order between the runs; cut
+   triangles last, as before. b741 PSP, Heaven entrance running: ~1160 inside chunks a frame were copied (~56 KB of
+   index writes plus their write-back) to redraw indices that already sit unchanged in the mesh cache. With runs no
+   guard result is captured (it would need the copied list), so nothing depends on a still camera. */
+int p4_guard_runs = 0;
+enum { GUARD_SEGS = 96 };
+static unsigned guard_run_meshes, guard_run_segments, guard_run_tris, guard_run_fallbacks;
+void p4_guard_runs_report(void)
+{
+    p4_log("guard runs %d: meshes %u segments %u triangles drawn from own indices %u fallbacks %u per 256 frames\n", p4_guard_runs,
+           guard_run_meshes, guard_run_segments, guard_run_tris, guard_run_fallbacks);
+    guard_run_meshes = guard_run_segments = guard_run_tris = guard_run_fallbacks = 0;
+}
 static void draw_guarded_chunks(int prim, const unsigned short *idx, int nidx, const void *vertices, int vtype, float near, const Material *material, int modulate, const SceneLight *light,
                                 const unsigned char *chunk_class, int chunk_tris, const GuardLazy *lazy)
 {
@@ -696,6 +833,14 @@ static void draw_guarded_chunks(int prim, const unsigned short *idx, int nidx, c
     char *cut = (char *)(vertex_pool + vertex_used);
     int nkept = 0, ncut = 0;
     guard_meshes++;
+    /* b750 runs: segments in draw order; a segment is a range of the mesh's own indices (from >= 0) or of kept[] */
+    /* b751: strips too (b750 PSP: every guarded mesh in Heaven field 28 is a strip, the list-only runs never ran).
+       A strip run starts on an even triangle so the GE's alternating winding stays the original one; an inside
+       chunk that would start a run on an odd triangle gives that one triangle to the kept list first. */
+    int runs = p4_guard_runs && chunk_class && (prim == GU_TRIANGLE_STRIP || p4_guard_loop2);
+    int strip = prim == GU_TRIANGLE_STRIP;
+    struct { int from, kept_from, count, tend; } seg[GUARD_SEGS];
+    int nseg = 0, seg_kept_from = 0;
     prof_begin(PROF_GLOOP);
     /* b143: chunk by chunk (one class lookup, no divide per triangle); a chunk inside the band of a triangle list is
        its own index range, copied whole (p4_guard_loop2). The order of the kept indices is unchanged. */
@@ -705,6 +850,38 @@ static void draw_guarded_chunks(int prim, const unsigned short *idx, int nidx, c
     int cls = chunk_class ? chunk_class[first / per] : 1;
     if (cls == 2) /* the whole run off screen */
         continue;
+    if (runs && cls == 0) {
+        int going = nseg && seg[nseg - 1].from >= 0 && seg[nseg - 1].tend == first && nkept == seg_kept_from, t0 = first;
+        if (strip && !going && (first & 1)) { /* odd start: this triangle through the kept list (swapped for odd parity), the run from the next */
+            int a = idx[first], b = idx[first + 2], c = idx[first + 1];
+            if (check_space && index_space - nkept < 3)
+                goto pool_exhausted;
+            if (!(a == b || b == c || a == c))
+                kept[nkept++] = a, kept[nkept++] = b, kept[nkept++] = c;
+            if (first + 1 >= last)
+                continue;
+            t0 = first + 1;
+        }
+        if (nkept > seg_kept_from) { /* the partial chunks' kept triangles before this run */
+            if (nseg == GUARD_SEGS)
+                goto runs_full;
+            seg[nseg].from = -1, seg[nseg].kept_from = seg_kept_from, seg[nseg].count = nkept - seg_kept_from, seg[nseg].tend = -1, nseg++;
+            seg_kept_from = nkept;
+        }
+        if (nseg && seg[nseg - 1].from >= 0 && seg[nseg - 1].tend == t0) {
+            seg[nseg - 1].count += strip ? last - t0 : (last - t0) * 3; /* the run goes on */
+            seg[nseg - 1].tend = last;
+            continue;
+        }
+        if (nseg == GUARD_SEGS)
+            goto runs_full;
+        seg[nseg].from = strip ? t0 : t0 * 3, seg[nseg].kept_from = 0;
+        seg[nseg].count = strip ? last - t0 + 2 : (last - t0) * 3, seg[nseg].tend = last, nseg++;
+        continue;
+    runs_full: /* too many segments: as without runs from here on */
+        guard_run_fallbacks++;
+        runs = 0;
+    }
     if (cls == 0 && prim != GU_TRIANGLE_STRIP && p4_guard_loop2) {
         int count = (last - first) * 3;
         if (check_space && count > index_space - nkept)
@@ -716,7 +893,8 @@ static void draw_guarded_chunks(int prim, const unsigned short *idx, int nidx, c
     for (int t = first; t < last; t++) {
         int a, b, c;
         if (prim == GU_TRIANGLE_STRIP) {
-            a = idx[t]; b = idx[t + 1]; c = idx[t + 2];
+            int swap = t & 1;
+            a = idx[t + swap]; b = idx[t + 1 - swap]; c = idx[t + 2];
             if (a == b || b == c || a == c)
                 continue;
         } else {
@@ -819,6 +997,33 @@ static void draw_guarded_chunks(int prim, const unsigned short *idx, int nidx, c
     prof_end(PROF_GLOOP);
     if (check_space && (nkept || ncut))
         guard_pool_recovered++;
+    if (nseg) { /* b750: the runs and the kept triangles between them, in order; then the cut ones */
+        if (nkept > seg_kept_from && nseg < GUARD_SEGS)
+            seg[nseg].from = -1, seg[nseg].kept_from = seg_kept_from, seg[nseg].count = nkept - seg_kept_from, seg[nseg].tend = -1, nseg++, seg_kept_from = nkept;
+        if (guard_capture)
+            guard_capture->valid = 0; /* no single kept list to keep */
+        prof_begin(PROF_GSUB);
+        if (nkept) {
+            index_used += nkept;
+            sceKernelDcacheWritebackRange(kept, nkept * 2);
+        }
+        guard_run_meshes++, guard_run_segments += nseg;
+        for (int i = 0; i < nseg; i++) {
+            const unsigned short *from = seg[i].from >= 0 ? idx + seg[i].from : kept + seg[i].kept_from;
+            int own = seg[i].from >= 0;
+            guard_run_tris += own ? (strip ? seg[i].count - 2 : seg[i].count / 3) : 0;
+            draw_mesh_vertices(own && strip ? GU_TRIANGLE_STRIP : GU_TRIANGLES, vtype, seg[i].count, from, vertices, material, modulate, light);
+        }
+        if (nkept > seg_kept_from) /* left over when the segment table was full: copied from there on */
+            draw_mesh_vertices(GU_TRIANGLES, vtype, nkept - seg_kept_from, kept + seg_kept_from, vertices, material, modulate, light);
+        if (ncut) {
+            vertex_used += (ncut * stride + sizeof(Vertex3D) - 1) / sizeof(Vertex3D);
+            sceKernelDcacheWritebackRange(cut, ncut * stride);
+            draw_mesh_vertices(GU_TRIANGLES, vtype & ~GU_INDEX_16BIT, ncut, 0, cut, material, modulate, light);
+        }
+        prof_end(PROF_GSUB);
+        return;
+    }
     if (guard_capture) {
         guard_capture->idx = kept; guard_capture->cut = cut;
         guard_capture->nkept = nkept; guard_capture->ncut = ncut; guard_capture->valid = 1;
@@ -1036,7 +1241,9 @@ static void guard_boxes_classify(const float *box, int n, const float m[4][4], f
         if (!p4_guard_box_check)
             return;
         int p2 = 0, c2 = 0;
-        static unsigned char ref[GUARD_MAX_CHUNKS];
+        static unsigned char *ref; /* b765: on the heap, made on the first check (4 KB out of .bss) */
+        if (!ref && !(ref = malloc(GUARD_MAX_CHUNKS)))
+            return;
         guard_boxes_fpu(box, n, bp, sp, first_band, ref, &p2, &c2);
         guard_box_checks += n;
         for (int i = 0; i < n; i++)
@@ -1187,8 +1394,15 @@ static void draw_guarded_compact_body(int prim, const unsigned short *idx, int n
                 }
                 lazy.pos = (const char *)vertices + (lit ? offsetof(Vertex3DN, x) : offsetof(Vertex3D, x));
                 lazy.stride = lit ? sizeof(Vertex3DN) : sizeof(Vertex3D);
+                int batch = p4_guard_batch == 1 || (p4_guard_batch == 2 && partial * 4 >= n);
+                if (batch) { /* b754: every vertex at once on the VFPU instead of the partial chunks' vertices on demand */
+                    prof_begin(PROF_GCLASS);
+                    guard_vfpu((const V3 *)lazy.pos, nverts, (const float (*)[4])lazy.m, near, guard_clip, guard_code, lazy.stride);
+                    prof_end(PROF_GCLASS);
+                    guard_batch_meshes++, guard_batch_vertices += nverts;
+                }
                 draw_fixed_alpha = alpha && alpha[0] >= 0 ? alpha : 0;
-                draw_guarded_chunks(prim, idx, nidx, vertices, vtype, near, material, modulate, light, cls, guard_chunk_now(), &lazy);
+                draw_guarded_chunks(prim, idx, nidx, vertices, vtype, near, material, modulate, light, cls, guard_chunk_now(), batch ? 0 : &lazy);
                 draw_fixed_alpha = 0;
             }
             prof_end(PROF_GDRAW);
@@ -1235,6 +1449,7 @@ typedef struct {
     int nkept, ncut, kept_alpha[2], cut_alpha[2];
 } GuardResult;
 static GuardResult *guard_results;
+static unsigned gr_miss_new, gr_miss_model, gr_miss_camera, gr_miss_other; /* b740: what differed from the slot's kept key */
 static unsigned gr_bytes, gr_hits, gr_misses, gr_builds, gr_pending, gr_refused, gr_checks, gr_diffs, gr_evictions;
 static int guard_result_busy(const GuardResult *e)
 {
@@ -1357,6 +1572,20 @@ static void draw_guarded_compact(int prim, const unsigned short *idx, int nidx, 
         prof_end(PROF_GDRAW); return;
     }
     gr_misses++;
+    if (p4_move_census) { /* b740: the miss against what this slot kept before */
+        const GuardResult *set = guard_result_set(&key), *same = 0;
+        for (int i = 0; i < 4 && !same; i++)
+            if (set[i].key.slot == key.slot)
+                same = &set[i];
+        if (!same)
+            gr_miss_new++;
+        else if (memcmp(same->key.model, key.model, sizeof key.model))
+            gr_miss_model++;
+        else if (memcmp(same->key.camera, key.camera, sizeof key.camera))
+            gr_miss_camera++;
+        else
+            gr_miss_other++;
+    }
     if (sl_recording)
         sl_guard_unowned();
     GuardCapture cap = {0}, *saved_capture = guard_capture; guard_capture = &cap;
@@ -1377,5 +1606,17 @@ static void guard_result_report(void)
     p4_log("guard result %d check %d hits %u misses %u builds %u pending %u refused %u evictions %u bytes %u checks %u diffs %u\n",
            p4_guard_result, p4_guard_result_check, gr_hits, gr_misses, gr_builds, gr_pending, gr_refused, gr_evictions, gr_bytes, gr_checks, gr_diffs);
     gr_hits = gr_misses = gr_builds = gr_pending = gr_refused = gr_evictions = gr_checks = gr_diffs = 0;
+    if (p4_move_census) {
+        p4_log("move census guard misses: no kept key for the slot %u, model changed %u, camera changed %u, other %u\n", gr_miss_new,
+               gr_miss_model, gr_miss_camera, gr_miss_other);
+        for (int i = 0; i < 4; i++) {
+            CamWatch *w = &cam_watch[i];
+            if (w->cam && w->frames)
+                p4_log("move census camera %p: frames %u view changed %u (position only %u, rotation only %u) max step position %d/100 rotation %d/100000\n",
+                       w->cam, w->frames, w->changed, w->pos_only, w->rot_only, (int)(w->dpos * 100), (int)(w->drot * 100000));
+            w->frames = w->changed = w->pos_only = w->rot_only = 0, w->dpos = w->drot = 0;
+        }
+    }
+    gr_miss_new = gr_miss_model = gr_miss_camera = gr_miss_other = 0;
 }
 

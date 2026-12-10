@@ -3,10 +3,11 @@
 
 /* Particle-quad reference clipper. The GE can clip the near plane, but its finite XY
    guard band can still discard large crossing billboards. Needs Vertex3D {u,v,colour,x,y,z}. */
-enum { CLIP_MAX_OUT = 9 }; /* a quad cut by one plane has at most 5 corners: 3 triangles */
+enum { CLIP_MAX_OUT = 12 }; /* a quad cut by one plane has at most 5 corners, but rounded depths can put alternating
+                                corners outside: 6 corners, 4 triangles (persona4-portable fork, b651) */
 
 /* quad: 4 corners in order around the edge; depth[i]: view distance of each; keeps depth >= near.
-   Writes triangles to out, returns the vertex count (0, 6 or up to 9). */
+   Writes triangles to out, returns the vertex count (0, 6 or up to CLIP_MAX_OUT). */
 static int clip_quad_near(const Vertex3D quad[4], const float depth[4], float near, Vertex3D *out)
 {
     const float d[4] = { depth[0] - near, depth[1] - near, depth[2] - near, depth[3] - near };
@@ -18,7 +19,7 @@ static int clip_quad_near(const Vertex3D quad[4], const float depth[4], float ne
         out[3] = quad[0], out[4] = quad[2], out[5] = quad[3];
         return 6;
     }
-    Vertex3D poly[5];
+    Vertex3D poly[6];
     int n = 0;
     for (int i = 0; i < 4; i++) {
         int j = (i + 1) & 3;

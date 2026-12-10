@@ -418,6 +418,7 @@ P4_HOT static void begin_frame(void)
 {
     if (!in_frame) {
         load_release_check(); /* b414 */
+        static_group_scene(); /* b766 p4_group_scene: after the load release, same frame start */
         vram_pool_check(); /* b601 */
         ge_free_poll(); /* b494 */
         frame_colour_pending = 1;
@@ -428,6 +429,7 @@ P4_HOT static void begin_frame(void)
         sceGuDrawBufferList(GU_PSM_8888, draw_buffer, STRIDE); /* buffers alternate here, not through sceGuSwapBuffers */
         if (rtt_restore) {
             rtt_restore = 0;
+            sceGuTexFlush(); /* rtt_bind_target flushes only when leaving a live target; this one was cleared at destroy */
             rtt_bind_target(0);
         }
     }
@@ -522,6 +524,12 @@ static void census2d_book(unsigned ge_us);
 extern int p4_2d_cache;
 static unsigned ui_cache_hits, ui_cache_misses; /* b1401, defined with the 2D state cache */
 int p4_2d_texonly = 1; /* b448, see ui_draw_state */
+/* b826 p4_sprite_stack: sdkSpriteDrawOnceScaled (the party panel's portraits and gauge frames, other HUD sprites) takes
+   its 0x2C-byte temporary node from the stack, zeroed and filled as sdkSpriteNewNode does, instead of chkmem's
+   allocate/free (lock, heap, class totals) per sprite. s825 (PSP, clock prof, Heaven run): the panel's 12 sprites
+   1.0 ms a frame, its 8 gauge quads 0.4 ms, HP/SP reads 0.1 ms; the flushes a 2D draw starts with 0.16 ms in all.
+   Not yet measured on the PSP: 0, the heap node as before. */
+int p4_sprite_stack = 0;
 static unsigned ui_cache_texonly, ui_why[8], ui_why_rs[16];
 static int draw_body(int prim, const Vertex2D *vertices, const unsigned short *indices, int count);
 static int draw(int prim, const Vertex2D *vertices, const unsigned short *indices, int count)
@@ -534,12 +542,16 @@ static int draw(int prim, const Vertex2D *vertices, const unsigned short *indice
     if (gate_closed)
         gate_poll();
     prof_begin(PROF_2FLUSH);
+    unsigned p4tf = p4_ot_begin(); /* b824: hwot key 0xa00f0000, what the 2D draw flushes first (instance batch, late pass) */
     translucent_flush(); /* b1394: before the timed piece, so its GE time is the late pass's, not this draw's */
+    p4_ot_end(p4tf, 0xa00f0000u);
     prof_end(PROF_2FLUSH);
     int timed = ge_time_begin();
     rtt_2d += rtt_target != 0;
     census2d_book(0);
+    unsigned p4sk = P4_SUB_BEGIN(); /* b829: 0x20f one immediate 2D draw, whole */
     int r = draw_body(prim, vertices, indices, count);
+    P4_SUB_END(p4sk, 0x20f);
     census2d_book(ge_time_end(timed, GT_2D));
     prof_end(PROF_2D);
     return r;
@@ -817,6 +829,7 @@ void p4_draw_texture_tint(unsigned rgba, float x, float y, float mask_x, float m
     int timed = ge_time_begin();
     gu_dirty();
     begin_frame();
+    cull_atomic_flags = -1; /* b636: not an atomic: no class culling from the last atomic drawn */
     bind_depth();
     sceGuDisable(GU_CLIP_PLANES);
     sceGuDisable(GU_ALPHA_TEST);
@@ -896,7 +909,9 @@ static void ui_draw_state(unsigned alpha)
         r && r != &display_raster && was && was != &display_raster &&
         !memcmp(sky_state, ui_cache_sky, sizeof ui_cache_sky) && ui_cache_rs[0] == render_state[0] &&
         !memcmp(render_state + 2, ui_cache_rs + 2, sizeof ui_cache_rs - 2 * sizeof *ui_cache_rs)) {
+        unsigned p4sk = P4_SUB_BEGIN(); /* b827: 0x205 texture-only rebind */
         bind_texture();
+        P4_SUB_END(p4sk, 0x205);
         ui_cache_texonly++;
         ui_cache_rs[1] = render_state[1], ui_cache_pixels = pixels, ui_cache_palette = palette;
         return;
@@ -925,11 +940,14 @@ static void ui_draw_state_body(unsigned alpha)
 {
     gu_dirty_body(!p4_2d_lean); /* raw sceGu below: the mesh state cache no longer holds; p4_2d_lean: no stall move */
     begin_frame();
+    cull_atomic_flags = -1; /* b636: not an atomic: no class culling from the last atomic drawn */
     bind_depth();
     bind_mask_mode(alpha, p4_alpha_pixel || p4_2d_alpha_masks);
     sceGuDisable(GU_CLIP_PLANES);
     sceGuDisable(GU_ALPHA_TEST);
+    unsigned p4sk = P4_SUB_BEGIN(); /* b827: 0x204 texture bind of a full state set */
     bind_texture();
+    P4_SUB_END(p4sk, 0x204);
     bind_blend();
     /* An alpha-only write (RGB masked) of a texture: the PS2 stores each pixel's alpha, the PSP's stencil takes one
        value per draw. Keep that value off the pixels the texture leaves transparent, so the title's light blobs
@@ -940,6 +958,7 @@ static void ui_draw_state_body(unsigned alpha)
     }
 }
 
+int p4_2d_fb_keep = 1; /* b827, see the GS alpha-test split below; b829 on (s828 PSP with p4_prim_merge: -0.7 ms CPU, picture same) */
 static int ui_draw_finish(int prim, int count, GuVertex *out)
 {
     ui_cache_ok = 0; /* b1401: set again only after a plain draw below */
@@ -976,9 +995,18 @@ static int ui_draw_finish(int prim, int count, GuVertex *out)
         sceGuAlphaFunc(gu_fail[at >> 1 & 7], ref, 0xff);
         sceGuDepthMask(GU_TRUE);
         sceGuDrawArray(prim, 0, count, 0, out); /* format set by pass 1 */
-        sceGuDepthMask(GU_FALSE);
         sceGuDisable(GU_ALPHA_TEST);
         gs_alpha_splits++;
+        /* b827 p4_2d_fb_keep: put the depth mask back as ui_draw_state_body set it and keep the state cache: the next
+           plain 2D draw with the same state skips its state set. s827 Heaven run: 51 full 2D state sets a frame, 33 of
+           them after a draw that was not plain; a set costs ~5k cycles (hwot 0x201). Not when the body enabled the
+           alpha-write test (this split leaves it off). 0: the mask left writing and the next draw sets everything, as
+           b826. */
+        if (p4_2d_fb_keep && !(p4_alpha_write_test && !p4_alpha_pixel && !p4_2d_alpha_masks && pixel_mask == 0x00ffffff)) {
+            sceGuDepthMask(render_state[RS_ZWRITE] ? GU_FALSE : GU_TRUE);
+            ui_cache_ok = !rtt_target && (Raster *)render_state[1] != &display_raster;
+        } else
+            sceGuDepthMask(GU_FALSE);
     } else {
         sceGuDrawArray(prim, GU_TEXTURE_32BITF | GU_COLOR_8888 | GU_VERTEX_32BITF | GU_TRANSFORM_2D, count, 0, out);
         ui_cache_ok = !rtt_target && (Raster *)render_state[1] != &display_raster;
@@ -1012,7 +1040,10 @@ static int null_add(const Vertex2D *vertices, const unsigned short *indices, int
 
 static int draw_body(int prim, const Vertex2D *vertices, const unsigned short *indices, int count)
 {
-    if (!list_room()) /* b325: the frame list is nearly full */
+    unsigned p4sk = P4_SUB_BEGIN(); /* b827: 0x200 list room, 0x201 state, 0x203 vertices and draw */
+    int p4room = list_room_id(LK_2D, (const void *)render_state[1], 0, count);
+    P4_SUB_END(p4sk, 0x200);
+    if (!p4room) /* b325: the list is nearly full; b721: 2D has the reserve 3D leaves */
         return 1;
     translucent_flush();
     if (p4_probe_2d && count > 0)
@@ -1064,7 +1095,9 @@ static int draw_body(int prim, const Vertex2D *vertices, const unsigned short *i
         return 1;
     }
     prof_begin(PROF_2STATE);
+    p4sk = P4_SUB_BEGIN();
     ui_draw_state(byte_colour(vertices[indices ? indices[0] : 0].a));
+    P4_SUB_END(p4sk, 0x201);
     prof_end(PROF_2STATE);
     /* The PS2 blends these by the alpha the pass before wrote into the frame buffer. On the PSP that byte is the
        stencil, which ordinary draws leave alone, so the dream's screen-copy puffs showed as hard squares. Passes under
@@ -1103,7 +1136,9 @@ static int draw_body(int prim, const Vertex2D *vertices, const unsigned short *i
         put_vertex(&out[i], &vertices[indices ? indices[i] : i]);
     prof_end(PROF_2VERT);
     prof_begin(PROF_2FIN);
+    p4sk = P4_SUB_BEGIN();
     int finished = ui_draw_finish(gu_prim[prim], count, out);
+    P4_SUB_END(p4sk, 0x203);
     prof_end(PROF_2FIN);
     return finished;
 }
@@ -1111,7 +1146,15 @@ static int draw_body(int prim, const Vertex2D *vertices, const unsigned short *i
 int p4_ui_font = 1, p4_ui_sprite = 1; /* b339: on by default (PSP b1332: +0.6..1.2 fps, about -2 ms CPU in the Margaret dialogue) */
 /* Native sprite/glyph state and direct GE strips; enable for PSP image/time A/B before changing the default. */
 int p4_ui_native = 0;
+static int p4_ui_quad_body(const P4UiVertex *vertices);
 int p4_ui_quad_draw(const P4UiVertex *vertices)
+{
+    unsigned p4sk = P4_SUB_BEGIN(); /* b829: 0x210 one sprite or glyph quad, whole */
+    int r = p4_ui_quad_body(vertices);
+    P4_SUB_END(p4sk, 0x210);
+    return r;
+}
+static int p4_ui_quad_body(const P4UiVertex *vertices)
 {
     if (SKIPPING || (p4_probe_flags & 2))
         return 1;
@@ -1141,7 +1184,10 @@ int p4_ui_quad_draw(const P4UiVertex *vertices)
     prof_end(PROF_2FLUSH);
     int timed = ge_time_begin();
     rtt_2d += rtt_target != 0;
-    if (!list_room()) {
+    unsigned p4sk = P4_SUB_BEGIN();
+    int p4room = list_room_id(LK_2D, (const void *)render_state[1], 0, 4);
+    P4_SUB_END(p4sk, 0x200);
+    if (!p4room) {
         ge_time_end(timed, GT_UIQ);
         prof_end(PROF_2D);
         return 1;
@@ -1158,7 +1204,9 @@ int p4_ui_quad_draw(const P4UiVertex *vertices)
         }
     }
     prof_begin(PROF_2STATE);
+    p4sk = P4_SUB_BEGIN();
     ui_draw_state(vertices[0].u.els.colour >> 24);
+    P4_SUB_END(p4sk, 0x201);
     prof_end(PROF_2STATE);
     prof_begin(PROF_2VERT);
     GuVertex *out = sceGuGetMemory(4 * sizeof *out);
@@ -1214,4 +1262,61 @@ int SkyIm2DRenderLine(Vertex2D *v, int n, int a, int b) { return im2d_line(v, n,
 int SkyIm2DRenderTriangle(Vertex2D *v, int n, int a, int b, int c) { return im2d_triangle(v, n, a, b, c); }
 int SkyIm2DRenderPrimitive(int prim, Vertex2D *v, int n) { return im2d_primitive(prim, v, n); }
 int SkyIm2DRenderIndexedPrimitive(int prim, Vertex2D *v, int n, unsigned short *indices, int count) { return im2d_indexed(prim, v, n, indices, count); }
+
+/* b827 p4_prim_merge (census FIXES in sdkOtFlushBuckets, OT node 11): a run of queued 2D quads (4-vertex strips) that
+   follow each other in the ordering table with no callback between them (no end callback on one, no start callback
+   on the next: nothing changes the render state) is drawn as one indexed triangle list: one state set and one GE
+   draw instead of one per quad. Triangles keep their order, so blending and depth are as before. Not for the screen
+   texture (feedback passes), RGB-masked alpha writes or the 2D census; a quad with a corner not finite ends the run
+   (draw_body drops such a draw whole). s827 Heaven run: ~71 queued quads a frame, all strips, 69 of them next to
+   another; the node costs 1.9 ms a frame, its state sets 1.4 ms. s828 PSP Heaven (with p4_2d_fb_keep): CPU 36.1 -> 35.4 ms,
+   OT node 11 1.9 -> 0.7 ms, HUD shot the same: on since b829. 0: one draw per node, as b826. */
+int p4_prim_merge = 1;
+enum { PM_MAX = 64 };
+static Vertex2D *pm_vertices;
+static unsigned short *pm_indices;
+static unsigned pm_runs, pm_quads, pm_single;
+static int pm_finite(const Vertex2D *v)
+{
+    for (int i = 0; i < 4; i++)
+        if (!(v[i].x == v[i].x && v[i].y == v[i].y && v[i].x < 1e6f && v[i].x > -1e6f && v[i].y < 1e6f && v[i].y > -1e6f))
+            return 0;
+    return 1;
+}
+void *p4_ot_prim_draw(void *node)
+{
+    unsigned *n = node;
+    if (!p4_prim_merge || n[7] != 4 || n[9] != 4 || p4_probe_2d || (Raster *)render_state[1] == &display_raster ||
+        pixel_mask == 0x00ffffff || !pm_finite((const Vertex2D *)n[8]))
+        return 0;
+    unsigned *last = n;
+    int k = 1;
+    for (unsigned *next = (unsigned *)n[0]; next && k < PM_MAX; next = (unsigned *)next[0]) {
+        if (((unsigned short *)next)[12] != 11 || last[3] || next[2] || next[7] != 4 || next[9] != 4 || !pm_finite((const Vertex2D *)next[8]))
+            break;
+        last = next, k++;
+    }
+    if (k == 1) {
+        pm_single++;
+        return 0;
+    }
+    if (!pm_vertices && !(pm_vertices = memalign(16, PM_MAX * 4 * sizeof *pm_vertices)))
+        return 0;
+    if (!pm_indices && !(pm_indices = malloc(PM_MAX * 6 * sizeof *pm_indices)))
+        return 0;
+    unsigned *q = n;
+    for (int j = 0; j < k; j++, q = (unsigned *)q[0]) {
+        memcpy(&pm_vertices[j * 4], (const Vertex2D *)q[8], 4 * sizeof *pm_vertices);
+        unsigned short b = (unsigned short)(j * 4), *x = &pm_indices[j * 6];
+        x[0] = b, x[1] = b + 1, x[2] = b + 2, x[3] = b + 2, x[4] = b + 1, x[5] = b + 3; /* the strip's two triangles */
+    }
+    draw(3, pm_vertices, pm_indices, k * 6);
+    pm_runs++, pm_quads += k;
+    return last;
+}
+void p4_prim_merge_report(void)
+{
+    p4_log("prim merge %d: runs %u quads %u single %u per 256 frames\n", p4_prim_merge, pm_runs, pm_quads, pm_single);
+    pm_runs = pm_quads = pm_single = 0;
+}
 

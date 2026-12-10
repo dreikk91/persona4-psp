@@ -84,8 +84,15 @@ static ArenaBlock *arena_find(unsigned size)
     unsigned bits = arena_sl_bits[fl] & (~0u << sl);
     if (!bits) {
         unsigned f = arena_fl_bits & (fl + 1 < 32 ? ~0u << (fl + 1) : 0);
-        if (!f)
+        if (!f) {
+            /* a request between class boundaries can still fit a block of its own class (persona4-portable fork) */
+            int exact_fl, exact_sl;
+            arena_mapping(size, &exact_fl, &exact_sl);
+            for (ArenaBlock *block = arena_free[exact_fl][exact_sl]; block; block = block->next)
+                if (ab_size(block) >= size)
+                    return block;
             return 0;
+        }
         fl = arena_ffs(f);
         bits = arena_sl_bits[fl];
     }
@@ -180,6 +187,8 @@ static void *arena_alloc(unsigned align, unsigned n, unsigned ra)
 #endif
     if (align < 16)
         align = 16;
+    if ((align & (align - 1)) || n > (unsigned)(arena_end - arena_base) || align > (unsigned)(arena_end - arena_base))
+        return 0;
     unsigned size = ((n ? n : 1) + 15 & ~15u) + 16, want = size + (align > 16 ? align + ARENA_MIN_BLOCK : 0);
     int intr = pspSdkDisableInterrupts();
     ArenaBlock *b = arena_find(want);
@@ -216,6 +225,8 @@ static void *arena_alloc(unsigned align, unsigned n, unsigned ra)
 void *p4a_malloc(unsigned n) { return arena_alloc(16, n, (unsigned)__builtin_return_address(0)); }
 void *p4a_calloc(unsigned a, unsigned b)
 {
+    if (a && b > ~0u / a)
+        return 0;
     unsigned n = a * b;
     void *p = arena_alloc(16, n, (unsigned)__builtin_return_address(0));
     if (p)
@@ -227,26 +238,43 @@ unsigned p4_arena_block_bytes(const void *p) /* the payload of a used arena bloc
 {
     return p && arena_owns(p) ? ab_size((const ArenaBlock *)((const unsigned char *)p - 16)) - 16 : 0;
 }
+void *p4_arena_watch; /* b714 diagnostic: a block whose free is noted (rwsky.c's sphere table) */
+unsigned p4_arena_watch_ra, p4_arena_watch_hits;
 void p4a_free(void *p)
 {
     extern void __wrap_free(void *);
     if (!p)
         return;
-    if (p4_arena_free_hook)
-        p4_arena_free_hook(p);
+    if (p == p4_arena_watch && p)
+        p4_arena_watch_ra = (unsigned)__builtin_return_address(0), p4_arena_watch_hits++;
     if (!arena_owns(p)) {
+        if (p4_arena_free_hook)
+            p4_arena_free_hook(p);
         __wrap_free(p);
         return;
     }
     int intr = pspSdkDisableInterrupts();
     ArenaBlock *b = (ArenaBlock *)((unsigned char *)p - 16);
-    arena_used -= ab_size(b);
+    /* a double free or a pointer inside a block is refused, not merged into the free lists (persona4-portable fork) */
+    unsigned size = !((uintptr_t)p & 15u) && (unsigned char *)p >= arena_base + 16 ? ab_size(b) : 0;
+    if (size < ARENA_MIN_BLOCK || size > (unsigned)(arena_end - (unsigned char *)p) || (b->size & AB_FREE) ||
+        (ab_next(b)->size & AB_PREV_FREE)) {
+        pspSdkEnableInterrupts(intr);
+        static unsigned rejected;
+        if (rejected++ < 8)
+            p4_log("arena free rejected: %p\n", p);
+        return;
+    }
+    if (p4_arena_free_hook)
+        p4_arena_free_hook(p);
+    arena_used -= size;
     if ((unsigned)b->next - 1 < ARENA_SITES) /* b521 */
-        arena_site[(unsigned)b->next - 1].live -= ab_size(b);
+        arena_site[(unsigned)b->next - 1].live -= size;
     if (b->size & AB_PREV_FREE) { /* merge with the free block before */
         ArenaBlock *before = (ArenaBlock *)((unsigned char *)b - b->prev_size);
         arena_remove(before);
-        before->size = (ab_size(before) + ab_size(b)) | AB_FREE | (before->size & AB_PREV_FREE);
+        before->size = (ab_size(before) + size) | AB_FREE | (before->size & AB_PREV_FREE);
+        b->size = 0; /* an absorbed header is never a live block again */
         b = before;
     }
     ArenaBlock *n = ab_next(b);

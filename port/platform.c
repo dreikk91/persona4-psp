@@ -38,6 +38,10 @@ void func_00440b68(const char *fmt, ...)
         extern volatile int p4_cache_flush_pending;
         if (p4_cache_flush_on_load)
             p4_cache_flush_pending = 1;
+        /* b769 p4_group_scene: a field load starts at its first part; later parts only extend it (field to field
+           keeps the game's sequence, so observe() alone missed these) */
+        void p4_render_scene_boundary(int starts);
+        p4_render_scene_boundary(strstr(text, ".p00") != 0);
     }
 }
 

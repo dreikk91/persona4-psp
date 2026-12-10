@@ -47,6 +47,18 @@ def pgo_order(binpath, obj):
     return "".join(f"    *rwsky.o({n})\n" for n in order if n in size)
 
 
+
+def check_static_pack(path):
+    """b771: refuse a p4static.bin the runtime would reject (b764-b769 ship folders carried a v2 pack, so the PSP ran
+    with no pack and nobody noticed). The version must match P4ST_VERSION in port/static_pack.h."""
+    if not path.is_file():
+        return
+    want = int(re.search(r"P4ST_VERSION = (\d+)", (ROOT / "port/static_pack.h").read_text())[1])
+    magic, version = struct.unpack("<2I", path.read_bytes()[:8]) if path.stat().st_size >= 8 else (0, 0)
+    if version != want:
+        raise SystemExit(f"{path}: p4static.bin version {version}, the runtime reads version {want} "
+                         "(tools/psp_static_pack.py, or pass --asset-packs build/ship_pack_b770)")
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, default=ROOT / "build" / "psplink_diag")
@@ -197,6 +209,7 @@ def main():
     packs = [args.asset_packs / name for name in ("p4strips.bin", "p4clut.bin")] if args.asset_packs else [ROOT / "build/psp_dist/PSP/GAME/P4/p4strips.bin"]
     asset_root = args.asset_packs or ROOT / "build/psp_dist/PSP/GAME/P4"
     packs += [asset_root / "p4static.bin", asset_root / "p4sprite.bin"]
+    check_static_pack(asset_root / "p4static.bin")
     for pack in packs:
         if pack.is_file():
             shutil.copyfile(pack, out / pack.name)

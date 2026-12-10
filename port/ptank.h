@@ -57,9 +57,9 @@ static int gu_factor(int rw, unsigned *fix)
     }
 }
 
-/* Large particle tanks may exceed the fixed pool. Keep extra draw batches alive for
-   four presented frames, as prepared-list retirement does, and bound their memory. */
-typedef struct PtankSpill { struct PtankSpill *next; unsigned frame, bytes, kind; } __attribute__((aligned(16))) PtankSpill;
+/* Large particle tanks and immediate draws may exceed the fixed pool.
+   Keep their extra batches until the owning GE frame completes. */
+typedef struct PtankSpill { struct PtankSpill *next; unsigned fence, bytes, kind; } __attribute__((aligned(16))) PtankSpill;
 static PtankSpill *ptank_spills;
 int p4_ptank_spill_budget = 2 << 20;
 static unsigned ptank_spill_bytes, ptank_spill_batches, ptank_spill_refused;
@@ -69,7 +69,7 @@ static void ptank_spill_collect(int all)
     PtankSpill **p = &ptank_spills;
     while (*p) {
         PtankSpill *s = *p;
-        if (all || cache_frame - s->frame > 4) {
+        if (all || (int)(ge_finished - s->fence) >= 0) {
             *p = s->next;
             if (s->kind) static_uv_temp_bytes -= s->bytes; else ptank_spill_bytes -= s->bytes;
             free(s);
@@ -87,7 +87,7 @@ static void *frame_spill_alloc(unsigned payload, int kind)
     unsigned bytes = sizeof(PtankSpill) + payload;
     PtankSpill *s = memalign(16, bytes);
     if (!s) { if (!kind) ptank_spill_refused++; return 0; }
-    s->next = ptank_spills; s->frame = cache_frame; s->bytes = bytes; s->kind = kind; ptank_spills = s;
+    s->next = ptank_spills; s->fence = ge_queued + 1; /* the list now being written (as ge_free_later) */ s->bytes = bytes; s->kind = kind; ptank_spills = s;
     if (kind) static_uv_temp_bytes += bytes;
     else { ptank_spill_bytes += bytes; ptank_spill_batches++; }
     return s + 1;
@@ -161,11 +161,16 @@ static int ptank_wrap(void **texture)
     return TEX_WRAP_UV(ptank_axis_wrap(r->width, mode >> 8 & 15), ptank_axis_wrap(r->height, mode >> 12 & 15));
 }
 
+static inline V3 ptank_rotated_axis(V3 a, V3 b, float c, float s)
+{
+    return (V3){ a.x * c + b.x * s, a.y * c + b.y * s, a.z * c + b.z * s };
+}
+
 /* Camera-facing quads, streamed in their original order. */
 static void draw_ptank_body(void *atomic, char *tank, Geometry *g, void *frame);
 static void draw_ptank(void *atomic, char *tank, Geometry *g, void *frame)
 {
-    if (!list_room()) /* b325 */
+    if (!list_room_id(LK_FX, atomic, g, 0)) /* b325 */
         return;
     if (p4_probe_flags & 4)
         return;
@@ -202,6 +207,7 @@ static void draw_ptank_body(void *atomic, char *tank, Geometry *g, void *frame)
     if (count <= 0 || (!positioned && !(p4_ptank_matrix && matrices)) || !in_ram(frame) || *(unsigned char *)frame != 0 /* rwFRAME */)
         return;
     begin_frame();
+    cull_atomic_flags = -1; /* b636: not an atomic: no class culling from the last atomic drawn */
     bind_depth();
     sceGuEnable(GU_CLIP_PLANES);
     Material **materials = g ? g->matList[0] : 0;
@@ -251,22 +257,41 @@ static void draw_ptank_body(void *atomic, char *tank, Geometry *g, void *frame)
     int capacity = MAX_VERTICES - vertex_used, pooled = 1, submitted = 0, processed = 0;
     int split_depth = ps2 && render_state[RS_ZWRITE] && (*(unsigned *)(ps2 + PS2_TEST) & 0xffff) == 0x17fb;
     int run_mode = split_depth ? PTANK_DEPTH_FULL : -1;
+    int varying_angle = (flags & PD_ROTATE) != 0;
+    float fixed_angle = !varying_angle && (flags & PD_CNSROTATE) ? *(float *)(tank + PT_CROTATE) : 0.0f;
+    float fixed_cos = fixed_angle == 0.0f ? 1.0f : cosf(fixed_angle);
+    float fixed_sin = fixed_angle == 0.0f ? fixed_angle : sinf(fixed_angle);
+    V3 fixed_right = ptank_rotated_axis(right, up, fixed_cos, fixed_sin);
+    V3 fixed_up = ptank_rotated_axis(up, right, fixed_cos, -fixed_sin);
     for (int i = 0; i < count; i++) {
+        unsigned colour = flags & PD_COLOR ? *(unsigned *)(cluster[PC_COLOR].data + i * cluster[PC_COLOR].stride) : *(unsigned *)(tank + PT_CCOLOR);
+        unsigned tint = modulate_colour(colour, material_colour);
+        /* A zero-alpha tint always fails the normal test and cannot select the mixed-depth pass. */
+        if (!(tint >> 24)) {
+            processed++;
+            continue;
+        }
         const Matrix *pm = matrices && p4_ptank_matrix ? (const Matrix *)(matrices + i * matrix_stride) : 0;
         V3 centre = transform(positioned ? (const V3 *)(cluster[PC_POSITION].data + i * cluster[PC_POSITION].stride) : &pm->pos, model);
-        const float *size = flags & PD_SIZE ? (const float *)(cluster[PC_SIZE].data + i * cluster[PC_SIZE].stride) : (const float *)(tank + PT_CSIZE);
-        unsigned colour = flags & PD_COLOR ? *(unsigned *)(cluster[PC_COLOR].data + i * cluster[PC_COLOR].stride) : *(unsigned *)(tank + PT_CCOLOR);
-        float angle = flags & PD_ROTATE ? *(float *)(cluster[PC_ROTATE].data + i * cluster[PC_ROTATE].stride) : flags & PD_CNSROTATE ? *(float *)(tank + PT_CROTATE) : 0;
         const float *uv = flags & PD_UV2 ? (const float *)(cluster[PC_UV2].data + i * cluster[PC_UV2].stride) : cuv;
-        unsigned tint = modulate_colour(colour, material_colour);
-        float c = cosf(angle), s = sinf(angle), w = size[0] * 0.5f, h = size[1] * 0.5f;
-        V3 x = { (right.x * c + up.x * s) * w, (right.y * c + up.y * s) * w, (right.z * c + up.z * s) * w };
-        V3 y = { (up.x * c - right.x * s) * h, (up.y * c - right.y * s) * h, (up.z * c - right.z * s) * h };
+        V3 x, y;
         if (pm) { /* the matrix rows are the quad's full width and height (the size cluster is unused then) */
             V3 hr = { pm->right.x * 0.5f, pm->right.y * 0.5f, pm->right.z * 0.5f }, hu = { pm->up.x * 0.5f, pm->up.y * 0.5f, pm->up.z * 0.5f };
             x = rotate(&hr, model);
             y = rotate(&hu, model);
             ptank_matrix_particles++;
+        } else {
+            const float *size = flags & PD_SIZE ? (const float *)(cluster[PC_SIZE].data + i * cluster[PC_SIZE].stride) : (const float *)(tank + PT_CSIZE);
+            V3 axis_x = fixed_right, axis_y = fixed_up;
+            if (varying_angle) {
+                float angle = *(float *)(cluster[PC_ROTATE].data + i * cluster[PC_ROTATE].stride);
+                float c = cosf(angle), s = sinf(angle);
+                axis_x = ptank_rotated_axis(right, up, c, s);
+                axis_y = ptank_rotated_axis(up, right, c, -s);
+            }
+            float w = size[0] * 0.5f, h = size[1] * 0.5f;
+            x = (V3){ axis_x.x * w, axis_x.y * w, axis_x.z * w };
+            y = (V3){ axis_y.x * h, axis_y.y * h, axis_y.z * h };
         }
         static const signed char corner[4][2] = { { -1, 1 }, { 1, 1 }, { 1, -1 }, { -1, -1 } }; /* around the edge */
         Vertex3D quad[4];
@@ -302,6 +327,11 @@ static void draw_ptank_body(void *atomic, char *tank, Geometry *g, void *frame)
                 submitted |= ptank_submit_mode(run, out - run, pooled, run_mode);
                 run = out, run_mode = mode;
             }
+        }
+        /* PRIM encodes the vertex count in 16 bits. End a run on a triangle boundary. */
+        if (out - run + emitted > 65535) {
+            submitted |= ptank_submit_mode(run, out - run, pooled, run_mode);
+            run = out;
         }
         memcpy(out, cut, emitted * sizeof *out);
         out += emitted;

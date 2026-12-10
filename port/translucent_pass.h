@@ -73,6 +73,7 @@ static void translucent_flush(void)
     if(!late_count||late_flushing)return;
     if(!in_frame){p4_log("late RGB pass lost frame: %u draws\n",late_count);late_count=0;return;}
     late_flushing=1;
+    list_mark(LK_LATE,late_meshes,0,late_count); /* b722 */
     unsigned order[LATE_MAX];
     for(unsigned i=0;i<late_count;++i){
         unsigned j=i;

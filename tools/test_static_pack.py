@@ -205,8 +205,8 @@ __declspec(dllexport) int screen(const float *lo,const float *hi,const float m[4
         draw, at = [], None
         for i in range(batches):
             *_, index, command = BATCH.unpack_from(blob, table + i * BATCH.size)
-            if at is not None:
-                self.assertEqual(index, at)  # runs back to back: VADDR runs on
+            if at is not None:  # b812: strip windows share 2 vertices; list runs back to back
+                self.assertEqual(index, at - (2 * h[5] if command >> 16 == 4 else 0))
             count = command & 65535
             at = index + count * h[5]
             q = [struct.unpack_from('<3h', blob, index + k * h[5] + 10) for k in range(count)]
@@ -223,6 +223,19 @@ __declspec(dllexport) int screen(const float *lo,const float *hi,const float m[4
         word = struct.unpack_from('<3I', mutable.raw, mesh[4])
         self.assertEqual(((word[1] & 0xf0000) << 8) | (word[2] & 0xffffff), 0x09ffff80 + mesh[0])
         self.assertEqual(mesh[7] >> 11 & 3, 0)  # never indexed
+        words = struct.unpack_from(f'<{mesh[5]}I', blob, mesh[4])
+        self.assertEqual(words[3], 0x04000000 | 4 << 16 | mesh[1])  # b812: the whole mesh one PRIM
+        self.assertEqual(words[4], 0x0b000000)
+        bad = bytearray(blob)  # a window starting on an odd vertex
+        struct.pack_into('<I', bad, table + BATCH.size + 24, struct.unpack_from('<I', blob, table + BATCH.size + 24)[0] + h[5])
+        self.assertEqual(self.native.validate(bytes(bad), len(bad)), 0)
+        import psp_static_pack
+        psp_static_pack.WORLD_WINDOWS = False
+        try:
+            old, _ = make_entry(g, 1, None, world=True)
+        finally:
+            psp_static_pack.WORLD_WINDOWS = True
+        self.assertEqual(self.native.validate(old, len(old)), 1)  # the b538 layout still validates
 
     def test_world_screen_distinguishes_edge_and_guard_crossings(self):
         p = (C.c_float * 16)(1,0,0,0, 0,1,0,0, 0,0,1,1, 0,0,0,0)

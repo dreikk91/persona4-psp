@@ -18,7 +18,61 @@ int p4_hanim_update(unsigned *h);
    next drawn frame rebuilds them from the animation, whose time still advances (RtAnimInterpolatorAddAnimTime is not
    this). Callers reach the original as p4r_00397c40. */
 int p4_frameskip_bones = 1;
-int p4_pose_plain = 0; /* b153 experiment: 1 = the look-at pose (mdlUpdateHierarchyPose) replaced by the plain bone update */
+/* b785 p4_look_skip (census FIXES in mdlAdvanceLayer): the look-at pose (mdlUpdateHierarchyPose) is not run in a tick
+   frameskip leaves undrawn, as the plain bone update is not (p4_frameskip_bones). It slerps the kept look rotation
+   toward the target by blend each call (b192), so the next drawn call steps 1 - (1 - blend)^(n + 1) for the n calls
+   it owes: the head turns as fast. s784 entrance floor 1 (profiled): 19 look-at poses a frame, 2.3 M cycles, about
+   half of them in undrawn ticks. 0: every tick, as the game. */
+int p4_look_skip = 0;
+/* look_skipped, look_caught_up: declared in rwsky.c */
+enum { LOOK_OWED = 64 };
+static struct { const void *look; unsigned char owed; } look_owed[LOOK_OWED];
+static int look_slot(const void *look, int make)
+{
+    unsigned h = ((unsigned)look >> 4) * 2654435761u >> 26, i = h;
+    do {
+        if (look_owed[i].look == look)
+            return (int)i;
+        if (!look_owed[i].look) {
+            if (!make)
+                return -1;
+            look_owed[i].look = look;
+            look_owed[i].owed = 0;
+            return (int)i;
+        }
+        i = (i + 1) & (LOOK_OWED - 1);
+    } while (i != h);
+    return -1;
+}
+/* 0: skip this call (owed for later); 1: run it, *keep = the blend to put back after it (p4_look_end) */
+int p4_look_begin(unsigned char *look, float *keep)
+{
+    float *blend = (float *)(look + 4);
+    *keep = *blend;
+    if (!p4_look_skip)
+        return 1;
+    if (skip_frame && p4_frameskip_bones && (*(unsigned short *)look & 0x4000)) {
+        int s = look_slot(look, 1);
+        if (s >= 0 && look_owed[s].owed < 8) {
+            look_owed[s].owed++;
+            look_skipped++;
+            return 0;
+        }
+        return 1;
+    }
+    int s = look_slot(look, 0);
+    if (s >= 0 && look_owed[s].owed) {
+        float b = *keep, k = 1.0f - b, r = k;
+        for (int n = look_owed[s].owed; n > 0; n--)
+            r *= k;
+        if (b > 0.0f && b < 1.0f)
+            *blend = 1.0f - r;
+        look_owed[s].owed = 0;
+        look_caught_up++;
+    }
+    return 1;
+}
+void p4_look_end(unsigned char *look, float keep) { *(float *)(look + 4) = keep; }
 /* b154: the hierarchy scale hook (mdlInstallHierarchyScaleHook, layer flag 0x10) scales one node's matrix by a vector
    from the layer. Logged for each new layer and whenever a component is near 0 or huge. */
 void p4_scale_hook_note(void *layer, int node, const float *scale, float model_scale, float aspect, int speed_zero)
@@ -1086,6 +1140,9 @@ static int hanim_update_now(void *hierarchy)
     unsigned t_s = HANIM_NOW();
     hanim_sanitize(hierarchy);
     hanim_t_wait += t_s - t_w, hanim_t_scan += HANIM_NOW() - t_s;
+    void p4_pose_cache_forget(const void *h);
+    if (!p4_hanim_c)
+        p4_pose_cache_forget(hierarchy); /* b827: the retail update writes the matrices */
     int r = p4_hanim_c ? p4_hanim_update(hierarchy) : p4r_00397c40(hierarchy);
     if (p4_pose_trace_from && cache_frame >= (unsigned)p4_pose_trace_from) /* game frames: PPSSPP's Tab cannot move it */
         p4_pose_trace = p4_pose_trace_len, p4_pose_trace_from = 0;
@@ -1364,7 +1421,12 @@ enum { FRAME_LAZY = 0x40, LAZY_HIER = 64 };
 int p4_frame_lazy = 1; /* b564: 0 with a NOLAZY file next to the EBOOT, a device A/B for issue #28 */
 static struct { const unsigned *h; const unsigned char *root; unsigned tick; } flz_h[LAZY_HIER];
 static unsigned flz_nodes, flz_written[5], flz_lost, flz_evicted; /* written: 0 GetLTM, 1 objects, 2 child, 3 evicted, 4 cloned */
-static void flz_write(unsigned char *f, const unsigned *h, int i)
+/* b786 p4_pose_lazy: a LOCALSPACE (0x4000) hierarchy marked lazy by mdlUpdateHierarchyPose keeps its base matrix (the
+   parent frame's LTM at the pose) in its slot: LTM = node matrix x base when the frame is written. */
+static Matrix flz_base[LAZY_HIER] __attribute__((aligned(16)));
+static unsigned char flz_local[LAZY_HIER];
+static unsigned flz_pose_nodes;
+static void flz_write(unsigned char *f, const unsigned *h, int i, int k)
 {
     const char *interp = (const char *)h[8];
     if (h[0] & 0x1000) {
@@ -1377,7 +1439,10 @@ static void flz_write(unsigned char *f, const unsigned *h, int i)
             key_to_matrix(&local, key);
         memcpy(f + 16, &local, sizeof local);
     }
-    memcpy(f + 80, (const Matrix *)h[2] + i, sizeof(Matrix));
+    if (flz_local[k])
+        RwMatrixMultiply(f + 80, (const Matrix *)h[2] + i, &flz_base[k]);
+    else
+        memcpy(f + 80, (const Matrix *)h[2] + i, sizeof(Matrix));
     f[3] &= ~FRAME_LAZY;
 }
 /* b564 (issue #28; b529's log: 19 lost in 12 windows): each lost frame, 32 lines at most. Its reader (why: 0 GetLTM,
@@ -1439,7 +1504,7 @@ static __attribute__((noinline)) void flz_find(unsigned char *f, int why) /* noi
         const unsigned *info = (const unsigned *)h[4];
         for (int i = 0, n = (int)h[1]; i < n; i++)
             if (info[i * 4 + 3] == (unsigned)f) {
-                flz_write(f, h, i);
+                flz_write(f, h, i, k);
                 flz_written[why]++;
                 return;
             }
@@ -1480,7 +1545,7 @@ void *func_003e90f0(void *root)
     }
     return p4r_003e90f0(root);
 }
-static void flz_note(const unsigned *h, const unsigned char *root)
+static int flz_note(const unsigned *h, const unsigned char *root)
 {
     int k, free_k = -1, old_k = 0;
     if (p4_probe_bind_pose == 5)
@@ -1488,7 +1553,7 @@ static void flz_note(const unsigned *h, const unsigned char *root)
     for (k = 0; k < LAZY_HIER; k++) {
         if (flz_h[k].h == h) {
             flz_h[k].root = root, flz_h[k].tick = p4_anim_tick;
-            return;
+            return k;
         }
         if (!flz_h[k].h && free_k < 0)
             free_k = k;
@@ -1502,19 +1567,50 @@ static void flz_note(const unsigned *h, const unsigned char *root)
             for (int i = 0; i < (int)old[1]; i++) {
                 unsigned char *f = (unsigned char *)info[i * 4 + 3];
                 if (f && (f[3] & FRAME_LAZY))
-                    flz_write(f, old, i), flz_written[3]++;
+                    flz_write(f, old, i, old_k), flz_written[3]++;
             }
         }
         flz_evicted++;
         free_k = old_k;
     }
     flz_h[free_k].h = h, flz_h[free_k].root = root, flz_h[free_k].tick = p4_anim_tick;
+    flz_local[free_k] = 0;
+    return free_k;
+}
+/* b786 p4_pose_lazy (off; census FIXES in mdlUpdateHierarchyPose): the look-at / blended pose writes no bone frame
+   either. Entrance b781 (s784): mdlUpdateHierarchyPose 2.3 M cycles a profiled frame, 60% of it memory stall, 8k data
+   misses: per node it stores the modelling matrix, the LTM (a multiply by the base for 0x4000) and the flags into
+   frames that few read. With the switch the frames are marked FRAME_LAZY as p4_hanim_update does and written on
+   demand: the modelling matrix from the interpolator's key (the pose converts the same key and never changes it), the
+   LTM from the hierarchy's matrix (times the kept base for 0x4000). Same conditions as the plain update plus 0x4000.
+   b823: on by default. PSP s788 entrance -1.1 ms profiled, lost 0; s823 Heaven bridge run neutral (38.9 vs 38.9 ms)
+   but ~27.4k node writes deferred per 256 frames and only ~540 written back on read (98% never stored), lost 0;
+   Junes 9 4 shots lazy 0/1/0/1 show normal moving poses. It defers frame writes only: key interpolation, blending and
+   the hierarchy multiply still run. */
+int p4_pose_lazy = 1;
+void p4_pose_cache_forget(const void *h);
+int p4_pose_lazy_begin(const unsigned *h, unsigned flags, const void *base)
+{
+    p4_pose_cache_forget(h); /* b827: the look-at pose writes the matrix array */
+    if (!p4_pose_lazy || !p4_frame_lazy || !(flags & 0x2000) || (flags & 1) || !h[5])
+        return 0;
+    int k = flz_note(h, *(unsigned char **)((char *)h[5] + 160));
+    flz_local[k] = (flags & 0x4000) != 0;
+    if (flz_local[k])
+        memcpy(&flz_base[k], base, sizeof(Matrix));
+    return 1;
+}
+void p4_pose_lazy_mark(unsigned char *f)
+{
+    f[3] = (f[3] & ~(4 | FRAME_FRESH)) | 8 | FRAME_LAZY;
+    flz_nodes++, flz_pose_nodes++;
 }
 /* b529 (issue #24): RpHAnimHierarchyDestroy (retail 0x397120) forgets the hierarchy. A dead entry whose root address
    came back with a new model matched in flz_find and read the freed node info (PSP-3000 bus error after a field reload). */
 void p4r_00397120(void *hierarchy);
 void func_00397120(void *hierarchy)
 {
+    p4_pose_cache_forget(hierarchy); /* b827 */
     for (int k = 0; k < LAZY_HIER; k++)
         if (flz_h[k].h == hierarchy) {
             flz_dead[flz_dead_next++ & 15].root = flz_h[k].root, flz_dead[(flz_dead_next - 1) & 15].tick = p4_anim_tick; /* b564 */
@@ -1647,6 +1743,48 @@ const Matrix *p4r_003e9700(void *frame_)
 }
 const Matrix *func_003e9700(void *frame_) __attribute__((alias("p4r_003e9700")));
 
+/* b827 p4_pose_cache: a hierarchy update whose inputs are what they were at its last update is not computed again.
+   Inputs: the interpolator's frames (every node's key pair, quaternion, translation), the parent matrix (the parent
+   hierarchy's node), the LTM of the frame above (what the bone frames' LTM is built on), flags, the matrix array,
+   the interpolator and the node count, hashed two ways (64 bits) per hierarchy. Only the known key conversions
+   (func_003954b0, the compressed keys' p4r_00415ad0, the scale hook over either, with the hook's keys and scale
+   vector hashed too; s826: every Heaven node goes through a callback); any other writer of the matrix array forgets the entry: mdlUpdateHierarchyPose (look-at pose, in
+   p4_pose_lazy_begin), the scale-hook and the 0x2 (no-matrices) paths, the retail update. A hit leaves the matrices
+   and the bone frames as the last update wrote (or marked lazy) them. b545 battle census: 3.2 of 20 updates a frame
+   identical, 3.2 a second update of an attached model in the same tick. 2: compute anyway and compare (diffs in the
+   log). 0: every update computed, as b826. */
+int p4_pose_cache = 0;
+enum { PCH_SLOTS = 64 };
+typedef struct { const unsigned *h; unsigned a, b; } PoseCacheEntry;
+static PoseCacheEntry *pch; /* heap on first use (.bss is full) */
+static Matrix *pch_saved;
+static unsigned pch_hits, pch_misses, pch_forgets, pch_off, pch_checks, pch_diffs;
+static PoseCacheEntry *pch_entry(const void *h)
+{
+    if (!pch && !(pch = calloc(PCH_SLOTS, sizeof *pch)))
+        return 0;
+    return &pch[((unsigned)h >> 4) * 2654435761u >> 26];
+}
+void p4_pose_cache_forget(const void *h)
+{
+    if (!pch)
+        return;
+    PoseCacheEntry *e = &pch[((unsigned)h >> 4) * 2654435761u >> 26];
+    if (e->h == h)
+        e->h = 0, pch_forgets++;
+}
+static inline void pch_mix(const unsigned *w, int words, unsigned *a, unsigned *b)
+{
+    unsigned x = *a, y = *b;
+    for (int i = 0; i < words; i++) {
+        unsigned v = w[i];
+        x = (x ^ v) * 16777619u;
+        y = (y + v) * 2654435761u;
+        y ^= y >> 15;
+    }
+    *a = x, *b = y;
+}
+
 int p4_hanim_update(unsigned *h)
 {
     unsigned flags = h[0];
@@ -1655,8 +1793,10 @@ int p4_hanim_update(unsigned *h)
     const Matrix *parent = &ltm_parent;
     char *frame = 0;
     int have_frame = 0;
-    if (flags & 2)
+    if (flags & 2) {
+        p4_pose_cache_forget(h);
         return p4r_00397480(h);
+    }
     if ((flags & 1) && (int)h[7] != -1) {
         unsigned *ph = (unsigned *)h[6];
         parent = (const Matrix *)(ph[2] + (h[7] << 6));
@@ -1688,7 +1828,7 @@ int p4_hanim_update(unsigned *h)
     int update_ltm = flags & 0x2000;
     int lazy = p4_frame_lazy && update_ltm && !(flags & 0x4001) && h[5];
     if (lazy)
-        flz_note(h, *(unsigned char **)((char *)h[5] + 160));
+        flz_local[flz_note(h, *(unsigned char **)((char *)h[5] + 160))] = 0;
     if (update_ltm) {
         unsigned char *root = *(unsigned char **)((char *)h[5] + 160);
         if (!(root[3] & 3)) { /* rwLinkListAddLLLink(dirty frames, &root->inDirtyListLink) */
@@ -1712,6 +1852,40 @@ int p4_hanim_update(unsigned *h)
     const char *hook_a = 0, *hook_b = 0;
     int stock = (char *)key_to_matrix == func_003954b0;
     int fused = p4_hanim_vfpu >= 2 && !((unsigned)m & 15) && (hanim_convertible(key_to_matrix) || hanim_hook_stock(key_to_matrix, &hook_a, &hook_b));
+    PoseCacheEntry *pce = 0;
+    unsigned pca = 2166136261u, pcb = 0x9e3779b9u;
+    int pc_check = 0;
+    if (p4_pose_cache && !p4_hanim_check && !p4_probe_bind_pose) {
+        const char *pka, *pkb;
+        int hook = !hanim_convertible(key_to_matrix) && hanim_hook_stock(key_to_matrix, &pka, &pkb);
+        if ((hook || hanim_convertible(key_to_matrix)) && n > 0 && n <= 256 && (pce = pch_entry(h))) {
+            unsigned head[4] = { flags, (unsigned)m, (unsigned)interp, (unsigned)n };
+            pch_mix(head, 4, &pca, &pcb);
+            if (hook) { /* the scale hook's own inputs: saved callback, its two keys, the scale vector */
+                const unsigned *scale = (const unsigned *)R32(0x922bac);
+                unsigned more[6] = { R32(0x922ba0), R32(0x922ba4), R32(0x922ba8), scale ? scale[0] : 0, scale ? scale[1] : 0, scale ? scale[2] : 0 };
+                pch_mix(more, 6, &pca, &pcb);
+            }
+            pch_mix((const unsigned *)key, n * stride / 4, &pca, &pcb);
+            if (parent != &local_root)
+                pch_mix((const unsigned *)parent, 16, &pca, &pcb);
+            if (have_frame)
+                pch_mix((const unsigned *)&ltm_parent, 16, &pca, &pcb);
+            if (pce->h == h && pce->a == pca && pce->b == pcb) {
+                if (p4_pose_cache == 2 && (pch_saved || (pch_saved = memalign(16, 256 * sizeof(Matrix))))) {
+                    memcpy(pch_saved, m, n * sizeof(Matrix));
+                    pc_check = 1;
+                } else {
+                    pch_hits++;
+                    return 1;
+                }
+            } else
+                pch_misses++;
+        } else {
+            p4_pose_cache_forget(h);
+            pch_off++;
+        }
+    }
     hanim_t_pre += HANIM_NOW() - t_in;
     hanim_t_calls++, hanim_t_nodes += n, hanim_t_callback += stock ? 0 : n;
     for (int i = 0; i < n; i++, m++, key += stride, info += 4) {
@@ -1762,6 +1936,19 @@ int p4_hanim_update(unsigned *h)
         case 2: if (depth < 64) stack[depth++] = parent; parent = m; break;
         default: break;
         }
+    }
+    if (pce) {
+        if (pc_check) { /* p4_pose_cache 2: would the hit have left the same matrices? (flags and pads not compared) */
+            const Matrix *now = (const Matrix *)h[2];
+            int differs = 0;
+            for (int i = 0; i < n && !differs; i++) {
+                const unsigned *x = (const unsigned *)&pch_saved[i], *y = (const unsigned *)&now[i];
+                for (int k = 0; k < 15; k++)
+                    differs |= (k & 3) != 3 && x[k] != y[k];
+            }
+            pch_checks++, pch_diffs += differs;
+        }
+        pce->h = h, pce->a = pca, pce->b = pcb;
     }
     return 1;
 }
@@ -1838,7 +2025,11 @@ static void hanim_report(void)
            "hierarchies evicted %u per 256 frames\n", p4_frame_lazy, flz_nodes, flz_written[0], flz_written[1], flz_written[2], flz_written[3],
            flz_written[4], flz_lost,
            flz_lost_kind[0], flz_lost_kind[1], flz_lost_kind[2], flz_evicted);
-    flz_nodes = flz_lost = flz_evicted = 0;
+    p4_log("pose lazy %d: %u nodes deferred per 256 frames\n", p4_pose_lazy, flz_pose_nodes); /* b822: own line (cut at ~256 chars) */
+    p4_log("pose cache %d: hits %u misses %u off %u forgets %u checks %u diffs %u per 256 frames\n", p4_pose_cache, pch_hits, pch_misses,
+           pch_off, pch_forgets, pch_checks, pch_diffs); /* b827 */
+    pch_hits = pch_misses = pch_off = pch_forgets = pch_checks = pch_diffs = 0;
+    flz_nodes = flz_lost = flz_evicted = flz_pose_nodes = 0;
     memset(flz_lost_kind, 0, sizeof flz_lost_kind);
     memset(flz_written, 0, sizeof flz_written);
     p4_log("frame sync skip fresh %d check %d: multiplies %u kept %u; checks %u diffs %u max diff %d/1000000; top bones %u stale %u per 256 frames\n",

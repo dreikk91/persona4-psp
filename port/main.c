@@ -17,7 +17,7 @@ PSP_HEAP_SIZE_KB(-1); /* the heap is claimed before main */
    at every movie (MPEG library in the low hole, SAS and AVCODEC loaded), PPSSPP's lowest 4128 KB; no utility dialogs */
 PSP_HEAP_THRESHOLD_SIZE_KB(2048);
 
-#define BUILD 632
+#define BUILD 829
 #define P4_IMAGE_SIZE 0x40B000 /* retail 0x52da00..0x938a00: data and bss */
 #include "paths.h"
 #define GAME_DIR "ms0:/PSP/GAME/P4/" /* only until p4_paths_init: the log before it */
@@ -143,7 +143,7 @@ typedef struct { unsigned ra, live, peak, blocks, game, line; } MsSite; /* b584:
 extern const void *p4_ms_tag_file __attribute__((weak)); /* b584: census FIX in chkmemAllocSiteTag */
 extern int p4_ms_tag_line __attribute__((weak));
 static MsBlock *ms_table; /* open addressing, backward-shift deletion */
-static MsSite ms_site[MS_SITES], ms_copy[MS_SITES];
+static MsSite *ms_site, *ms_copy; /* b775: the report's copy on the heap; b811: the table too, with ms_table (24 KB of .bss) */
 static unsigned ms_used, ms_live, ms_peak, ms_lost, ms_allocs;
 /* b518: the game's share. tools/psp_hw_debug.py puts these two labels around the game's objects (stubs, reasm and
    the census), so a caller between them is the game's code (chkmem*, RenderWare...), any other the port's or libc's.
@@ -157,8 +157,14 @@ static void ms_add(void *p, unsigned size, unsigned ra)
 {
     if (!p || !p4_memstat)
         return;
-    if (!ms_table && !(ms_table = __real_calloc(MS_SLOTS, sizeof *ms_table))) /* not under the interrupt lock: malloc may wait */
-        p4_memstat = 0;
+    if (!ms_table) { /* not under the interrupt lock: malloc may wait */
+        MsSite *sites = __real_calloc(MS_SITES, sizeof *sites);
+        MsBlock *table = sites ? __real_calloc(MS_SLOTS, sizeof *table) : 0;
+        if (!table)
+            __real_free(sites), p4_memstat = 0;
+        else
+            ms_site = sites, ms_table = table;
+    }
     int intr = pspSdkDisableInterrupts();
     if (!ms_table || ms_used >= MS_SLOTS / 8 * 7) {
         ms_lost++;
@@ -264,6 +270,7 @@ static unsigned heap_largest(void)
 }
 void p4_heap_map(const char *why);
 void p4_memstat_report(void);
+unsigned p4_heap_largest(void) { return heap_largest(); } /* b817 memaudit */
 /* b520 (issue #23): one 2.5 MB run held from boot. A big block the heap cannot give (F023_003.P01 wanted 1.98 MB with
    14 MB free in pieces, largest 1.9 MB) gets the reserve back first, on any thread (the caches only go on the drawing
    thread). The drawing thread takes it again when the heap has such a run (p4_heap_reserve_tick); taking it may leave a
@@ -572,11 +579,11 @@ void p4_heap_map(const char *why)
 int p4_memstat_rows = 24; /* b584: poke ~200 for a memory audit (every site with live bytes, largest first) */
 void p4_memstat_report(void)
 {
-    if (!ms_table)
+    if (!ms_table || (!ms_copy && !(ms_copy = __real_malloc(MS_SITES * sizeof *ms_site))))
         return;
     struct mallinfo m = mallinfo();
     int intr = pspSdkDisableInterrupts();
-    memcpy(ms_copy, ms_site, sizeof ms_copy);
+    memcpy(ms_copy, ms_site, MS_SITES * sizeof *ms_site);
     unsigned live = ms_live, peak = ms_peak, used = ms_used, lost = ms_lost, allocs = ms_allocs;
     unsigned glive = ms_game_live, gpeak = ms_game_peak, plive = ms_port_live, ppeak = ms_port_peak;
     pspSdkEnableInterrupts(intr);
@@ -768,13 +775,19 @@ static int exit_callback(int a, int b, void *c)
 
 /* b499: sleep needs the volatile block the frame lists hold (rwsky.c p4_lists_volatile) */
 extern volatile int p4_power_switch, p4_power_resumed, p4_edram_lost;
+/* Incremented on every PSP resume so long-lived ms0: file descriptors (files.c, audio.c,
+   static_pack_runtime.h) close and reopen instead of failing permanently after sleep (#31). */
+volatile unsigned p4_io_epoch;
 static int power_callback(int unknown, int flags, void *arg)
 {
     (void)unknown; (void)arg;
     if (flags & (PSP_POWER_CB_POWER_SWITCH | PSP_POWER_CB_SUSPENDING | PSP_POWER_CB_STANDBY))
         p4_power_switch = 1;
-    if (flags & PSP_POWER_CB_RESUME_COMPLETE)
-        p4_power_resumed = 1, p4_edram_lost = 1;
+    if (flags & PSP_POWER_CB_RESUME_COMPLETE) {
+        p4_power_resumed = 1;
+        p4_edram_lost = 1;
+        p4_io_epoch++;
+    }
     return 0;
 }
 

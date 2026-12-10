@@ -64,12 +64,9 @@ int p4_shadow_lookat = 1;
 int p4_shadow_lookat_on(void) { return p4_shadow_lookat || p4_shadow_capsule; }
 /* b403, the field shadow camera (Junes, Living Room: a 128x128 camera texture with the characters' silhouettes,
    blended over the floor by a quad; PSP b400 Junes: 2 characters 2.4 ms, 7 props 3.0 ms of our drawing a frame).
-   p4_shadow_lod: characters drawn into a camera texture from simplified geometry; 1 keeps p4_shadow_keep % of the
-   triangles (the bones stay), 2 also only SKIN_FEW_BONES bones. 0: full, as on the screen.
    p4_shadow_props 0: props (unskinned atomics) are not drawn into camera textures at all: no prop shadows (a look
    change, for A/B; b327's p4_probe_flags 64 did the same as a diagnostic). */
-int p4_shadow_lod = 0, p4_shadow_keep = 40, p4_shadow_props = 1;
-static unsigned shadow_lod_draws;
+int p4_shadow_props = 1;
 void p4_shadow_shear_set(const void *m)
 {
     if (m) {
@@ -182,9 +179,8 @@ void p4_shadow_check(void *hierarchy, const void *shear, int phase)
 static void shadow_report(unsigned frames)
 {
     capsule_report(frames);
-    if (p4_shadow_lod || !p4_shadow_props) /* b403 */
-        p4_log("field shadow lod %d keep %d props %d: simplified character draws %u per %u frames\n", p4_shadow_lod, p4_shadow_keep, p4_shadow_props, shadow_lod_draws, frames);
-    shadow_lod_draws = 0;
+    if (!p4_shadow_props) /* b403 */
+        p4_log("field shadow props %d\n", p4_shadow_props);
     p4_log("shadow skip %d: %u calls per %u frames; shear %d: %u shadows\n", p4_shadow_skip_on, shadow_skips, frames, p4_shadow_shear,
            shadow_shear_draws), shadow_skips = 0, shadow_shear_draws = 0;
     p4_log("shadow pose vs restored x shear: checked %u match %u bad bones %u worst %d/1e6\n", shadow_post_checked, shadow_post_match,
@@ -1627,7 +1623,7 @@ void p4_batch_stats_report(void)
 }
 
 /* A second cache entry simplified to skin_simplify_now % of the triangles (meshkit) and/or collapsed to skin_bones_now
-   weighted bones (bone_lod.h): p4_skin_simplify and p4_shadow_lod only. The distance LOD that used them (b245-b254,
+   weighted bones (bone_lod.h): p4_skin_simplify only (p4_shadow_lod went in b806; skin_bones_now stays 0). The distance LOD that used them (b245-b254,
    p4_skin_lod_*, p4_skin_far_*) opened holes in faces and was removed in b525. Meshes under SKIN_SIMPLIFY_MIN
    triangles stay whole (b306). */
 enum { SKIN_FEW_BONES = 8, SKIN_SIMPLIFY_MIN = 128 };
@@ -2348,7 +2344,19 @@ typedef struct {
     int blocks, wb_from; /* p4_bone_blocks: bone[] names one callable block per distinct bone, from word wb_from */
     unsigned *buf[3];
     unsigned short (*bone)[2]; /* word offset of a block's first data word, bone index */
+    void *next; /* b761 p4_skin_instances: the list of the next instance drawn in the same frame */
 } SkinList;
+/* b761 p4_skin_instances N: up to N more lists a geometry, one per instance drawn in the same frame (a crowd of one NPC
+   model, identical enemies). Before, only the first instance a frame replayed its list ("misses twice"); every other
+   one built its GE words again every frame. Each extra list is a full copy (3 buffers): memory grows with the crowd
+   (census: "skin instances"). 0: one list a geometry, as before (docs/flat_render.md). */
+int p4_skin_instances = 0;
+/* b761 p4_skin_rtt_list 1 (with p4_skin_instances): skinned characters drawn into a camera texture (the field shadow)
+   keep a skin list too, as an instance list keyed by that camera. Before (and with 0) they built their GE words every
+   frame (Junes: 2 a frame, 3.7k vertices). */
+int p4_skin_rtt_list = 0;
+static unsigned sk_inst_hits, sk_inst_records, sk_inst_bytes;
+static void **sk_at; /* where the list being recorded goes: &e->list or an instance's next */
 /* 2026-11-30 p4_bone_blocks 1 (experiment, after Dissidia 012's shared bone packets; docs/dissidia_012_render.md):
    a skin list keeps one block per distinct bone (12 BONE_MATRIX_DATA words + RET) behind its RET, and every bone
    slot in the list becomes BONE_MATRIX_NUMBER, BASE, CALL block (3 words instead of 13). A replay writes each bone
@@ -2376,13 +2384,15 @@ static void sl_forget(void);
 static unsigned sl_fog_key(void);
 static void sk_free(void *list)
 {
-    SkinList *l = list;
-    if (!l)
-        return;
-    for (int i = 0; i < 3; i++)
-        sl_bury(l->buf[i]);
-    free(l->bone);
-    free(l);
+    for (SkinList *l = list, *next; l; l = next) { /* b761: and the instances' lists after it */
+        next = l->next;
+        if (l != list)
+            sk_inst_bytes -= l->words * 12;
+        for (int i = 0; i < 3; i++)
+            sl_bury(l->buf[i]);
+        free(l->bone);
+        free(l);
+    }
 }
 /* the 12 BONE_MATRIX_DATA words of bone i, folded for packed positions as the batch loop does */
 static void skin_bone_words(const SkinGeometry *e, int i, unsigned *out)
@@ -2482,8 +2492,9 @@ static int sk_blocks(SkinList *l)
     sk_block_lists++;
     return 1;
 }
-/* the recorded words from..to into e's list; model matrix words left out, bone blocks noted */
-static void sk_keep(SkinGeometry *e, const unsigned *from, const unsigned *to, const unsigned key[6])
+/* the recorded words from..to into e's list (b761: into *at, e's list or an instance's after it); model matrix words
+   left out, bone blocks noted */
+static void sk_keep(SkinGeometry *e, void **at, const unsigned *from, const unsigned *to, const unsigned key[6])
 {
     const unsigned *m0 = mesh_model_begin, *m1 = mesh_model_mark;
     if (!m0 || !m1 || m0 < from || m1 < m0 || m1 > to || sk_nbones > SK_BONES || !sk_bone_at || !sk_bone_of) {
@@ -2559,8 +2570,15 @@ static void sk_keep(SkinGeometry *e, const unsigned *from, const unsigned *to, c
     l->camera = current_camera, l->words = k + 1, l->draws = draws, l->nbones = sk_nbones, l->bone = bone, l->last = cache_frame;
     if (p4_bone_blocks && sk_nbones)
         sk_blocks(l);
-    sk_free(e->list);
-    e->list = l;
+    SkinList *old = *at;
+    if (old)
+        l->next = old->next, old->next = 0;
+    if (at != &e->list)
+        sk_inst_bytes += l->words * 12, sk_inst_records++;
+    if (old && at != &e->list)
+        sk_inst_bytes -= old->words * 12;
+    sk_free(old);
+    *at = l;
     sk_records++;
 }
 /* b357 p4_skin_guard 0 (experiment): characters are small triangles, so no bone-sphere test against the guard band;
@@ -2577,6 +2595,10 @@ static void sk_report(void)
            p4_skin_list, sk_hits, sk_records, sk_misses[0], sk_misses[1], sk_misses[2], sk_refused[0], sk_refused[1], sk_refused[2],
            sk_refused[3]);
     p4_log("skin list bone blocks per 256 frames: %u written, %u distinct bones\n", sk_bone_blocks, sk_bone_unique);
+    if (p4_skin_instances || sk_inst_bytes)
+        p4_log("skin instances %d: hits %u records %u per 256 frames; lists hold %u KB\n", p4_skin_instances, sk_inst_hits,
+               sk_inst_records, sk_inst_bytes / 1024);
+    sk_inst_hits = sk_inst_records = 0;
     if (p4_bone_blocks)
         p4_log("skin bone blocks 1: lists %u refused %u nested %u (blocks written above: one per distinct bone)\n", sk_block_lists,
                sk_block_refused, sk_block_nested);
@@ -2596,8 +2618,20 @@ static void sk_report(void)
    on the CPU (positions and normals in two passes, 12 calls, 5.5 ms a frame); with 1 they stay GE-skinned with the env
    pass on the GE: frames 94-99 -> 66 ms, picture judged the same by the user (b359 had no scene to test it in). */
 int p4_matfx_env_ge = 1;
-static unsigned matfx_env_ge_draws;
-static void skin_env_ge(const unsigned char *e, const Material *material, int modulate, const Matrix *space, const SkinBatch *batch)
+/* b635 p4_matfx_env_ge_lit: a lit character (p4_light_char) keeps the GE env pass instead of the CPU skin path. The PS2's
+   env pass carries the base pass's lit colour x the coefficient (docs/lighting.md): here the env draw keeps the base
+   pass's GE lights (bind_ge_light folds the material colour into them), so FIX is the coefficient alone. The lit stream's
+   s8 normals feed both the light and the texture matrix. 0: lit env characters skinned on the CPU, as b633. */
+int p4_matfx_env_ge_lit = 1;
+/* b635 p4_matfx_env_grp: the GE env pass of a batch whose original was freed for its weight groups (p4_skin_drop_original,
+   the default since b398) drawn from the groups. Before, such a batch had no env pass at all: GE-skinned env maps (the
+   party's TV glasses in battle, b542's angel Shadows) drew no reflection. -1: follows p4_light_char (b632's picture with
+   lighting off, until checked on the PSP); 0 never; 1 always. */
+int p4_matfx_env_grp = -1;
+static unsigned matfx_env_ge_draws, matfx_env_ge_lit_draws, matfx_env_ge_grp_draws;
+extern int p4_light_char;
+static inline int skin_env_grp_on(void) { return p4_matfx_env_grp < 0 ? p4_light_char : p4_matfx_env_grp; }
+static void skin_env_ge(const unsigned char *e, const Material *material, int modulate, const Matrix *space, const SkinBatch *batch, int lit)
 {
     float coef = *(const float *)(e + 8);
     void **texture = *(void ***)(e + 4);
@@ -2623,10 +2657,11 @@ static void skin_env_ge(const unsigned char *e, const Material *material, int mo
     }
     ScePspFMatrix4 t = { { 0.5f * r[0][0], 0.5f * r[0][1], 0, 0 }, { 0.5f * r[1][0], 0.5f * r[1][1], 0, 0 },
                          { 0.5f * r[2][0], 0.5f * r[2][1], 0, 0 }, { 0.5f, 0.5f, 1, 1 } };
-    unsigned mc = modulate ? material->colour : 0xffffffff, fix = 0;
+    unsigned mc = lit ? 0xffffffff : modulate ? material->colour : 0xffffffff, fix = 0; /* lit: mc is in the lights */
     for (int s = 0; s < 24; s += 8)
         fix |= (unsigned)((mc >> s & 0xff) * coef + 0.5f) << s;
-    st_enable(GU_LIGHTING, 0);
+    st_enable(GU_LIGHTING, lit); /* lit: the lights bind_ge_light left for the base pass */
+    matfx_env_ge_lit_draws += lit != 0;
     st_enable(GU_ALPHA_TEST, 0);
     st_enable(GU_DEPTH_TEST, 1);
     st_depth_func(GU_GEQUAL);
@@ -2640,7 +2675,16 @@ static void skin_env_ge(const unsigned char *e, const Material *material, int mo
     sceGuSetMatrix(GU_TEXTURE, &t);
     sceGuTexProjMapMode(GU_NORMALIZED_NORMAL);
     sceGuTexMapMode(GU_TEXTURE_MATRIX, 0, 0);
-    if (batch->strip) {
+    if (!batch->v && batch->grp) { /* b635: the original is gone, the groups carry the same vertices (normals included) */
+        int nocol = batch->grp[0].nocol;
+        if (nocol) /* as the base pass: the batch's one colour as the ambient material */
+            ge_word(0x55, batch->grp[0].colour), ge_word(0x58, batch->grp[0].colour >> 24);
+        for (int i = 0; i < batch->ngroups; i++)
+            gu_draw(batch->grp[i].prim, batch->grp[i].vtype, batch->grp[i].count, batch->grp[i].idx, batch->grp[i].v);
+        if (nocol)
+            ge_word(0x55, 0xffffff);
+        matfx_env_ge_grp_draws++;
+    } else if (batch->strip) {
         gu_draw(GU_TRIANGLE_STRIP, batch->vtype, batch->strip_count, batch->strip, batch->v);
     } else
         gu_draw(GU_TRIANGLES, batch->vtype, batch->indices, batch->idx, batch->v);
@@ -2729,18 +2773,17 @@ static int draw_skinned_ge(const Geometry *g, const Skin *skin, const Hierarchy 
     if (p4_anim_trace)
         anim_trace(hierarchy);
     prof_begin(PROF_SBONES);
+    unsigned p4sk = P4_SUB_BEGIN(); /* b827: 0x103 bones and skin entry, 0x104 guard, 0x105 draw */
     bone_check_geometry = g;
     unsigned sb_t0 = sceKernelGetSystemTimeLow();
+    unsigned p4s2 = P4_SUB_BEGIN(); /* b829: 0x10c skin_bones (with a deferred pose materialised), 0x10d skin_geometry */
     int nbones = skin_bones(skin, hierarchy);
+    P4_SUB_END(p4s2, 0x10c);
     unsigned sb_t1 = sceKernelGetSystemTimeLow();
+    p4s2 = P4_SUB_BEGIN();
     skin_simplify_now = p4_skin_simplify;
     skin_bones_now = 0;
     skin_hierarchy_now = hierarchy;
-    if (rtt_target && p4_shadow_lod > 0) { /* b403: the field shadow's 128x128 silhouette from simplified geometry */
-        skin_simplify_now = p4_shadow_keep > 0 && p4_shadow_keep < 100 ? p4_shadow_keep : 0;
-        skin_bones_now = p4_shadow_lod >= 2 ? SKIN_FEW_BONES : 0;
-        shadow_lod_draws++;
-    }
     skin_why_now = CW_BONES;
     SkinGeometry *e = nbones > 0 ? skin_geometry(g, skin, nbones, lit, lit || env_ge) : 0;
     if (e && e->bone_map && !far_bones_sane(e, hierarchy, nbones)) {
@@ -2749,7 +2792,9 @@ static int draw_skinned_ge(const Geometry *g, const Skin *skin, const Hierarchy 
         skin_simplify_now = p4_skin_simplify;
         e = skin_geometry(g, skin, nbones, lit, lit || env_ge);
     }
+    P4_SUB_END(p4s2, 0x10d);
     sb_bones_us += sb_t1 - sb_t0, sb_geom_us += sceKernelGetSystemTimeLow() - sb_t1, sb_draws++;
+    P4_SUB_END(p4sk, 0x103);
     prof_end(PROF_SBONES);
     if (e && e->nradius < nbones)
         skin_why_now = CW_RADIUS;
@@ -2777,6 +2822,7 @@ static int draw_skinned_ge(const Geometry *g, const Skin *skin, const Hierarchy 
     float near = *(float *)((char *)current_camera + CAMERA_NEAR) * 1.01f;
     Mat4 m;
     prof_begin(PROF_SGUARD);
+    p4sk = P4_SUB_BEGIN();
     guard_matrix_cached(m, space); /* b619: view x projection once a camera */
     {
         const Matrix *root = &hierarchy->matrices[0]; /* its clip w: how far the character is, for p4_anim_far */
@@ -2831,6 +2877,7 @@ static int draw_skinned_ge(const Geometry *g, const Skin *skin, const Hierarchy 
         if (!inside && !p4_skin_split) {
             skin_why_now = CW_GUARD;
             skin_ge_fallbacks++;
+            P4_SUB_END(p4sk, 0x104);
             prof_end(PROF_SGUARD);
             return 0;
         }
@@ -2838,22 +2885,49 @@ static int draw_skinned_ge(const Geometry *g, const Skin *skin, const Hierarchy 
         any_out |= bone_out[i];
     }
     skin_ge_fallbacks += any_out;
+    P4_SUB_END(p4sk, 0x104);
     prof_end(PROF_SGUARD);
     prof_begin(PROF_SDRAW);
+    p4sk = P4_SUB_BEGIN();
     unsigned sk[6], *sk_from = 0;
     int sk_rec = 0;
     if (p4_skin_list && !env_ge && !any_out && !bones_parked && !shadow_shear_m && p4_bone_direct && p4_state_cache && p4_draw_batch > 1 && !p4_probe_3d &&
-        !p4_hide_material && !rtt_target && !p4_gs_test_raw_prelit && !p4_batch_stats &&
+        !p4_hide_material && (!rtt_target || (p4_skin_rtt_list && p4_skin_instances)) && !p4_batch_stats &&
         !(p4_bone_blocks && (sl_recording || sk_recording) && ++sk_block_nested)) { /* b323: fog is in the key */
+        unsigned p4s2 = P4_SUB_BEGIN(); /* b829: 0x10a the skin list key */
         sk_key(sk, g, lit, modulate, space);
-        SkinList *l = e->list;
+        P4_SUB_END(p4s2, 0x10a);
+        sk_at = &e->list;
+        SkinList *l = *sk_at;
+        if (p4_skin_instances) { /* b761: the first list not drawn this frame, one with this key and camera first */
+            void **free_at = 0;
+            int n = 0, matched = 0;
+            for (; l && n <= p4_skin_instances; n++, sk_at = &l->next, l = *sk_at)
+                if (l->last != cache_frame) {
+                    if (l->camera == current_camera && !memcmp(l->key, sk, sizeof sk)) {
+                        matched = 1;
+                        break;
+                    }
+                    if (!free_at)
+                        free_at = sk_at;
+                }
+            if (!matched) {
+                if (free_at) /* an unused list with another key: recorded over */
+                    sk_at = free_at;
+                else if (n > p4_skin_instances) /* every list drawn this frame: misses twice, as before */
+                    sk_at = &e->list;
+                l = *sk_at; /* else the empty slot after the last list: a new instance list */
+            }
+        }
         if (l && l->last == cache_frame) {
             sk_misses[1]++; /* a second character with this geometry this frame: its list holds the first one's bones */
         } else if (l && l->camera == current_camera && !memcmp(l->key, sk, sizeof sk)) {
             unsigned *buf = l->buf[cache_frame % 3];
+            p4s2 = P4_SUB_BEGIN(); /* b829: 0x10b bone words and their write-back */
             for (int i = 0; i < l->nbones; i++)
                 skin_bone_words(e, l->bone[i][1], buf + l->bone[i][0]);
             sceKernelDcacheWritebackRange(buf + l->wb_from, (l->words - l->wb_from) * 4); /* only the blocks when l->blocks */
+            P4_SUB_END(p4s2, 0x10b);
             l->last = cache_frame;
             begin_frame();
             gu_mesh_begin();
@@ -2872,12 +2946,14 @@ static int draw_skinned_ge(const Geometry *g, const Skin *skin, const Hierarchy 
             sl_forget();
             replay.valid = 0;
             sk_hits++;
+            sk_inst_hits += sk_at != &e->list;
             sk_bone_blocks += l->nbones, sk_bone_unique += l->unique;
             bones_sent += l->nbones;
             mesh_draw_calls += l->draws;
             draws_since_stall += l->draws;
             if (draws_since_stall >= (unsigned)p4_draw_batch && !gu_object_stack_depth)
                 stall_flush();
+            P4_SUB_END(p4sk, 0x106); /* b827: 0x106 a recorded skin list replayed */
             prof_end(PROF_SDRAW);
             skin_ge_draws++;
             skin_ge_batches += e->batches;
@@ -2892,6 +2968,8 @@ static int draw_skinned_ge(const Geometry *g, const Skin *skin, const Hierarchy 
             if (!sk_bone_at) {
                 sk_bone_at = malloc(SK_BONES * sizeof *sk_bone_at);
                 sk_bone_of = malloc(SK_BONES);
+                if (!sk_bone_of) /* the record loop tests sk_bone_at alone */
+                    free(sk_bone_at), sk_bone_at = 0;
             }
             sk_rec = 1, sk_recording = 1, sk_nbones = 0;
             mesh_model_begin = mesh_model_mark = 0;
@@ -2998,7 +3076,8 @@ static int draw_skinned_ge(const Geometry *g, const Skin *skin, const Hierarchy 
         unsigned key[2];
         if (ge_work_on && !cpu)
             work_batches++, work_wreal += batch->wreal, work_wslotv += batch->grp ? batch->wslotv : batch->bones * batch->vertices, work_rigid += batch->rigid, work_tris += batch->indices / 3;
-        const unsigned char *env_entry = env_ge && !cpu && batch->v ? matfx_env_entry(material) : 0; /* b398: no original, no env pass */
+        /* b398: no original, no env pass; b635 p4_matfx_env_grp: from the groups */
+        const unsigned char *env_entry = env_ge && !cpu && (batch->v || (batch->grp && skin_env_grp_on())) ? matfx_env_entry(material) : 0;
         GeCall *slot = 0, *call = !cpu && !env_entry && !sk_recording && skin_call_key(batch, material, modulate, &light, key) ? call_find(batch->call, key, &slot) : 0;
         if (call && call_replay(call, 0)) {
             prof_end(PROF_SBIND);
@@ -3035,7 +3114,7 @@ static int draw_skinned_ge(const Geometry *g, const Skin *skin, const Hierarchy 
         else
             draw_tested(GU_TRIANGLES, batch->vtype, batch->indices, batch->idx, batch->v);
         if (env_entry) {
-            skin_env_ge(env_entry, material, modulate, space, batch);
+            skin_env_ge(env_entry, material, modulate, space, batch, lit);
             light = mesh_state(space, lit); /* blend, alpha test, depth, texture scale for the next batch */
         }
         if (p4_skin_dummy && !cpu)
@@ -3051,10 +3130,11 @@ static int draw_skinned_ge(const Geometry *g, const Skin *skin, const Hierarchy 
     if (sk_rec) {
         gu_object_stack_depth--;
         sk_recording = 0;
-        sk_keep(e, sk_from, gu_list->current, sk);
+        sk_keep(e, sk_at, sk_from, gu_list->current, sk);
         if (draws_since_stall >= (unsigned)p4_draw_batch && !gu_object_stack_depth)
             stall_flush();
     }
+    P4_SUB_END(p4sk, 0x105);
     prof_end(PROF_SDRAW);
     if (p4_batch_stats) /* the shadow pass: sheared (b186/b192) or the battle shadow's ATEST */
         batch_stats_add(e, shadow_shear_m || (sky_state[3] & 0xfffff) == 0x7f06b, bones_sent - sent_before);

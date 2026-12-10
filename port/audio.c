@@ -21,6 +21,7 @@
 #define QUEUE 64
 #define BARRIER() __asm__ volatile("sync" ::: "memory")
 extern void p4_log(const char *fmt, ...);
+extern volatile unsigned p4_io_epoch;
 
 enum { EMPTY, LOAD, PREFILL, READY, PLAY, CLOSE, FAILED };
 enum { CMD_PATH=1, CMD_MEMORY, CMD_STOP, CMD_EFFECT, CMD_EFFECT_STOP, CMD_BANK };
@@ -59,6 +60,9 @@ _Static_assert(sizeof(VuStreams) <= VU_STREAMS_SIZE, "vu_place.h: streams grew")
 static Stream streams[STREAMS];
 #endif
 static volatile int requested[STREAMS];
+static unsigned stream_fd_epoch[STREAMS];
+static volatile int stream_recovering[STREAMS];
+static unsigned char stream_paused_recover[STREAMS];
 static unsigned char input[CHUNK_BLOCKS*16*2] __attribute__((aligned(64)));
 static Index *index_rows;
 static unsigned *signature_index;
@@ -70,6 +74,10 @@ static BankRequest bank_requests[6];
 static volatile int banks_loaded;
 static Sequence sequences[16];
 static Voice voices[32];
+/* An effect asked for while its bank still loads (CMD_BANK in flight) waits here, one per owner, and starts once the
+   bank is ready; it gives up after WAIT_TICKS audio grains (~0.25 s). A later cue or stop for the owner replaces it. */
+enum { WAIT_TICKS = 44100 / 4 / GRAIN };
+static struct { int bank, group, cue, ticks; } waiting[16];
 static Command commands[QUEUE];
 static volatile unsigned queue_in, queue_out;
 static volatile int running, paused, pause_ack;
@@ -255,22 +263,65 @@ static void bank_copy_step(int slot)
 error:free_bank(next);++p4_audio_errors;BARRIER();r->state=4;
 }
 
+/* Reopen a stream's ms0: handle and seek back to s->source_block after PSP sleep/resume (#31). */
+static int reopen_stream_fd(int idx,Stream *s,int wait_remount)
+{
+    if(s->fd>=0){sceIoClose(s->fd);s->fd=-1;}
+    const Index *row=find(s->id);if(!row)return -1;
+    char name[P4_PATH_MAX];
+    if(row->part==0xffffffffu)snprintf(name,sizeof name,"%s%08x.p4a",p4_sound_dir,s->id);
+    else snprintf(name,sizeof name,"%sAUDIO.%u",p4_sound_dir,row->part);
+    int tries=wait_remount?60:1;
+    for(int i=0;i<tries;++i){
+        unsigned ep=p4_io_epoch;
+        int fd=sceIoOpen(name,PSP_O_RDONLY,0);
+        if(fd>=0){
+            long long pos=s->data_offset+32+(long long)s->source_block*16*s->header.channels;
+            if(sceIoLseek(fd,pos,PSP_SEEK_SET)==pos){
+                s->fd=fd;stream_fd_epoch[idx]=ep;return 0;
+            }
+            sceIoClose(fd);
+        }
+        if(i+1<tries)sceKernelDelayThread(50000);
+    }
+    return -1;
+}
 /* Producer writes only chunks at least half a ring ahead of the consumer.
  * Publish produced AFTER the writes have reached RAM for the Media Engine. */
-static int refill(Stream *s)
+static int refill(int idx,Stream *s)
 {
     unsigned remaining=s->header.blocks-s->source_block;
     unsigned count=remaining<CHUNK_BLOCKS?remaining:CHUNK_BLOCKS;
+    int need_seek=0;
     if(!count){
         if(s->header.loop!=0xffffffffu){
             s->source_block=s->header.loop;
-            if(sceIoLseek(s->fd,s->data_offset+32+(long long)s->source_block*16*s->header.channels,PSP_SEEK_SET)<0)return -1;
+            need_seek=1;
             remaining=s->header.blocks-s->source_block;count=remaining<CHUNK_BLOCKS?remaining:CHUNK_BLOCKS;
         }else count=CHUNK_BLOCKS;
     }
     int silence=s->source_block==s->header.blocks&&s->header.loop==0xffffffffu;
     if(silence)memset(input,0,count*16*s->header.channels);
-    else if(read_exact(s->fd,input,count*16*s->header.channels)<0)return -1;
+    else{
+        unsigned bytes=count*16*s->header.channels;
+        int ok=0;
+        for(int attempt=0;attempt<2&&!ok;++attempt){
+            if(s->fd<0||stream_fd_epoch[idx]!=p4_io_epoch||attempt>0){
+                stream_recovering[idx]=1;BARRIER();
+                int r=reopen_stream_fd(idx,s,1);
+                stream_recovering[idx]=0;BARRIER();
+                if(r<0)return -1;
+                need_seek=0; /* reopen_stream_fd already sought to s->source_block */
+            }
+            if(need_seek){
+                long long pos=s->data_offset+32+(long long)s->source_block*16*s->header.channels;
+                if(sceIoLseek(s->fd,pos,PSP_SEEK_SET)!=pos)continue;
+                need_seek=0;
+            }
+            if(read_exact(s->fd,input,bytes)==0)ok=1;
+        }
+        if(!ok)return -1;
+    }
     for(unsigned i=0;i<count;++i){
         unsigned dst=(s->produced+i)&(RING_BLOCKS-1);
         for(unsigned c=0;c<s->header.channels;++c){
@@ -284,13 +335,20 @@ static int refill(Stream *s)
     s->source_block+=silence?0:count;BARRIER();s->produced+=count;
     return 0;
 }
-static int open_stream(Stream *s)
+static int open_stream(int idx,Stream *s)
 {
     const Index *row=find(s->id);if(!row)return -1;
     char name[P4_PATH_MAX];
     if(row->part==0xffffffffu)snprintf(name,sizeof name,"%s%08x.p4a",p4_sound_dir,s->id);
     else snprintf(name,sizeof name,"%sAUDIO.%u",p4_sound_dir,row->part);
-    s->fd=sceIoOpen(name,PSP_O_RDONLY,0);if(s->fd<0)return -1;
+    int tries=(row->part!=0xffffffffu||p4_io_epoch!=0)?40:1;
+    for(int i=0;i<tries;++i){
+        unsigned ep=p4_io_epoch;
+        s->fd=sceIoOpen(name,PSP_O_RDONLY,0);
+        if(s->fd>=0){stream_fd_epoch[idx]=ep;break;}
+        if(i+1<tries)sceKernelDelayThread(50000);
+    }
+    if(s->fd<0)return -1;
     s->data_offset=row->offset;
     if(sceIoLseek(s->fd,s->data_offset,PSP_SEEK_SET)<0)return -1;
     if(read_exact(s->fd,&s->header,sizeof s->header)<0)return -1;
@@ -320,17 +378,17 @@ static int loader_main(SceSize size,void *arg)
             if(state==CLOSE){if(s->fd>=0)sceIoClose(s->fd);s->fd=-1;BARRIER();s->state=EMPTY;}
             else if(state==LOAD){
                 if(s->fd>=0){sceIoClose(s->fd);s->fd=-1;} /* b259: a stream that failed in PREFILL kept its handle */
-                int result=open_stream(s);
+                int result=open_stream(i,s);
                 if(result<0){if(s->fd>=0)sceIoClose(s->fd);s->fd=-1;++p4_audio_errors;}
                 BARRIER();if(s->state==LOAD)s->state=result<0?FAILED:PREFILL;
                 cursor=(i+1)%STREAMS;did_work=1;break;
             }else if(state==PREFILL){
-                int result=refill(s);
+                int result=refill(i,s);
                 if(result<0){++p4_audio_errors;if(s->fd>=0)sceIoClose(s->fd);s->fd=-1;BARRIER();if(s->state==PREFILL)s->state=FAILED;}
                 else if(s->produced>=RING_BLOCKS/2&&s->state==PREFILL){BARRIER();s->state=READY;}
                 cursor=(i+1)%STREAMS;did_work=1;break;
             }else if(state==PLAY&&s->produced-s->consumed<RING_BLOCKS-CHUNK_BLOCKS*2){
-                if(refill(s)<0){++p4_audio_errors;if(s->fd>=0)sceIoClose(s->fd);s->fd=-1;BARRIER();if(s->state==PLAY)s->state=FAILED;}
+                if(refill(i,s)<0){++p4_audio_errors;if(s->fd>=0)sceIoClose(s->fd);s->fd=-1;BARRIER();if(s->state==PLAY)s->state=FAILED;}
                 cursor=(i+1)%STREAMS;did_work=1;break;
             }
         }
@@ -359,7 +417,8 @@ static int offset_ok(unsigned offset,unsigned bytes,unsigned total)
 static int effect_start(int owner,int bank,int group,int cue)
 {
     effect_stop(owner);
-    Bank *b=&banks[bank];if(!banks_loaded||!b->sq||!p4_audio_bank_ready(bank))return -1;
+    if(!banks_loaded||!p4_audio_bank_ready(bank))return -1;
+    BARRIER();Bank *b=&banks[bank];if(!b->sq)return -1;
     unsigned base=word(b->sq+0x28);
     if(!offset_ok(base,36,b->ssize)||group<0||(unsigned)group>word(b->sq+base+12)||
        !offset_ok(base+32+group*4,4,b->ssize))return -1;
@@ -459,11 +518,18 @@ static void process_commands(void)
         BARRIER();Command cmd=commands[queue_out&(QUEUE-1)];++queue_out;++p4_audio_commands;
         if(cmd.op==CMD_BANK){
             for(int i=0;i<16;++i)if(sequences[i].bank==cmd.channel)effect_stop(i);
-            for(int v=10;v<32;++v)if(voices[v].active&&voices[v].bank==cmd.channel)stop_voices(v,1);
+            /* a keyed-off voice (note-off clears active) still reads its release from the bank being replaced */
+            for(int v=10;v<32;++v)if(voices[v].bank==cmd.channel){stop_voices(v,1);voices[v].bank=-1;}
             BARRIER();bank_requests[cmd.channel].state=2;continue;
         }
-        if(cmd.op==CMD_EFFECT){if(effect_start(cmd.channel,cmd.a,cmd.b,cmd.c)<0)++p4_audio_errors;continue;}
-        if(cmd.op==CMD_EFFECT_STOP){effect_stop(cmd.channel);continue;}
+        if(cmd.op==CMD_EFFECT){
+            waiting[cmd.channel].ticks=0;
+            if(!p4_audio_bank_ready(cmd.a)){effect_stop(cmd.channel);waiting[cmd.channel].bank=cmd.a,waiting[cmd.channel].group=cmd.b,
+                waiting[cmd.channel].cue=cmd.c,waiting[cmd.channel].ticks=WAIT_TICKS;continue;}
+            if(effect_start(cmd.channel,cmd.a,cmd.b,cmd.c)<0)++p4_audio_errors;
+            continue;
+        }
+        if(cmd.op==CMD_EFFECT_STOP){waiting[cmd.channel].ticks=0;effect_stop(cmd.channel);continue;}
         Stream *s=&streams[cmd.channel];
         if(cmd.op==CMD_STOP){
             s->pending=0;requested[cmd.channel]=0;
@@ -495,6 +561,7 @@ static void stream_step(int channel)
     }
     if(s->state==FAILED){stop_voices(first,2);requested[channel]=0;return;}
     if(s->state==READY){
+        stream_paused_recover[channel]=0;
         for(unsigned c=0;c<s->header.channels;++c){
             int v=first+c;
             if(__sceSasSetVoice(&sas,v,s->ring[c],RING_BYTES,1)<0){++p4_audio_errors;stop_voices(first,2);s->state=CLOSE;requested[channel]=0;return;}
@@ -511,7 +578,21 @@ static void stream_step(int channel)
     }
     if(s->state!=PLAY)return;
     unsigned advance=(s->fraction+GRAIN*s->pitch)>>12;
-    if(s->produced*28u<s->played+advance){++p4_audio_underruns;stop_voices(first,2);s->state=CLOSE;requested[channel]=0;return;}
+    if(s->produced*28u<s->played+advance){
+        if(stream_recovering[channel]){
+            if(!stream_paused_recover[channel]){
+                for(unsigned c=0;c<s->header.channels;++c)__sceSasSetPause(&sas,1u<<(first+c),1);
+                stream_paused_recover[channel]=1;
+            }
+            return;
+        }
+        stream_paused_recover[channel]=0;
+        ++p4_audio_underruns;stop_voices(first,2);s->state=CLOSE;requested[channel]=0;return;
+    }
+    if(stream_paused_recover[channel]){
+        for(unsigned c=0;c<s->header.channels;++c)__sceSasSetPause(&sas,1u<<(first+c),0);
+        stream_paused_recover[channel]=0;
+    }
     if(s->header.loop==0xffffffffu&&s->played+s->source_samples>=s->header.samples){
         stop_voices(first,2);s->state=CLOSE;requested[channel]=0;++p4_audio_finished;return;
     }
@@ -576,7 +657,13 @@ static int audio_main(SceSize size,void *arg)
         }
         process_commands();
         for(int i=0;i<STREAMS;++i)stream_step(i);
-        for(int i=0;i<16;++i)sequence_step(i);
+        for(int i=0;i<16;++i){
+            if(waiting[i].ticks>0&&(p4_audio_bank_ready(waiting[i].bank)||--waiting[i].ticks==0)){
+                if(!waiting[i].ticks||effect_start(i,waiting[i].bank,waiting[i].group,waiting[i].cue)<0)++p4_audio_errors;
+                waiting[i].ticks=0;
+            }
+            sequence_step(i);
+        }
         p4_audio_step=1;
         int r=__sceSasCore(&sas,output[counter&1]);
         if(r<0){audio_failure("SAS core",r);break;}
@@ -716,7 +803,7 @@ int p4_audio_suspend_for_video(void)
         Stream *s=&streams[i];s->fd=-1;s->state=EMPTY;
         s->pending_id=ids[i];s->pending=!!ids[i];s->resume_block=blocks[i];requested[i]=!!ids[i];
     }
-    memset(voices,0,sizeof voices);memset(sequences,0,sizeof sequences);
+    memset(voices,0,sizeof voices);memset(sequences,0,sizeof sequences);memset(waiting,0,sizeof waiting);
     paused=pause_ack=0;suspended=1;
     if(audio_modules_stop()<0)return -1;
     p4_log("audio suspended: workers stopped, firmware released\n");return 1;
@@ -739,5 +826,5 @@ void p4_audio_shutdown(void)
     free(index_rows);free(index_storage);free(signature_index);
     index_rows=NULL;index_storage=selectors=NULL;signature_index=NULL;index_count=selector_bytes=0;initialized=0;
     paused=pause_ack=suspended=0;queue_in=queue_out=0;
-    memset(streams,0,sizeof streams);memset(voices,0,sizeof voices);memset(sequences,0,sizeof sequences);
+    memset(streams,0,sizeof streams);memset(voices,0,sizeof voices);memset(sequences,0,sizeof sequences);memset(waiting,0,sizeof waiting);
 }

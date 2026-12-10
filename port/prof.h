@@ -99,12 +99,16 @@ static int prof_live(void)
 
 static void prof_begin(int s)
 {
+    if (p4_ge_prof >= 2) /* b711: the GE's time by kind of work */
+        ge_prof_edge(s, 1);
     if (prof_live() && prof_depth[s]++ == 0)
         prof_read(prof_at[s]);
 }
 
 static void prof_end(int s)
 {
+    if (p4_ge_prof >= 2)
+        ge_prof_edge(s, 0);
     if ((prof_state <= 0 && !p4_prof_clock) || !prof_depth[s] || --prof_depth[s])
         return;
     unsigned now[PC_COUNT];
@@ -248,9 +252,9 @@ static void task_report(unsigned frames)
 /* sdkOtFlushBuckets (census FIXES): every ordering-table node of the frame, timed by its start callback, its command
    (the node type, 0x109 for clump atomics, or the atomic's render callback) and its end callback. "self" leaves out the
    renderer sections inside, as the task table does: what the game's own draw code costs per kind. */
-enum { OT_STATS = 64 };
+enum { OT_STATS = 128 }; /* b827: 128 (sub-keys), on the heap */
 typedef struct { unsigned key, calls; unsigned long long cycles, self, miss[3]; } OtStat;
-static OtStat ot_stats[OT_STATS];
+static OtStat *ot_stats;
 static unsigned long long ot_render_at[8];
 static unsigned ot_miss_at[8][3]; /* b570 */
 static signed char ot_cmd_prev[8]; /* b572 */
@@ -280,7 +284,9 @@ void p4_ot_end(unsigned start, unsigned key)
             miss[i] -= ot_miss_at[ot_depth][i];
     }
     key ^= p4_skipping() ? SKIP_KEY : 0; /* b191: ticks frameskip leaves undrawn booked apart */
-    unsigned h = (key >> 2) * 2654435761u >> 26;
+    if (!ot_stats && !(ot_stats = calloc(OT_STATS, sizeof *ot_stats)))
+        return;
+    unsigned h = (key >> 2) * 2654435761u >> 25;
     for (unsigned probe = 0; probe < OT_STATS; probe++) {
         OtStat *e = &ot_stats[(h + probe) & (OT_STATS - 1)];
         if (e->key != key && e->calls)
@@ -294,8 +300,10 @@ void p4_ot_end(unsigned start, unsigned key)
         return;
     }
 }
+unsigned p4_ot_type; /* b722: the ordering-table node being drawn (list_hunt.h) */
 unsigned p4_ot_begin_type(unsigned type) /* b572 */
 {
+    p4_ot_type = type;
     unsigned start = p4_ot_begin();
     if (prof_state <= 0)
         return start;
@@ -308,8 +316,27 @@ unsigned p4_ot_begin_type(unsigned type) /* b572 */
             ot_cmd = k;
     return start;
 }
+/* b827: queued 2D primitives (OT node 11, census FIXES in sdkOtFlushBuckets): by RenderWare primitive type, vertices,
+   start / end callbacks, 4-vertex strips, and pairs: the next node is another one of the same type with no end
+   callback here and no start callback there (what a merged draw could take). */
+static unsigned otp_nodes, otp_type[8], otp_verts, otp_start, otp_end, otp_pairs, otp_quads;
+void p4_ot_prim_note(const void *node)
+{
+    const unsigned *n = node, *next = (const unsigned *)n[0];
+    unsigned prim = n[7], count = n[9];
+    otp_nodes++, otp_type[prim & 7]++, otp_verts += count;
+    otp_start += n[2] != 0, otp_end += n[3] != 0;
+    otp_quads += prim == 4 && count == 4;
+    otp_pairs += next && ((const unsigned short *)next)[12] == 11 && !n[3] && !next[2] && next[7] == prim;
+}
 static void ot_report(unsigned frames)
 {
+    p4_log("ot prim per frame x10: nodes %u verts %u types tri %u strip %u fan %u other %u; start cb %u end cb %u quads %u pairs %u\n",
+           otp_nodes * 10 / frames, otp_verts * 10 / frames, otp_type[3] * 10 / frames, otp_type[4] * 10 / frames,
+           otp_type[5] * 10 / frames, (otp_nodes - otp_type[3] - otp_type[4] - otp_type[5]) * 10 / frames, otp_start * 10 / frames,
+           otp_end * 10 / frames, otp_quads * 10 / frames, otp_pairs * 10 / frames);
+    otp_nodes = otp_verts = otp_start = otp_end = otp_pairs = otp_quads = 0;
+    memset(otp_type, 0, sizeof otp_type);
     for (int k = 0; k < OT_CMDS && ot_sec; k++) { /* b572: the 10 costliest sections under each command */
         for (int row = 0; row < 10; row++) {
             int best = -1;
@@ -327,7 +354,7 @@ static void ot_report(unsigned frames)
         memset(ot_sec[k], 0, sizeof ot_sec[k]);
         memset(ot_sec_calls[k], 0, sizeof ot_sec_calls[k]);
     }
-    for (int k = 0; k < 24; k++) { /* b191: 24, the undrawn ticks take rows too */
+    for (int k = 0; k < 48 && ot_stats; k++) { /* b191: 24, the undrawn ticks take rows too; b827: 48 (sub-keys) */
         OtStat *best = 0;
         for (int i = 0; i < OT_STATS; i++)
             if (ot_stats[i].calls && (!best || ot_stats[i].self > best->self))
@@ -340,7 +367,8 @@ static void ot_report(unsigned frames)
                (unsigned)(best->miss[2] / frames));
         best->calls = 0;
     }
-    memset(ot_stats, 0, sizeof ot_stats);
+    if (ot_stats)
+        memset(ot_stats, 0, OT_STATS * sizeof *ot_stats);
 }
 
 /* What resrcMngRenderTask ("draw scene(linkOt)", ~3 Mcycles of its own in Heaven, b137) spends in its callees:
@@ -358,19 +386,25 @@ int p4_model_census = 0;
 static unsigned mc_now = ~0u, mc_pose_upd, mc_pose_same, mc_pose_shared, mc_last_key = ~0u, mc_last_hash;
 extern unsigned p4_anim_tick;
 enum { MC_KEYS = 96 };
-static struct { unsigned key, calls, us; const void *last; unsigned models, upd, same, shared, unseen, unseen_us; } mc_key[MC_KEYS];
+typedef struct { unsigned key, calls, us; const void *last; unsigned models, upd, same, shared, unseen, unseen_us; } McKey;
 static unsigned drawn_tick_of(const void *root); /* rwsky.c, b425 */
 /* b422 (with p4_prof_clock or the thread profiler): the profiler sections inside a queued model, by model key */
 static const unsigned char mc_sec[] = { PROF_AFRAME, PROF_AATTACH, PROF_ALAYER, PROF_ACTRL, PROF_AFX, PROF_AMOTION, PROF_ABLEND,
     PROF_AREBASE, PROF_APOSE, PROF_KADD, PROF_KSET, PROF_KMAT, PROF_KINTERP, PROF_KFRAME, PROF_DSTATE, PROF_DPOSE, PROF_DVIS,
     PROF_DFX, PROF_DFRAME, PROF_FTRANS, PROF_ASCALE, PROF_AHANDLE, PROF_ACHILD, PROF_AADV, PROF_QATTACH, PROF_QEFFECT, PROF_QFX, PROF_MSCALE, PROF_MHAND, PROF_MMODE, PROF_AMUL, PROF_ATICK };
 enum { MC_SECS = sizeof mc_sec };
-static unsigned mc_cyc[MC_KEYS][MC_SECS];
+enum { MC_POSES = 1024 };
+/* b760: the census tables on the heap, made when the census is first on (24 KB out of .bss: the merged build's .bss
+   reached the data image) */
+static struct { McKey key[MC_KEYS]; unsigned cyc[MC_KEYS][MC_SECS]; struct { const void *h; unsigned hash; } pose[MC_POSES]; } *mc;
+#define mc_key (mc->key)
+#define mc_cyc (mc->cyc)
+#define mc_pose (mc->pose)
 static unsigned mc_tick0, mc_other;
 void __real_mdlQueueModelForDraw(void *queue, void *model);
 void __wrap_mdlQueueModelForDraw(void *queue, void *model)
 {
-    if (!p4_model_census || !model) {
+    if (!p4_model_census || !model || (!mc && !(mc = calloc(1, sizeof *mc)))) {
         prof_begin(PROF_QMODEL);
         __real_mdlQueueModelForDraw(queue, model);
         prof_end(PROF_QMODEL);
@@ -559,10 +593,10 @@ unsigned kmat_nodes, kmat_flags_or;
 int p4_hanim_dispatch(unsigned *h, int (*original)(void *));
 /* b420 (p4_model_census): does a hierarchy's pose change from one update to the next? A hash of its matrices after
    each update, against the last one of the same hierarchy; summed by the model being queued (mc_now). */
-enum { MC_POSES = 1024 };
-static struct { const void *h; unsigned hash; } mc_pose[MC_POSES];
 static void mc_pose_note(const void *hierarchy)
 {
+    if (!mc)
+        return;
     /* the local pose: the interpolator's frames (36 frame size, 76 first frame), not the world matrices */
     int n = ((const int *)hierarchy)[1];
     const char *interp = ((const char *const *)hierarchy)[8];
@@ -698,9 +732,11 @@ int __wrap_func_00397c40(void *hierarchy)
     return p4_hanim_dispatch(hierarchy, __real_func_00397c40);
 }
 unsigned p4_ot_begin(void) { return 0; }
-unsigned p4_ot_begin_type(unsigned type) { (void)type; return 0; } /* b572 */
+unsigned p4_ot_type; /* b722: the ordering-table node being drawn (list_hunt.h) */
+unsigned p4_ot_begin_type(unsigned type) { p4_ot_type = type; return 0; } /* b572 */
 void p4_sec(int id, int begin) { (void)id, (void)begin; }
 void p4_ot_end(unsigned start, unsigned key) { (void)start, (void)key; }
+void p4_ot_prim_note(const void *node) { (void)node; } /* b827 */
 #define run_task kwlnTaskRunUpdate
 #endif
 /* b176: outside the profiler too; release builds need the tick for the far animation LOD */
@@ -739,4 +775,14 @@ void kwlnTaskRunList(void)
 #define PROF_COUNT(var, n) (var += (n))
 #else
 #define PROF_COUNT(var, n) ((void)0)
+#endif
+/* b827: clock-profiler sub-keys inside an ordering-table node: hwot key 0xa0TTSSSS, TT the node type being drawn
+   (p4_ot_type), SSSS the part (0x100.. atomic render, 0x200.. 2D draw, 0x300.. queued 2D primitive); printed with the
+   skip bit flipped (2.TT.SSSS for a drawn tick). Profiling builds only. */
+#ifdef P4_HW_PROFILE
+#define P4_SUB_BEGIN() p4_ot_begin()
+#define P4_SUB_END(t, sub) p4_ot_end((t), 0xa0000000u | (p4_ot_type & 0xffu) << 16 | (sub))
+#else
+#define P4_SUB_BEGIN() 0u
+#define P4_SUB_END(t, sub) ((void)(t))
 #endif

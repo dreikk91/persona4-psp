@@ -61,6 +61,10 @@ Differences between the PSP port and the PS2 original that the user has seen on 
 - **Not yet known:** a phone photo of an LCD is no evidence of levels. Next: a PSP framebuffer screenshot (b499+
   `psp_probe_ab.py --shot`) of the same moment, compared with the PS2 screenshot channel by channel; then the usual
   suspects: vertex colour scaling (PS2 0x80 = 1.0), `p4_alpha_x2`, prelit/unprelit lighting, the full-screen passes.
+- **b633 ([lighting.md](lighting.md)):** characters and held props (flags 0x77) were drawn unlit at full brightness
+  (issue #4); `p4_light_char` + `p4_light_world` light them as the PS2 does (off until measured on the PSP). Two more
+  candidates measured on the PS2, not changed yet: prelight in lit pipelines is not doubled there (the port doubles it),
+  and the PS2 clamps the light before the material colour.
 
 ### Junes floor reflection missing, and its render pass paid for nothing (found 2026-11-16, b326-b327)
 
@@ -137,6 +141,17 @@ Differences between the PSP port and the PS2 original that the user has seen on 
      first suspect.
   4. Check whether PPSSPP animates them. If it does not, the cause is in the port, not in the device.
 
+### Grain over the 3D scene in TV-world battles (reported 2026-12-04, b635 screenshot)
+
+- **Where:** the tank battle (encounter 578, arena F240), PPSSPP; the whole 3D scene (floor, pillars, the tank, the
+  party) is covered in fine coloured speckles, the HUD is clean.
+- **Known:** not from the lighting work: identical with `p4_light_world` and `p4_light_char` both 0
+  (`build/light/b635_bat_off`, shots 128.5 and 136.5 off, 133.5 on). Probably the TV world's fog/noise layer; whether
+  the PS2 shows the same density is not known: no PS2 picture of this arena yet.
+- **Try first:** a PS2 screenshot or GS dump of a TV-world battle; then `p4_probe_census` for the full-screen noise
+  draw (texture, blend, alpha) and compare with the PS2's GS state, as [cloud_b344.md](cloud_b344.md) did for the
+  enemy clouds.
+
 ### Rain and the umbrella's sheen (b269-b270, device check pending)
 
 - **Where:** rainy field days (04/12 school route, 04/15 park). PS2 reference: PCSX2 GS dump
@@ -150,6 +165,11 @@ Differences between the PSP port and the PS2 original that the user has seen on 
   rows are the quad's half extents (as Izanagi's `p4gl_ptank.c`). The `ptank spill` log line counts matrix particles.
 - **Check on the PSP:** rain present on 04/12 and 04/15, streaks the right way up, density and brightness against the
   PS2 screenshot; the umbrella canopy keeps the trees behind it; the cost of both in hwperf.
+- **b633 (issue #32):** the canopy is lit geometry without prelight (flags 0x77); b632 drew it unlit, full white, which
+  made it look nearly opaque. Its alpha already matched the PS2. With `p4_light_char` 1 it is grey and see-through as on the
+  PS2 (PPSSPP); details in [lighting.md](lighting.md#the-umbrella-issue-32).
+- **b634:** with `p4_cull_char` (follows `p4_light_char`) only the side of the canopy facing the camera is drawn, as
+  RenderWare culls it: one layer, lighter; b633 drew both. Lit faces lost b633's grey spots the same way.
 
 ### Velvet Room: a new persona's glow flickers after a fusion (found 2026-11-17, b366-b383)
 
@@ -166,6 +186,35 @@ Differences between the PSP port and the PS2 original that the user has seen on 
   frames, compared in PPSSPP.
 
 ## Fixed
+
+### Hero's room curtains lose every other triangle (4/16 evening, fixed b818, device check of b818 pending)
+
+- **Where:** field 7 room 2 at night (rain), the curtains left and right of the window: a dark sawtooth over the left
+  one (user's GE dump `ge_0105`, b817).
+- **Cause:** the curtains are class 0x24 (textured, lit, no prelight) with RenderWare's cull back. Since b777
+  (`p4_light_char` on) `p4_cull_char` culls that class, meant for characters' double-sided skin (b634). Field strips do
+  not keep one winding, so with culling on every other triangle went (the dump drawn without culling is whole; per
+  triangle the screen winding alternates). The PS2 never culls them. Same mechanism as b505 and the b635 tank floor.
+- **Check:** `p4_cull_char 0` poked on the running b817: the curtains are whole (`gedump/f7_2_cullchar0_b817.png`).
+- **Fix (b818):** `p4_cull_char_field 0`: the class is not culled for an atomic whose static pack binding is in a group
+  the game opened as a field pack part. Characters and held props keep culling. Field geometry without a pack
+  binding is still culled (none seen).
+- **b821:** 0e512f2 set `p4_cull_back 1` (RenderWare cull back for every mesh, #36/#27), which skips the class test
+  and with it this exemption. b821 keeps the exemption in modes 1 and 2: pack-bound field atomics of class 0x24 are
+  not culled. Device check with the 4/16 save still pending.
+
+### Hallway floor planks smear out, with a seam that follows the camera (fixed b808, 2026-12-08)
+
+Mip levels were point-decimated, so the planks' dark lines dropped out of level 1 and below; the level 0/1 boundary
+showed as a strip of worse floor. Levels are now block-filtered to the nearest used palette entry with the same alpha
+(`p4_mip_filter`). The level boundary is still a step (the GE picks the nearest level), but far smaller. A global LOD
+bias of -32 also showed the planks but cost 26.5 -> 24 FPS and was rejected.
+
+### Social-link "!" floats away from Yosuke and Kanji (issue #48, fixed b803, 2026-12-08)
+
+The bubble is placed once at actor init from the head bone. An undrawn tick skipped the model's root frame (b278), so a
+model that had only had undrawn ticks gave a model-space head. The undrawn tick now skips the root frame only when it
+already holds the matrix. Checked on the PSP (b802) in the classroom building: the "!" is above Yosuke.
 
 ### Velvet Room: fusion cards without faces (fixed b386, 2026-11-18)
 

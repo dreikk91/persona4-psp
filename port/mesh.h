@@ -28,51 +28,65 @@ static unsigned shade_colour(unsigned base, const V3 *normal, const Matrix *mode
 {
     V3 n = model ? rotate(normal, model) : *normal;
     float length = sqrtf(n.x * n.x + n.y * n.y + n.z * n.z);
-    float diffuse = length > 0 ? -(n.x * light->direction.x + n.y * light->direction.y + n.z * light->direction.z) / length : 0;
-    if (diffuse < 0) diffuse = 0;
-    if (diffuse > 1) diffuse = 1;
-    const float *ambient = &light->ambient.x, *directional = &light->diffuse.x;
-    unsigned colour = base & 0xff000000;
-    for (int channel = 0; channel < 3; channel++) {
-        float value = (base >> (channel * 8) & 255) + 255 *
-            (material->ambient * ambient[channel] + material->diffuse * diffuse * directional[channel]);
-        colour |= byte_colour(value) << (channel * 8);
+    const float *ambient = &light->ambient.x;
+    float sum[3] = { material->ambient * ambient[0], material->ambient * ambient[1], material->ambient * ambient[2] };
+    for (int i = 0; i < SCENE_DIRS; i++) {
+        const V3 *d = scene_dir(light, i);
+        const float *directional = &scene_dir_colour(light, i)->x;
+        float diffuse = length > 0 ? -(n.x * d->x + n.y * d->y + n.z * d->z) / length : 0;
+        if (diffuse < 0) diffuse = 0;
+        if (diffuse > 1) diffuse = 1;
+        for (int c = 0; c < 3; c++)
+            sum[c] += material->diffuse * diffuse * directional[c];
     }
+    unsigned colour = base & 0xff000000;
+    for (int channel = 0; channel < 3; channel++)
+        colour |= byte_colour((base >> (channel * 8) & 255) + 255 * sum[channel]) << (channel * 8);
     return colour;
 }
 
 /* shade_colour with the light turned into the model's space once: the model matrices here are rotations with one
    uniform scale, so the normal's length after them is that scale. b68 profile: 367 cycles a vertex, mostly sqrt/div. */
-typedef struct { float lx, ly, lz, ambient[3], directional[3]; } ShadeSetup;
+typedef struct { float l[SCENE_DIRS][3], ambient[3], directional[SCENE_DIRS][3]; int lights; } ShadeSetup;
 static void shade_setup(ShadeSetup *k, const Matrix *model, const Material *material, const SceneLight *light)
 {
-    const V3 *l = &light->direction;
-    float lx = l->x, ly = l->y, lz = l->z;
-    if (model) {
-        float scale = sqrtf(model->right.x * model->right.x + model->right.y * model->right.y + model->right.z * model->right.z);
-        float inv = scale > 0 ? 1.0f / scale : 0;
-        lx = (model->right.x * l->x + model->right.y * l->y + model->right.z * l->z) * inv;
-        ly = (model->up.x * l->x + model->up.y * l->y + model->up.z * l->z) * inv;
-        lz = (model->at.x * l->x + model->at.y * l->y + model->at.z * l->z) * inv;
-    }
-    k->lx = -lx; k->ly = -ly; k->lz = -lz;
-    const float *ambient = &light->ambient.x, *directional = &light->diffuse.x;
-    for (int c = 0; c < 3; c++) {
+    float scale = model ? sqrtf(model->right.x * model->right.x + model->right.y * model->right.y + model->right.z * model->right.z) : 1;
+    float inv = scale > 0 ? 1.0f / scale : 0;
+    const float *ambient = &light->ambient.x;
+    for (int c = 0; c < 3; c++)
         k->ambient[c] = 255 * material->ambient * ambient[c];
-        k->directional[c] = 255 * material->diffuse * directional[c];
+    k->lights = 0;
+    for (int i = 0; i < SCENE_DIRS; i++) {
+        const V3 *l = scene_dir(light, i);
+        const float *directional = &scene_dir_colour(light, i)->x;
+        if (i && !directional[0] && !directional[1] && !directional[2])
+            continue; /* light 0 always: the b632 arithmetic for one light */
+        float lx = l->x, ly = l->y, lz = l->z, *o = k->l[k->lights];
+        if (model) {
+            lx = (model->right.x * l->x + model->right.y * l->y + model->right.z * l->z) * inv;
+            ly = (model->up.x * l->x + model->up.y * l->y + model->up.z * l->z) * inv;
+            lz = (model->at.x * l->x + model->at.y * l->y + model->at.z * l->z) * inv;
+        }
+        o[0] = -lx, o[1] = -ly, o[2] = -lz;
+        for (int c = 0; c < 3; c++)
+            k->directional[k->lights][c] = 255 * material->diffuse * directional[c];
+        k->lights++;
     }
 }
 
 static inline unsigned shade_fast(unsigned base, const V3 *n, const ShadeSetup *k)
 {
-    float d = n->x * k->lx + n->y * k->ly + n->z * k->lz;
-    if (d < 0) d = 0;
-    if (d > 1) d = 1;
-    unsigned colour = base & 0xff000000;
-    for (int c = 0; c < 3; c++) {
-        float value = (base >> (c * 8) & 255) + k->ambient[c] + d * k->directional[c];
-        colour |= byte_colour(value) << (c * 8);
+    float sum[3] = { k->ambient[0], k->ambient[1], k->ambient[2] };
+    for (int i = 0; i < k->lights; i++) {
+        float d = n->x * k->l[i][0] + n->y * k->l[i][1] + n->z * k->l[i][2];
+        if (d < 0) d = 0;
+        if (d > 1) d = 1;
+        for (int c = 0; c < 3; c++)
+            sum[c] += d * k->directional[i][c];
     }
+    unsigned colour = base & 0xff000000;
+    for (int c = 0; c < 3; c++)
+        colour |= byte_colour((base >> (c * 8) & 255) + sum[c]) << (c * 8);
     return colour;
 }
 
@@ -93,12 +107,12 @@ static void bind_ge_light_body(const Material *material, int modulate, const Sce
 {
     unsigned c = modulate ? material->colour : 0xffffffff, emissive = 0, diffuse = 0;
     if (gu_mesh_mode) { /* same colour, material terms and light as the last lit draw: only switch lighting on */
-        unsigned key[13];
+        unsigned key[GE_LIGHT_KEY];
         key[0] = c;
         memcpy(key + 1, &material->ambient, 4);
         memcpy(key + 2, &material->diffuse, 4);
-        memcpy(key + 3, light, 9 * 4);
-        key[12] = 0;
+        memcpy(key + 3, light, sizeof *light);
+        key[GE_LIGHT_KEY - 1] = 0;
         if (gs.light_known && !memcmp(key, gs.light_key, sizeof key)) {
             kept_lights++;
             st_enable(GU_LIGHTING, 1);
@@ -107,30 +121,35 @@ static void bind_ge_light_body(const Material *material, int modulate, const Sce
         memcpy(gs.light_key, key, sizeof key);
         gs.light_known = 1;
     }
-    const float *ambient = &light->ambient.x, *directional = &light->diffuse.x;
+    const float *ambient = &light->ambient.x;
     for (int k = 0; k < 3; k++) {
         float mc = c >> (k * 8) & 255;
         emissive |= byte_colour(mc * material->ambient * ambient[k] + 0.5f) << (k * 8);
-        diffuse |= byte_colour(mc * material->diffuse * directional[k] + 0.5f) << (k * 8);
     }
-    const V3 *d = &light->direction;
     st_enable(GU_LIGHTING, 1);
-    st_enable(GU_LIGHT1, 0);
     st_enable(GU_LIGHT2, 0);
     st_enable(GU_LIGHT3, 0);
     /* b366: libpspgu's words (read from its objects): CMAT, AC/AA, model colours EMC DMC AMC SMC */
     ge_word(0x53, GU_AMBIENT);
     ge_word(0x5C, c), ge_word(0x5D, c >> 24);
     ge_word(0x54, emissive), ge_word(0x56, 0xffffff), ge_word(0x55, 0xffffff), ge_word(0x57, 0);
-    if (diffuse && (d->x || d->y || d->z)) { /* a zero direction would normalise to NaN */
-        /* light 0: position x y z (float >> 8), type (directional, diffuse), diffuse and ambient colour */
-        union { float f; unsigned u; } x = { -d->x }, y = { -d->y }, z = { -d->z };
-        ge_word(0x63, x.u >> 8), ge_word(0x64, y.u >> 8), ge_word(0x65, z.u >> 8);
-        ge_word(0x5F, (GU_DIRECTIONAL << 8 & 0x300) | 0);
-        ge_word(0x90, diffuse), ge_word(0x8F, 0);
-        st_enable(GU_LIGHT0, 1);
-    } else {
-        st_enable(GU_LIGHT0, 0);
+    ge_word(0x58, 255); /* ambient material alpha: a skin batch leaves its own (skin.h) (persona4-portable fork, b651) */
+    for (int i = 0; i < SCENE_DIRS; i++) {
+        const V3 *d = scene_dir(light, i);
+        const float *directional = &scene_dir_colour(light, i)->x;
+        unsigned diffuse = 0;
+        for (int k = 0; k < 3; k++)
+            diffuse |= byte_colour((float)(c >> (k * 8) & 255) * material->diffuse * directional[k] + 0.5f) << (k * 8);
+        if (diffuse && (d->x || d->y || d->z)) { /* a zero direction would normalise to NaN */
+            /* light i: position x y z (float >> 8), type (directional, diffuse), diffuse and ambient colour */
+            union { float f; unsigned u; } x = { -d->x }, y = { -d->y }, z = { -d->z };
+            ge_word(0x63 + 3 * i, x.u >> 8), ge_word(0x64 + 3 * i, y.u >> 8), ge_word(0x65 + 3 * i, z.u >> 8);
+            ge_word(0x5F + i, (GU_DIRECTIONAL << 8 & 0x300) | 0);
+            ge_word(0x90 + 3 * i, diffuse), ge_word(0x8F + 3 * i, 0);
+            st_enable(GU_LIGHT0 + i, 1);
+        } else {
+            st_enable(GU_LIGHT0 + i, 0);
+        }
     }
 }
 
@@ -233,9 +252,53 @@ static void draw_mesh_vertices(int prim, int vtype, int count, const void *indic
         st_enable(GU_LIGHTING, 0);
 }
 
+/* b633 p4_light_world 1: the lights RenderWare gives an atomic on the PS2 (docs/lighting.md): every global light of the
+   current world (RWSRCGLOBAL(curWorld), RwGlobals + 4 at 0x8872e4, set by the camera's begin update) whose flags have
+   rpLIGHTLIGHTATOMICS, ambient lights summed, up to SCENE_DIRS directional ones. Fields put lights A and B into the
+   field's world and take C out (resrcMngRenderCameraFade, FldResource_BeginDrawState); battles keep A, B and C.
+   0: lights A and B by their globals whatever world holds them, as b632. b777: on by default with p4_light_char. */
+int p4_light_world = 1;
+static unsigned light_world_dirs_dropped, light_world_calls, light_world_none;
+static int scene_lights_world(SceneLight *out)
+{
+    const unsigned char *world = (const unsigned char *)R32(0x8872e4);
+    if (!world)
+        return 0;
+    light_world_calls++;
+    const unsigned *head = (const unsigned *)(world + 0x3c); /* directionalLightList: RwLinkList of RpLight.inWorld (+0x34) */
+    const unsigned *node = (const unsigned *)head[0];
+    int dirs = 0;
+    for (int guard = 0; node && node != head && guard < 32; guard++, node = (const unsigned *)node[0]) {
+        const unsigned char *light = (const unsigned char *)node - 0x34;
+        if (light[0] != 3 || !(light[2] & 1)) /* rpLIGHT, rpLIGHTLIGHTATOMICS */
+            continue;
+        const float *colour = (const float *)(light + 0x18);
+        if (light[1] == 2) { /* rpLIGHTAMBIENT */
+            out->ambient.x += colour[0], out->ambient.y += colour[1], out->ambient.z += colour[2];
+        } else if (light[1] == 1) { /* rpLIGHTDIRECTIONAL: shines along its frame's at */
+            void *frame = *(void *const *)(light + 4);
+            if (!frame)
+                continue;
+            if (dirs == SCENE_DIRS) {
+                light_world_dirs_dropped++;
+                continue;
+            }
+            memcpy(scene_dir_colour(out, dirs), colour, sizeof(V3));
+            *scene_dir(out, dirs) = p4r_003e9700(frame)->at;
+            dirs++;
+        }
+    }
+    return 1;
+}
+
 P4_HOT static SceneLight scene_lights(void)
 {
     SceneLight out = {0};
+    if (p4_light_world) {
+        if (scene_lights_world(&out))
+            return out;
+        light_world_none++; /* no world being rendered (a 2D pass): the old globals */
+    }
     unsigned char *ambient = (void *)R32(0x764b64), *directional = (void *)R32(0x764b68);
     if (ambient && ambient[1] == 2 && (ambient[2] & 1))
         memcpy(&out.ambient, ambient + 24, sizeof(V3));
@@ -664,7 +727,7 @@ static inline void call_mix(unsigned h[2], unsigned w)
    or an experiment switch) */
 static int call_inputs(unsigned *w, const Material *m, int modulate, const SceneLight *light)
 {
-    if (!gu_mesh_mode || p4_draw_batch <= 1 || p4_gs_test_raw_prelit || p4_probe_3d || p4_hide_material)
+    if (!gu_mesh_mode || p4_draw_batch <= 1 || p4_probe_3d || p4_hide_material)
         return -1;
     Raster *r = m->texture ? *(Raster **)m->texture : 0;
     if (r && (r == &display_raster || rtt_find(r)))
@@ -675,8 +738,11 @@ static int call_inputs(unsigned *w, const Material *m, int modulate, const Scene
     memcpy(&w[n++], &m->diffuse, 4);
     w[n++] = (unsigned)r, w[n++] = r ? (unsigned)r->originalPixels : 0, w[n++] = r ? (unsigned)r->palette : 0, w[n++] = texture_generation;
     w[n++] = modulate;
-    memcpy(w + n, light, 36);
-    n += 9;
+    unsigned lh = 2166136261u; /* b633: the whole light (three directionals) as one word, the key stays in w[48] */
+    const unsigned *lw = (const unsigned *)light;
+    for (unsigned i = 0; i < sizeof *light / 4; i++)
+        lh = (lh ^ lw[i]) * 16777619u;
+    w[n++] = lh;
     w[n++] = pixel_mask, w[n++] = sky_state[3], w[n++] = (unsigned)rtt_target, w[n++] = render_state[RS_ZWRITE];
     w[n++] = p4_screen_date | p4_rtt_date << 1 | p4_alpha_pixel << 2 | p4_gs_test << 3 | p4_gs_test_skip << 4 | p4_gs_mesh_alpha << 5 | 1 << 6;
     w[n++] = draw_alpha_known, w[n++] = draw_skin_alpha ? draw_skin_alpha[0] : -1, w[n++] = draw_skin_alpha ? draw_skin_alpha[1] : -1;
@@ -939,6 +1005,19 @@ float p4_guard_big = 1.0f;
    from the log's "guard cut ... longest edge" histogram, below the floors' edges. */
 float p4_guard_tiny = 0;
 static unsigned guard_tiny_hits;
+/* b743 p4_guard_safe 1: a geometry whose longest edge (scaled by its model matrix) is at most L_safe goes to the GE
+   uncut at any depth. Why it is safe (the GE as measured on hardware by the PPSSPP team, psp-developer skill
+   references/ge-arithmetic.md): the GE clips at the near plane itself and the removed vertices do not count; a
+   primitive is dropped whole only when a remaining vertex lands outside the 0..4096 screen window, and one taller
+   than ~2730 px misrenders. Take a triangle with a visible point P (|x| <= w) and any point Q of it the GE keeps
+   (w_Q >= near): x_Q = x_P + sx dX, w_Q = w_P + dZ with |dX|, |dZ| <= L, so x_Q / w_Q <= 1 + L (1 + sx) / near.
+   L_safe = min(4.5 near / (1 + sx), 8.5 near / (1 + sy)) keeps every kept point within |x/w| <= 5.5, |y/w| <= 9.5:
+   inside the window (8.53, 15.06 for 480x272 at offset 2048) and a span under ~2640 px. A triangle with no visible
+   point may be dropped: nothing of it shows. sx, sy are the projection's x and y scales, read from the camera each
+   draw. The census (counted with the switch off too): guarded draws whose geometry would pass. */
+int p4_guard_safe = 0;
+static unsigned guard_safe_hits, guard_safe_would, guard_safe_checked;
+static float guard_safe_last;
 enum { GUARD_EDGES = 1024 };
 static struct { const float *sphere; float edge; } *guard_edges; /* heap: .bss must end below the data image */
 static unsigned guard_small_hits, guard_big_hits;
@@ -1004,6 +1083,22 @@ P4_HOT static int guard_small(const Matrix *model, const float *sphere)
         guard_tiny_hits++;
         return 1;
     }
+    { /* b743 p4_guard_safe */
+        ScePspFMatrix4 proj;
+        camera_projection(&proj);
+        float near = *(const float *)((const char *)current_camera + CAMERA_NEAR);
+        float sx = fabsf(proj.x.x), sy = fabsf(proj.y.y);
+        float lx = 4.5f * near / (1 + sx), ly = 8.5f * near / (1 + sy), safe = lx < ly ? lx : ly;
+        guard_safe_last = safe;
+        guard_safe_checked++;
+        if (*edge * scale <= safe) {
+            guard_safe_would++;
+            if (p4_guard_safe) {
+                guard_safe_hits++;
+                return 1;
+            }
+        }
+    }
     if (!(p4_guard_big > 0))
         return 0;
     if (model) {
@@ -1027,6 +1122,9 @@ static void guard_big_report(void)
            guard_big_hits, (int)p4_guard_tiny, guard_tiny_hits, (int)guard_edge_top[0], (int)guard_edge_top[1], (int)guard_edge_top[2],
            (int)guard_edge_top[3]);
     guard_small_hits = guard_big_hits = guard_tiny_hits = 0;
+    p4_log("guard safe %d: L_safe %d/100, guarded geometries checked %u, within L_safe %u, sent uncut %u per 256 frames\n", p4_guard_safe,
+           (int)(guard_safe_last * 100), guard_safe_checked, guard_safe_would, guard_safe_hits);
+    guard_safe_hits = guard_safe_would = guard_safe_checked = 0;
 }
 P4_HOT static int replay_unguarded(const Matrix *model, const float *sphere)
 {
@@ -1321,6 +1419,10 @@ static void draw_meshes_body(MeshHeader *header, const V3 *position, float (*uv)
             prof_end(PROF_GUARD);
         } else
             guarded = guard_classify(position, count, model, near, sphere);
+    }
+    if (p4_guard_trace_nv && count == p4_guard_trace_nv && guard_trace_left > 0) { /* b700 diagnostic (poke both) */
+        guard_trace_left--;
+        guard_sphere_trace(model, sphere, near, box_mode, guarded, count <= MAX_GUARDED, p4_guard_clip && guard_code);
     }
     /* Profiled in the limousine (b66): 79% of the frame's CPU was here. A lit geometry re-shaded every vertex for each
        material, and every mesh copied the whole array. Shade each vertex once; give each mesh only the vertices its

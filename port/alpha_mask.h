@@ -1,21 +1,80 @@
 /* PSP writes framebuffer alpha through stencil, never fragment output.
  * Reconstruct each bit of textured/interpolated alpha with the GE alpha test.
- * Restricted to main-screen masks without depth writes/DATE or ATEST rejection. */
+ * Handles main-screen alpha-only masks (pixel_mask == 0x00ffffff), including Z-writing
+ * masks and GS ATEST (AFAIL=KEEP or FB_ONLY) used by the Save/Load menu (issue #39). */
 
 /* Lowest alpha bit reconstructed: crowded frames keep only the high bits (fewer passes, coarser soft edges). */
 static unsigned alpha_mask_low = 1;
 
-/* Clear the covered pixels' alpha, then write each bit up to limit. The first draw selects the vertex format. */
+static void alpha_mask_zpass(int prim, int type, int count, const GuVertex *v, int ate, unsigned atst, int ref)
+{
+    static const unsigned char gu_atst[8] = { GU_NEVER, GU_ALWAYS, GU_LESS, GU_LEQUAL, GU_EQUAL, GU_GEQUAL, GU_GREATER, GU_NOTEQUAL };
+    sceGuPixelMask(0xffffffff);
+    sceGuDepthMask(GU_FALSE);
+    if (ate) {
+        sceGuEnable(GU_ALPHA_TEST);
+        sceGuAlphaFunc(gu_atst[atst], ref, 0xff);
+    } else {
+        sceGuDisable(GU_ALPHA_TEST);
+    }
+    sceGuDrawArray(prim, type, count, 0, v);
+}
+
+/* Reconstruct alpha for AFAIL=KEEP (only pixels passing ATEST may touch framebuffer alpha). */
+static void alpha_mask_keep(int prim, int type, int count, const GuVertex *v, unsigned atst, int ref)
+{
+    static const unsigned char gu_atst[8] = { GU_NEVER, GU_ALWAYS, GU_LESS, GU_LEQUAL, GU_EQUAL, GU_GEQUAL, GU_GREATER, GU_NOTEQUAL };
+    sceGuPixelMask(0x00ffffff);
+    sceGuEnable(GU_ALPHA_TEST);
+    if (atst == 4) { /* GU_EQUAL: passing pixels have alpha == ref */
+        sceGuAlphaFunc(GU_EQUAL, ref, 0xff);
+        sceGuStencilFunc(GU_ALWAYS, ref, 0xff);
+        sceGuDrawArray(prim, type, count, 0, v);
+    } else if (atst == 2 || atst == 3) { /* GU_LESS / GU_LEQUAL: step down from ref so failing pixels stay untouched */
+        int val = ref > 31 ? ((ref - (atst == 2)) & ~31) : 0;
+        sceGuAlphaFunc(gu_atst[atst], ref, 0xff);
+        sceGuStencilFunc(GU_ALWAYS, val, 0xff);
+        sceGuDrawArray(prim, type, count, 0, v);
+        for (int t = val; t > 0; t -= 32) {
+            sceGuAlphaFunc(GU_LESS, t, 0xff);
+            sceGuStencilFunc(GU_ALWAYS, t - 32, 0xff);
+            sceGuDrawArray(prim, 0, count, 0, v);
+        }
+    } else if (atst == 5 || atst == 6) { /* GU_GEQUAL / GU_GREATER: step up from ref so failing pixels stay untouched */
+        int val = ref < 224 ? ((ref + (atst == 6)) & ~31) : 224;
+        sceGuAlphaFunc(gu_atst[atst], ref, 0xff);
+        sceGuStencilFunc(GU_ALWAYS, val, 0xff);
+        sceGuDrawArray(prim, type, count, 0, v);
+        for (int t = val + 32; t <= 224; t += 32) {
+            sceGuAlphaFunc(GU_GEQUAL, t, 0xff);
+            sceGuStencilFunc(GU_ALWAYS, t == 224 ? 255 : t, 0xff);
+            sceGuDrawArray(prim, 0, count, 0, v);
+        }
+    }
+}
+
+/* Clear the covered pixels' alpha, then reconstruct it with a byte-aligned GU_GEQUAL ramp.
+ * Uses only PixelMask(0x00ffffff) so PPSSPP stays on the native stencil path (no bit-level
+ * PixelMask fallback) and PSP runs fewer full-screen passes when limit < 255 or coarse. */
 static void alpha_mask_bits(int prim, int type, int count, const GuVertex *v, unsigned limit)
 {
     sceGuPixelMask(0x00ffffff);
     sceGuAlphaFunc(GU_ALWAYS, 0, 0xff);
     sceGuStencilFunc(GU_ALWAYS, 0, 0xff);
     sceGuDrawArray(prim, type, count, 0, v);
-    for (unsigned bit = alpha_mask_low; bit <= limit && bit <= 128; bit <<= 1) {
-        sceGuPixelMask(0x00ffffff | ((~bit & 0xffu) << 24));
-        sceGuAlphaFunc(GU_EQUAL, bit, bit);
-        sceGuStencilFunc(GU_ALWAYS, bit, 0xff);
+    if (!limit)
+        return;
+    unsigned step = alpha_mask_low >= 32 ? 64 : 32;
+    if (limit < step) {
+        sceGuAlphaFunc(GU_GEQUAL, (int)((limit + 1) / 2), 0xff);
+        sceGuStencilFunc(GU_ALWAYS, (int)limit, 0xff);
+        sceGuDrawArray(prim, 0, count, 0, v);
+        return;
+    }
+    for (unsigned t = step; t <= limit && t <= 224; t += step) {
+        unsigned val = (t + step > 255) ? 255 : t;
+        sceGuAlphaFunc(GU_GEQUAL, (int)t, 0xff);
+        sceGuStencilFunc(GU_ALWAYS, (int)val, 0xff);
         sceGuDrawArray(prim, 0, count, 0, v);
     }
 }
@@ -47,27 +106,65 @@ static int draw_2d_alpha_mask(int prim, int count, const GuVertex *v)
 {
     if (count <= 0) return 0;
     unsigned test = sky_state[3], alpha = v[0].colour >> 24;
-    if (!p4_2d_alpha_masks || pixel_mask != 0x00ffffff || rtt_target ||
-        render_state[RS_ZWRITE] || (test & (1u << 14)) ||
-        ((test & 1) && ((test >> 1) & 7) != 1 && ((test >> 12) & 3) != 1) ||
+    if (!p4_2d_alpha_masks || pixel_mask != 0x00ffffff || rtt_target || (test & (1u << 14)) ||
         (prim != GU_TRIANGLES && prim != GU_TRIANGLE_STRIP && prim != GU_TRIANGLE_FAN))
         return 0;
+    unsigned atst = (test >> 1) & 7, afail = (test >> 12) & 3;
+    int ate = (test & 1) && atst != 1;
+    if (ate && afail > 1)
+        return 0;
+    int keep_atest = ate && afail == 0;
+    if (keep_atest && atst == 0) /* GU_NEVER + KEEP: no pixel passes */
+        return 1;
+    if (keep_atest && atst == 7) /* GU_NOTEQUAL + KEEP: not handled */
+        return 0;
+    int ref = (int)((test >> 4) & 0xff) * 2;
+    if (ref > 255) ref = 255;
+    int zwrite = render_state[RS_ZWRITE];
     int uniform = !render_state[1] || (bound_alpha_min == 255 && bound_alpha_max == 255) || !alpha;
     for (int i = 1; i < count && uniform; ++i)
         uniform = (v[i].colour >> 24) == alpha;
     const int type = GU_TEXTURE_32BITF | GU_COLOR_8888 | GU_VERTEX_32BITF | GU_TRANSFORM_2D;
+    static const unsigned char gu_atst[8] = { GU_NEVER, GU_ALWAYS, GU_LESS, GU_LEQUAL, GU_EQUAL, GU_GEQUAL, GU_GREATER, GU_NOTEQUAL };
     sceGuEnable(GU_STENCIL_TEST);
     sceGuStencilOp(GU_KEEP, GU_KEEP, GU_REPLACE);
     if (uniform) {
+        if (keep_atest) {
+            sceGuEnable(GU_ALPHA_TEST);
+            sceGuAlphaFunc(gu_atst[atst], ref, 0xff);
+            sceGuStencilFunc(GU_ALWAYS, alpha, 0xff);
+            sceGuDrawArray(prim, type, count, 0, v);
+            sceGuDisable(GU_ALPHA_TEST);
+        } else if (ate && zwrite) { /* FB_ONLY with ZWRITE: all pixels write stencil, passing pixels write Z */
+            sceGuDisable(GU_ALPHA_TEST);
+            sceGuDepthMask(GU_TRUE);
+            sceGuStencilFunc(GU_ALWAYS, alpha, 0xff);
+            sceGuDrawArray(prim, type, count, 0, v);
+            alpha_mask_zpass(prim, type, count, v, 1, atst, ref);
+            sceGuDisable(GU_ALPHA_TEST);
+            sceGuPixelMask(pixel_mask);
+        } else {
+            sceGuDisable(GU_ALPHA_TEST);
+            sceGuStencilFunc(GU_ALWAYS, alpha, 0xff);
+            sceGuDrawArray(prim, type, count, 0, v);
+        }
+    } else if (keep_atest) {
+        if (zwrite && atst != 4)
+            sceGuDepthMask(GU_TRUE);
+        alpha_mask_keep(prim, type, count, v, atst, ref);
+        if (zwrite && atst != 4)
+            alpha_mask_zpass(prim, type, count, v, 1, atst, ref);
         sceGuDisable(GU_ALPHA_TEST);
+        sceGuPixelMask(pixel_mask);
         sceGuStencilFunc(GU_ALWAYS, alpha, 0xff);
-        sceGuDrawArray(prim, type, count, 0, v);
     } else {
         /* MODULATE cannot raise alpha: bits above the product's ceiling stay 0 (cleared). */
         unsigned vmax = 0;
         for (int i = 0; i < count; ++i)
             if ((v[i].colour >> 24) > vmax) vmax = v[i].colour >> 24;
         unsigned limit = render_state[1] ? p4_alpha_product_ceiling(bound_alpha_max, vmax) : vmax;
+        if (zwrite)
+            sceGuDepthMask(GU_TRUE);
         sceGuEnable(GU_ALPHA_TEST);
         if (alpha_mask_quad(prim, count, v)) {
             /* One fragment per pixel: the whole quad at once (from the persona4-portable fork, home21-22). */
@@ -90,6 +187,8 @@ static int draw_2d_alpha_mask(int prim, int count, const GuVertex *v)
                 alpha_mask_bits(GU_TRIANGLES, type, 3, tri, limit);
             }
         }
+        if (zwrite)
+            alpha_mask_zpass(prim, type, count, v, ate, atst, ref);
         sceGuDisable(GU_ALPHA_TEST);
         sceGuPixelMask(pixel_mask);
         sceGuStencilFunc(GU_ALWAYS, alpha, 0xff);

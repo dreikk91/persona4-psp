@@ -1,5 +1,339 @@
 # Changelog
 
+## b829 pre-release (2026-12-10)
+
+Everything since the b632 pre-release (b633-b829, sections below). Host validation:
+[docs/build_validation_b829.md](docs/build_validation_b829.md).
+
+- Issues fixed: #27 and #36 (camera inside walls: half the wall triangles were dropped), #30 and #44 (Shuffle Time
+  D-pad), #31 (game broken after PSP sleep), #32 and #4 (character lighting, umbrella), #34 (fishing bubble), #37
+  (stretched scene transition), #39 (save menu details), #40 (Social Link card and rank-up text), #41 (mini-map
+  mask), #43 and #46 (Social Link status crash: both reports are the same crash), #48 (misplaced "!" bubble). #38
+  (battle crash in Kanji's Sauna): the frame display list can no longer overrun (b721); a device report is still
+  needed to confirm.
+- Speed, real PSP at 333 MHz, profiling builds (different sessions and routes, so read them as approximate):
+  - Junes food court event (04/17): 72.9 ms (13-14 FPS) at b632 -> 33.7 ms (30 FPS cap), b710: bounding spheres
+    doubled once per model copy are repaired.
+  - Junes CPU: field shadow cameras drawn from prepared shadow meshes, 28.4 -> 21.8 ms (b794).
+  - Field 20 entry: worst frame 274 -> 46 ms (b776, static lists not recorded while the view moves).
+  - World geometry from the offline pack: GE time at Junes 20.6 -> 15.1 ms, Heaven 20.8 -> 15.8 ms (b811 -> b813,
+    one strip a mesh instead of one per 8 triangles); fast replay of unchanged world packets (b815).
+  - b819-b829: particles (-0.4 ms), orbit tilt (-0.2 ms), merged PRIMs and kept 2D state (-0.7 ms CPU on the Heaven
+    run). Heaven, Junes, field 6 and field 20 now hold 31-37 ms CPU standing (b817).
+- Picture: PS2 character lighting on by default (b777), filtered mip levels for palette textures (b808: thin lines
+  such as hallway floor planks no longer vanish), widescreen text and card fixes.
+- Memory: pack groups released at scene changes and trimmed under pressure (b773), large groups read in 256 KB
+  blocks (b815): 0 arena refusals measured over the field-change routes.
+- Fixes found by the persona4-portable fork are included (section below).
+- **Prepare P4**: no new options. Use **Build EBOOT only** with **Also prepare strips and other resource packs** on
+  to update a b632 installation: the static pack format changed again (b812).
+- Not yet established: a complete playthrough; the issue fixes of 2026-12-09 still wait for the reporters to confirm them.
+
+## b819-b829 (2026-12-09 - 2026-12-10)
+
+- b829: `p4_prim_merge` and `p4_2d_fb_keep` on by default (PSP s828: -0.7 ms CPU on the Heaven run, HUD pictures the
+  same). `p4_ui_native` (off, -0.45 ms in s829) waits for menus, dialogue and battle to be checked. `p4_pose_cache`
+  (off): 0 differences, about 9% hits, neutral.
+- b826: `p4_pose_lazy` on by default (s823: neutral on the Heaven run; 98% of deferred bone frame writes are never
+  read back). `p4_fx_keys` (particle key state kept per emitter and age, -0.4 ms) and `p4_fx_tilt` (orbit emitter
+  tilt kept by angle, -0.2 ms) on.
+- b819-b821: still-list miss diagnostics; `p4_world_still_tol` (off, neutral in s822).
+- Fix: world_direct no longer replays view-dependent guard-clipped lists after the camera or model changes.
+- Clock-profiler sub-keys for world passes, skin, atomic paths, 2D and sprites (profiling builds only).
+
+## Issue fixes (2026-12-09)
+
+- #27, #36 (camera inside the Aiya diner wall, wall geometry in the 125_001 event): the guard-band clipper flipped the
+  winding of strips restarted on an odd triangle, so back-face culling removed the wrong half; the winding is kept and
+  RenderWare's back-face cull mode is honoured (`p4_cull_back 1`). Field atomics of the character class bound to a
+  pack keep b818's exemption.
+- #31 (game broken after PSP sleep): memory-stick file handles go stale on resume; audio, game files and the static
+  pack reopen them.
+- #34 (fishing bubble missing), #37 (scene transition stretched), #41 (mini-map not masked): Z stacking of the
+  fishing effect, the iris transition's aspect in 16:9, the mini-map's Z-mask state.
+- #39 (save menu details): 2D alpha masks that write Z or keep the failed pixels (AFAIL=KEEP) are supported.
+- #40 (Social Link card): the tarot card keeps 4:3 in 16:9, and every text placed by its measured width (menus, shop,
+  config, battle panels, event windows, credits) uses the drawn 16/21 glyph advance.
+- #43, #46 (crash on a Social Link status, Fox and the young mother): a persona table pointer was a private NULL copy
+  instead of the game's own; two more globals of the same kind fixed.
+
+## b723-b802 (2026-12-05 - 2026-12-08)
+
+- Junes food court event: bounding spheres doubled once per model copy are repaired (`p4_sphere_repair 2`, b700-b710):
+  72.9 -> 33.7 ms. Details: [docs/sphere_repair.md](docs/sphere_repair.md).
+- Field collision measured (b730-b734, [docs/collision_perf.md](docs/collision_perf.md)): the cause of the old grid's
+  fall-through found; the fixed grid (`p4_col_grid 2`) stays off.
+- World while moving (b740-b776, [docs/world_move.md](docs/world_move.md)): static lists not recorded while the view
+  moves (`p4_sl_guard_still 3`) and a recording budget a frame: field 20 entry worst frame 274 -> 46 ms.
+- Flat rendering (b760-b770, [docs/flat_render.md](docs/flat_render.md)): pack groups released at scene boundaries
+  (`p4_group_scene 30`) and trimmed under pressure (`p4_static_group_trim 1536`), on by default from b773.
+- Lighting (b633-b636, b777, b781, [docs/lighting.md](docs/lighting.md)): PS2 character lighting and the lit MatFX
+  environment pass on the GE, on by default.
+- Shadows: field shadow cameras from prepared shadow meshes (b789-b794): Junes CPU 28.4 -> 21.8 ms.
+- Crashes: field 20 reload bus error (b775), a shadow notice from a step task outside the task list (b790).
+- 333 MHz held and logged (b780).
+
+## Fixes from persona4-portable (2026-12-08)
+
+Found and fixed by MeMeNT0xMoRii in the [persona4-portable](https://github.com/MeMeNT0xMoRii/persona4-portable) fork,
+largely on real PSP hardware, and adapted here (each commit names the fork). Thank you.
+
+- Audio: a bank change paused only active voices, while keyed-off ones still played their release from the bank being
+  freed; a cue asked for while its bank loads now waits briefly instead of failing.
+- Disc reads, closes and handle claims share one lock; CLUT32 copies free only the palette they allocated; the arena
+  refuses double frees, checks calloc overflow and searches the request's own size class before giving up.
+- Dungeon footsteps fire when the animation crosses its marker frame, not only inside a one-frame window.
+- The Persona reveal no longer reads unset locals; the Forecast portrait keeps its 4:3 shape.
+- World strips: a long strip batch overran `kind[]`, and a stretch restarted on an odd triangle had flipped winding.
+- PTank: zero-alpha particles skipped, one cos/sin per tank for a fixed rotation, runs split under 65536 vertices,
+  spills freed once their list is done.
+- `clip_quad_near` overran with six corners; the world direct camera key includes the projection; meshes reset the
+  ambient material alpha a skin batch leaves; pack references are held only inside a frame; chkmem no longer writes
+  through NULL when malloc fails; the VU scratch lanes are read as one vector.
+
+## b818 (2026-12-09)
+
+- Hero's room curtains (4/16 evening, field 7 room 2) lost every other triangle: the character-class back-face culling
+  (`p4_cull_char`, on with lighting since b777) also culled field geometry of that class, whose strips do not keep one
+  winding. New `p4_cull_char_field` (default 0): no character-class culling for atomics bound to a field pack group.
+  Confirmed by `p4_cull_char 0` on the PSP (b817): the curtain is whole. b818 itself still needs a device check
+  (curtain whole, characters' faces without spots). docs/visual_issues.md.
+
+## b817 (2026-12-09)
+
+`p4_rw_slim` completed and checked on the PSP (s817: b817, b812 windowed all-field pack, slim on, 3 windows each):
+
+| scene | b816 CPU ms (s816) | b817 CPU ms (s817) | notes |
+|---|---:|---:|---|
+| Heaven 28 2 | 30.81 | 35.32 | first window 15 s after the load (not settled); exercise window 35.71 |
+| f6 1 after 5 f6/f20 loads | 31.38 | 31.51 | |
+| f20 1 | 35.92 | 37.04 | ship b808: 36.79 |
+| Junes 9 4 | 31.60 | 31.75 | |
+| corridor 6 2 moving | 31.82 (b813, s814) | 31.86 | frame 35.65 against 36.63 |
+
+- Geometry first drawn by the fast replay goes slim too (the b816 wrapper plus `static_pack_fast_emit`); each pack
+  binding looks once (`StaticPackRef.slim_tried`), so a refused geometry is not hashed every frame.
+- `p4_slim_exercise N` (diagnostic): one restore every N frames by turns: `RpGeometryLock`, the body path, the whole
+  group, the body path with the lock flag held a frame. Each is checked by remaking the pack key from the restored
+  arrays. s817 Heaven: 3 turns, 3 checked, 0 bad; the group turn restored 42 geometries in 244 ms (worst 110 ms).
+  Restores are memory-stick reads on the drawing thread: a hitch each. Play made none (s816, s817).
+- Every report checks the table against the counters (slim entries a group = its pins, freed bytes, normals). s817:
+  516 slims, 467 destroyed through `RpGeometryDestroy`, 44 restored, 0 lost, 0 layout refusals, 0 check failures,
+  over 9 field loads. Restored arrays and the table now come from the heap, not the arena.
+- `p4_group_heap_kb N` (default 0): a group block the arena cannot give, even after freeing idle groups, comes from
+  the game heap while N KB stay free. Tested with every arena block above 9 KB refused (`p4_probe_bind_pose 6`, slow
+  on purpose): 6 blocks, 846 KB in the heap, freed with their scene, 0 heap shortages.
+- Memory, measured (memaudit, `p4_heapmap` now answered without a census build): in fields the game heap has 1.4 MB
+  free inside it plus 14.5 MB never claimed. Its largest block is 14-16 MB, and it holds 1.1 MB in 4 runs of 64 KB or
+  more plus 0.3 MB in smaller pieces, so slim's holes do not fragment it. The arena is the tight one: its
+  largest free block is 465-545 KB on field 6 and 20, with 0 refusals. The released RenderWare memory goes back to the
+  heap, which is not short; the arena never gets it. `p4_group_heap_kb` is the way to use it. The arena size stays 8 MB.
+- Vertex pool (3 MB, two halves of 64,000): the peak line now counts the top (flat copies, list spills) and keeps a
+  boot maximum. s817 fields: under 1,300 a frame standing, 19,896 the boot peak over the loads, 35,093 with the arena
+  refusing blocks. The b772 long route reached 59,898 in a battle (fx). Kept as it is.
+- p4static.rst (20.5 MB, 7,614 unique records): texture coordinates 52%, prelight 26%, indices 21%. Every field mesh
+  is a strip, so indices cannot be remade from the kept triangles. Every array is on the disc verbatim (indices as
+  32-bit), so a row could point into the container instead (~16 B a row).
+
+## b815-b816 (2026-12-09)
+
+All-field pack toward default (PSP s816, b816 on the b812 windowed all-field pack, standing, 3 windows each):
+
+| field | ship b808 (s810ab) | all-field b813 (s814) | all-field b816 (s816) |
+|---|---|---|---|
+| 6/1 | 50.4 / 31.7 | 50.6 / 32.7 | 50.2 / 31.4 |
+| Junes 9/4 | 34.6 / 30.7 | 34.5 / 32.6 | 33.9 / 31.6 |
+| 20/1 | 50.7 / 36.8 | 50.7 / 37.6 | 50.4 / 35.9 |
+| Heaven 28/2 | 34.9 / 31.5 | 34.9 / 32.1 | 34.1 / 30.8 |
+
+(frame / CPU ms; the ship column is another build and day.) 0 arena refusals in s816 (s814: 1 at the field 6 reload).
+
+- b815 `p4_world_fast` on by default. World direct now passes its pass keys to the fast replay (state and bits once
+  per pass), checks textures against the changed-raster ring, and leaves the material key to its own 1-in-32 recheck.
+  The replay queues with the deferred entries instead of flushing them first. Junes CPU over ship: +1.9 ms (b813)
+  -> +0.9 ms.
+- b815 `p4_group_chunk_kb 256`: a group bigger than this is read into blocks of about 256 KB (whole packets each)
+  instead of one contiguous block. s814 refused a 1.4 MB group at field 6 with 785 KB the largest free block. s816:
+  field 6 (1421 KB) in 6 blocks, field 20 (1667 KB) in 7, 0 refusals. Chunked groups skip the VRAM pool and the quarantine.
+- b816 `p4_rw_slim` (off by default, `port/rw_slim.h`): a geometry drawn from a world packet gives up RenderWare's
+  prelight colours, texture coordinates and mesh indices. The triangles move down and both blocks shrink in place.
+  Collision data (triangles, positions) and normals stay. The arrays come back exactly from `p4static.rst`, written
+  by `tools/psp_static_pack.py` with the pack and checked against the packet's key. That happens before a lock
+  (`RpGeometryLock` replaced), before any non-pack draw (atomic body, camera textures, shadows), and when a group
+  backing them is forced out. Releases skip such groups (pins). `RpGeometryDestroy` (`func_003c2a80`) forgets the
+  entry. s816: 37 geometries slim at field 6 (83 KB), 33 at field 20 (241 KB), 54 at Heaven (181 KB), 86 at Junes;
+  0 restores, 0 lost, 0 layout refusals, no crash across 5 field changes. The memory is game heap (not the arena),
+  where 3-4.6 MB stayed free. Offline check: 290 of 290 F009 records rebuild their keys.
+
+## b812-b813 (2026-12-09)
+
+World packets standing cost found with GE frame dumps (Junes, Heaven; packets against RenderWare lists in the same boot):
+
+- Not the UVs or texture state: both paths use s16 UVs with TexScale/Offset and REPEAT, 120 texture switches and ~274
+  TFLUSHes each; a texture-cache model gave the packets fewer misses.
+- Junes: the packets sent 10,666 PRIMs and 212k vertices where the RW lists sent 952 and 179k for the same triangles
+  (each 8-triangle run its own strip and PRIM). b812 packs a world mesh as one strip (RenderWare's own strip when it
+  still holds the same triangles) and keeps a box per 8 triangles as a window of it (2 shared vertices, even start);
+  the mesh list draws the strip in one PRIM and the run walker joins consecutive drawn windows (and list runs) into
+  one PRIM. All-field pack 156.4 -> 143.8 MB (world vertices 5.15M -> 4.42M); old packs still load.
+- Heaven: alpha-tested fog planes drew both alpha passes (+815k fragments) because `draw_vertex_alpha` refused the
+  packets' 4444/5650 vertices and so never used their known alpha bounds; RW lists (8888) took the one-pass rule.
+  b813 uses known bounds whatever the colour format.
+- The b811 fast replay also checks the render-state key now.
+- PSP, b813, all-field windowed pack, GE world time packets vs RW lists: Junes 15.1 vs 15.7 ms (b811: 20.6 vs 15.7),
+  Heaven 15.8 vs 16.9 ms (b812: 20.8); frame Junes 35.0 vs 34.4 ms, Heaven 34.8 vs 35.1 ms (b812 Heaven 50.7).
+  Pictures match the RW lists.
+
+## b811 (2026-12-09)
+
+- `p4_world_fast` (off by default, experiment): a world packet that crosses the guard band and whose last draw replayed
+  its kept copy with world-still lists is replayed straight from the field's direct path while the camera key, the
+  model matrix and the kept lists are unchanged. It skips `static_pack_try`'s group service, binding, material checks,
+  guard matrix, box verdict, still-key compare and state keys. No new memory: the same copies and lists, patched per
+  frame slot only where words differ. Any drop or store of a kept copy or still list re-checks every entry. PSP
+  (all-field pack, standing): Junes CPU 38.8 -> 37.1 ms, Heaven 34.5 -> 33.6..33.9 ms, corridor moving unchanged.
+  The frame stays at 50 ms: the GE is the limit (below).
+- Measured (s811): with the all-field pack the Junes world geometry costs the GE 20.6 ms against 15.7 ms for the same
+  atomics as RenderWare static lists (`p4_exp_no_world` in the same boot). The difference is in texturing: textures
+  off 14.2 vs 13.2 ms; a fixed mip level or point sampling leaves it at +5 ms.
+- The memory census site table (24 KB) moved from .bss to the heap with the block table; .bss had run into the PS2
+  data image at 0x759A00. 23 KB free now.
+
+## b808 (2026-12-08)
+
+- Filtered mip levels for indexed textures (`p4_mip_filter`, on by default, 0 = old point decimation). A level's texel
+  was the top-left texel of its block, so thin dark lines such as the hallway floor planks vanished past a few metres
+  and a strip of worse floor followed the camera at the level 0/1 boundary. Each texel is now the palette entry nearest
+  the 2x2 block's average colour, taken only from entries level 0 uses that have the block's alpha. A block with mixed
+  alpha keeps its corner texel, so cutouts are unchanged. Each level is built in place from the level above. No
+  allocation (b804 took 64 KB per raster and was reverted), same mip memory, nothing per frame; the global LOD bias is
+  unchanged. Load-time cost on the PSP (b808, hallway to classroom and back): 1.71 s of swizzle, 0.45 s with point
+  decimation (b806's search 2.4 s). The user checked the hallway floor on b807, which builds the same levels.
+
+## b803 (2026-12-08)
+
+- Issue #48 (b632: the "!" over social-link NPCs such as Yosuke and Kanji floated in empty space): the game places the
+  bubble once, at actor init, from the NPC's head bone. Since b278 an undrawn tick skipped writing the model's root
+  frame (`p4_skip_model_lite` bit 1), so an NPC whose ticks so far were all undrawn still had its root at the origin,
+  and the head came out in model space (about 182 units above the room origin). The undrawn tick now skips the root
+  frame and the attached models only when the frame already holds that matrix (`p4_root_lite`, port/rwsky.c). A model
+  that moved or was never placed is written as in retail. PSP (b802, classroom building 2F): the bubble is placed at
+  1865 185 20 over the NPC at 1864 2 21 and shows above Yosuke.
+
+## b722 (2026-12-05)
+
+- Issue #38, finding the consumer. Once a frame passes 3/4 of the display list, the rest of it is recorded: each draw's
+  key, geometry, texture name, vertices, triangles, meshes, materials, mesh draws, words (GE commands, data in the
+  list, blocks in the vertex pool), camera, RTT target, OT node and prepared-list paths. Refusals are kept with their
+  limit and reason. One report goes to the log (so to `p4crash.txt` too) and to `p4list.txt`: frame, tick, frameskip,
+  field, encounter, heap and pool. At most 4 reports a boot, fixed buffers, release builds too. Frames below 3/4 only
+  pay one compare a draw (the frame's 8 largest operations).
+- Batched capsule shadows, the late translucent pass and camera clears start their own entries (`shadow`, `late`).
+  In PPSSPP battles the capsule shadows are the largest consumer: 16-20 K words a frame, mostly vertex data, which b721
+  had booked as `3d`. Details: [docs/display_list.md](docs/display_list.md#the-detailed-report-b722-release-builds-too).
+
+## b721 (2026-12-05)
+
+- Issue #38 (b632: the battle menu flashed in Kanji's Sauna, then a crash): the frame display list ran 101 words past
+  its end and overwrote a model's frame pointer with a GE word. The crash was `p4r_003e99a0` under
+  `mdlSyncAtomicMatFx`, BadVAddr `3d0289f7`, a VIEWD command. The list is now bounded at every writer.
+  3D stops 16 K words before the end, so the 2D drawn after the scene always fits. World sectors are now checked (they
+  never were). `wd_flush` checks each entry. A `sceGuGetMemory` block past the 3D limit comes from the frame's vertex
+  pool, and the static world returns the unused end of its worst-case cut lists. The log splits the peak frame by
+  kind (3d, world, 2d, im3d, fx, env), and counts refusals, pool blocks and overruns. Why that frame needed 127 K words
+  is not found in PPSSPP (the same arena peaks at 31-47 K): the next device log names it. Details:
+  [docs/display_list.md](docs/display_list.md).
+- `p4_exp_list_cap` (profiling builds): the list limits as if the list were smaller, to run them in PPSSPP.
+- `tools/psp_run.py` copies a build file whenever its time differs, not only when it is newer: going back to an older
+  build for an A/B kept the newer `p4data.hwdbg.bin` (same size), and the older EBOOT then died at boot.
+
+## b636 (2026-12-04)
+
+- White and dark triangles on the tank battle's floor with `p4_light_char` (user's screenshot): the cull class of the
+  last atomic leaked into the Im3D, particle-tank and cloud draws after it, so with character culling on every other
+  triangle of the arena's fog was culled. Those draws now cull by no atomic class (`cull_atomic_flags` -1). Details:
+  [docs/lighting.md](docs/lighting.md#face-spots-b633-with-p4_light_char-fixed-in-b634).
+
+## b635 (2026-12-04)
+
+- Battles with `p4_light_char`: the party's TV glasses are MatFX env maps inside the skinned characters, which sent
+  every lit party member to CPU skinning (256 atomics, 466,944 vertices a 256-frame window in the tank battle).
+  `p4_matfx_env_ge_lit` (1, acts only with `p4_light_char`) keeps them on the GE: the env pass is drawn with the base
+  pass's lights, sharing the lit stream's s8 normals.
+- Found: since b398 a GE-skinned env batch whose original was freed for its weight groups drew no env pass at all
+  (the glasses' reflection missing in b632). `p4_matfx_env_grp` (-1: follows `p4_light_char`) draws it from the
+  groups.
+- Battle lights: light C present in many sets, taken by `p4_light_world`; none dropped. Details: [docs/lighting.md](docs/lighting.md#battles-b635-ppsspp).
+
+## b634 (2026-12-04)
+
+- Face spots with `p4_light_char` (grey and dark patches on Chie's and Yukiko's faces): the characters' skin is
+  double-sided by duplicated, flipped triangles, which needs RenderWare's back-face culling. `p4_cull_char` (-1: follows
+  `p4_light_char`, so off by default) culls the 0x77 class (textured, lit, no prelight) when RenderWare asks. Not the
+  GE skin path, weights or colour (checked by switching each at run time). The umbrella canopy now draws one side, as on
+  the PS2. Details: [docs/lighting.md](docs/lighting.md#face-spots-b633-with-p4_light_char-fixed-in-b634).
+- `p4_probe_light` 3 (4 resets): also the normals of every lit mesh and the vertices of face, eye, mouth and hair meshes.
+
+## b633 (2026-12-04)
+
+Character lighting and the umbrella (issues #4, #32). Details and evidence: [docs/lighting.md](docs/lighting.md).
+
+- The PS2's light equation for unprelit lit geometry reconstructed from a PCSX2 savestate and the GS dump of the same
+  moment: the characters' vertex colours (0x41, 0x3a, 0x35) to 0x80 follow from the field's light resource and ka = kd = 0.7
+  exactly.
+- `p4_light_char` (off): textured lit geometry without prelight (flags 0x77: characters, held props, the umbrella canopy) is
+  lit on the GE instead of drawn at full brightness; its MatFX env pass takes the lit colour.
+- `p4_light_world` (off): the lights of the world being rendered (RenderWare's curWorld), ambient and up to two
+  directional lights, so battles get light C and each pass its own set; b632 read lights A and B by their globals.
+- Issue #32: the canopy's alpha already matched the PS2; it looked opaque because it was unlit. With `p4_light_char` it is
+  grey and see-through in PPSSPP.
+- Measured on the PS2, not changed yet: prelight in lit pipelines is not doubled there; the light is clamped before the
+  material colour.
+- Diagnostic `p4_probe_light` (lights per change, lit geometry with materials and env coefficients); tools
+  `ps2_state_lights.py`, `gs_colours.py`; `psp_run.py` takes `P4_DIST` (run a build folder without touching
+  `build/psp_dist`).
+- .bss: `dma_sink` (16 KB) moved into the image's VU block.
+- Not yet measured on the PSP: both switches stay off until a device session.
+## b711-b718, branch perf-alpha-pack (2026-12-04)
+
+Root cause at its source, a GE execution-time instrument, stability checks. Details: [docs/sphere_repair.md](docs/sphere_repair.md),
+[docs/ge_prof.md](docs/ge_prof.md).
+
+- `p4_sphere_double` (off): the port's own `mdlDoubleAtomicEntryW` doubles a shared geometry's radius once instead of
+  once per model copy. PSP, event 164: 33.62 ms alone, the same as the repair; Heaven, Junes West Entrance and the tank
+  battle the same within a boot's noise. Recommended with `p4_sphere_repair 1` after the merge. Not the default yet:
+  the visual check covers three scenes.
+- `p4_sphere_repair 2` stays the default. Its rule also shrinks single-copy models with loose disc spheres: 801 of
+  28,033 one-target geometries; one is seen in the event (a 3-vertex geometry, `game x1`). Every repair now logs
+  whether the game doubled the geometry.
+- `p4_ge_prof` (off): the GE's own time per frame from a SIGNAL at the end of each released list. It includes every
+  CALLed list (static lists, world and clump direct, packs, skin, env). Mode 2 splits it by kind. PSP: the GE is busy
+  21.6-30.3 ms a frame in the four scenes, all of it while the CPU works: every scene is CPU-bound.
+- world_direct's sphere refresh only while the atomic still holds the learned geometry.
+- Memory pressure (`pressure.sh`): b711 crashed entering field 63 (main camera overwritten). b710, b712, b713 and b714
+  did not, and b714 showed the sphere table untouched by others: a layout-sensitive fault, not found. b715 keeps no table
+  while `p4_sphere_double` is 0.
+- Tools: `psp_probe_ab.py` accepts the new controls; `psp_stress.py --set`.
+- b718: PGO profile retrained (b716 training build). b711-b715 had lost it: the `prof_begin` hook left 728 functions
+  without counters, 1-1.8 ms slower than b710. b718 against b710 on the same path: Heaven -1.5 to -2.4 ms, Junes -1.0,
+  tank battle -1.1. `pressure.sh` passed.
+
+## b700-b710, branch perf-alpha-pack (2026-12-04)
+
+The Junes food court dialogue (event 164, 04/17) from 13-14 FPS to the 30 FPS cap. Details: [docs/sphere_repair.md](docs/sphere_repair.md).
+
+- **Cause:** the game's `mdlDoubleAtomicEntryW` doubles a shared geometry's bounding-sphere radius once per copy of a
+  model: 27 chairs ended with a radius of 7.7e9 (57.57 on the disc). Never inside the guard band, every copy went
+  through the CPU guard path and RenderWare's body, its static list refused each frame.
+- `p4_sphere_repair` 1 (b703-b705, on): an absurd radius (>= 1e6) becomes the farthest vertex from the centre; the
+  atomics' own copies are refreshed (interpolator flag 2). Event 73.5 -> 33.4-34.1 ms (CPU 73.4 -> 28.5), profiled cycles
+  27.7 M -> 10.3 M, i-cache misses 67.5 k -> 24.4 k, d-cache misses 73.5 k -> 32.9 k. Heaven, Junes West Entrance and the
+  tank battle unchanged (no repair fires there).
+- `p4_sphere_repair` 2 (b707; default from b710, measured on b709-b710): any radius beyond two doublings gets one copy's radius.
+- `p4_sphere_cull` (b706, off): unskinned atomics wholly off the screen by their true sphere are not drawn (the event
+  draws 317 of 812 3D draws off the screen).
+- Diagnostics: `p4_guard_trace_nv`, `sphere loose` census lines; `tools/psp_sphere_census.py`.
+
 ## b632 pre-release (2026-12-03)
 
 Everything since the b529 pre-release (b530-b632, sections below). Host validation: [docs/build_validation_b632.md](docs/build_validation_b632.md).

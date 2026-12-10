@@ -120,7 +120,7 @@ static int ib_same(const Geometry *g, int modulate, const V3 *normals)
 P4_HOT static int ib_take(const Geometry *g, const Matrix *model, const V3 *normals, int skinned)
 {
     /* b382: an atomic that culls its back faces (p4_cull_back, bind_depth) is drawn on its own, with its own state */
-    if (p4_cull_back && render_state[RS_CULLMODE] == 2 && (p4_cull_back < 3 || (g->flags & 0x2c) == 0x20))
+    if (p4_cull_back && render_state[RS_CULLMODE] == 2 && (p4_cull_back < 3 || cull_class((int)(g->flags & 0xffff))))
         return 0;
     if (!p4_inst_batch || skinned || (normals && !p4_ge_light) || shadow_shear_m || rtt_target || ib_failed || g->numVertices > p4_inst_batch_vertices ||
         g->numVertices > IB_VERTS || g->numMorphTargets != 1 || !g->mesh->numMeshes || g->mesh->numMeshes > IB_MESHES)
@@ -320,19 +320,22 @@ static unsigned fp_release_all(void)
 static unsigned fp_lit(unsigned vertex, unsigned c, const Material *mat, const SceneLight *light, const V3 *n, const Matrix *model)
 {
     V3 w = rotate(n, model);
-    float len = sqrtf(w.x * w.x + w.y * w.y + w.z * w.z), dot = 0;
-    const V3 *d = &light->direction;
-    float dl = sqrtf(d->x * d->x + d->y * d->y + d->z * d->z);
-    if (len > 0 && dl > 0)
-        dot = -(w.x * d->x + w.y * d->y + w.z * d->z) / (len * dl);
-    if (!(dot > 0))
-        dot = 0;
-    const float *ambient = &light->ambient.x, *directional = &light->diffuse.x;
+    float len = sqrtf(w.x * w.x + w.y * w.y + w.z * w.z), dot[SCENE_DIRS] = { 0 };
+    for (int i = 0; i < SCENE_DIRS; i++) { /* b633: every directional light, as bind_ge_light */
+        const V3 *d = scene_dir(light, i);
+        float dl = sqrtf(d->x * d->x + d->y * d->y + d->z * d->z);
+        if (len > 0 && dl > 0)
+            dot[i] = -(w.x * d->x + w.y * d->y + w.z * d->z) / (len * dl);
+        if (!(dot[i] > 0))
+            dot[i] = 0;
+    }
+    const float *ambient = &light->ambient.x;
     unsigned out = 0;
     for (int k = 0; k < 3; k++) {
         float mc = c >> (k * 8) & 255, vc = vertex >> (k * 8) & 255;
-        float v = (float)byte_colour(mc * mat->ambient * ambient[k] + 0.5f) + mc * vc / 255.0f +
-                  (float)byte_colour(mc * mat->diffuse * directional[k] + 0.5f) * dot;
+        float v = (float)byte_colour(mc * mat->ambient * ambient[k] + 0.5f) + mc * vc / 255.0f;
+        for (int i = 0; i < SCENE_DIRS; i++)
+            v += (float)byte_colour(mc * mat->diffuse * (&scene_dir_colour(light, i)->x)[k] + 0.5f) * dot[i];
         out |= (unsigned)(v >= 255 ? 255 : v + 0.5f) << (k * 8);
     }
     unsigned a = ((vertex >> 24) * (c >> 24) + 127) / 255;

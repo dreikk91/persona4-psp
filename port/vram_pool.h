@@ -98,13 +98,13 @@ static void vram_pool_check(void)
             sg[i].vram_full = 0;
     int want = p4_vram_pool != 0, zero = p4_vram_pool == 2, work = want != vp_used || (want && zero != vp_zeroed);
     for (int i = 0; want && i < SG_SLOTS && !work; i++)
-        work |= sg[i].block && !sg[i].vlive && !sg[i].vram_bad && !sg[i].vram_full && !sg[i].loading;
+        work |= sg[i].block && !sg[i].vlive && !sg[i].vram_bad && !sg[i].vram_full && !sg[i].loading && !sg[i].chunk;
     if (!work)
         return;
     while ((int)(ge_queued - ge_finished) > 0) /* every queued list done: no list reads a template being rewritten */
         sceKernelDelayThread(100);
     for (int i = 0; i < SG_SLOTS; i++) {
-        if (!sg[i].block || sg[i].loading)
+        if (!sg[i].block || sg[i].loading || sg[i].chunk) /* b815: a chunked group is not one copy */
             continue;
         if (want && !sg[i].vlive && !sg[i].vram_bad && !sg[i].vram_full) {
             if (!sg[i].vram) {

@@ -105,10 +105,12 @@ static __inline__ void p4_vopmsub(P4Reg *d, const P4Reg *s, const P4Reg *t)
     d->f[2] = p4_vu_finite(z);
 }
 
-/* A VU divide by zero gives the largest float, never a NaN or a trap. */
+/* A VU divide by zero gives the largest float signed sign(a) ^ sign(b), never a NaN or a trap. */
 static __inline__ float p4_divide(float a, float b)
 {
-    return b != 0.0f ? a / b : 3.4028235e38f;
+    if (b != 0.0f)
+        return a / b;
+    return !__builtin_signbit(a) != !__builtin_signbit(b) ? -3.4028235e38f : 3.4028235e38f;
 }
 
 static __inline__ void p4_vdiv(float a, float b) { p4vu.q = p4_divide(a, b); }

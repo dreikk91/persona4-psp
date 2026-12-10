@@ -13,12 +13,30 @@
       units nearer.
    An env map with its own frame, a changed geometry or keys that keep changing take the CPU pass as before. */
 int p4_env_list = 3, p4_env_bias = 4;
+/* b775 p4_env_lit_list 1: a lit env pass (p4_light_char, env_light set; b774 counters: ~1,400 vertices a frame coloured on
+   the CPU every frame because el_try refused it) takes the list too. Its colour is the CPU path's lit colour (shade_fast
+   of the scene light, modulated by the material colour, times the coefficient), computed once at the record and kept
+   in the vertices: the light and the model's rotation are part of the key (b720: light keys never missed), the camera
+   stays a GE input (environment-map coordinates by lights 2 and 3 as the unlit list). Same words, same picture as the
+   CPU pass; no GE lighting, so no question about normals after the view window's scale. 0: as b774 (lit = CPU pass).
+   b778 2: the lit pass lit by the GE, as the base pass (bind_ge_light): the port's scene light is ambient + two
+   directionals (SCENE_DIRS) on GE lights 0 and 1, so lights 2 and 3 stay free for the coordinates. The list keeps only
+   material terms (AMC = colour x ka, DMC = colour x kd, FIX = the coefficient, no colour material); the scene's words
+   (global ambient, lights 0/1 direction and colour) go before each CALL, so neither the light nor the model's rotation
+   is in the key: a moving tank keeps its list. WORLD = model x the view's rigid part, VIEW = the view window's scale, so
+   the GE lights in an orthonormal space (exactly the base pass's N.L); the coordinates are then made from the normal
+   without the view window's scale (the CPU pass normalizes after it): a small difference in where the reflection
+   samples, not in its brightness. A light colour or a material term over 1 takes the CPU pass (the GE would clamp the
+   two factors apart). b781: 2 by default (PSP s781/s782: tank battle CPU -5.1 ms, Heaven/entrance moving and battle 512
+   neutral, shots match; 0 stays the CPU reference). */
+int p4_env_lit_list = 2;
+static unsigned el_lit_hits, el_lit_records;
 enum { EL_SLOTS = 256, EL_BUDGET = 512 * 1024, EL_WORDS = 1024 };
 typedef struct {
     const Geometry *g;
     const void *verts, *normals, *prelit, *header, *camera;
     unsigned materials, key, mask, stamp, built, retry, churn, bytes;
-    int count, words, draws;
+    int count, words, draws, mode; /* mode b778: 0 unlit, 1 lit colour baked (p4_env_lit_list 1), 2 GE-lit (2) */
     unsigned *list;
     void *data;
     StaticList k; /* its rasters, as WorldKeep */
@@ -59,8 +77,9 @@ P4_HOT static unsigned el_materials(const Geometry *g)
             continue;
         if (*(void *const *)e)
             return 0; /* its own frame */
-        unsigned w[6] = { (unsigned)mesh->indices, mesh->numIndices, mesh->material->colour, (unsigned)**(void ***)(e + 4), 0, (unsigned)mesh->material->texture };
+        unsigned w[8] = { (unsigned)mesh->indices, mesh->numIndices, mesh->material->colour, (unsigned)**(void ***)(e + 4), 0, (unsigned)mesh->material->texture };
         memcpy(&w[4], e + 8, 4);
+        memcpy(&w[6], &mesh->material->ambient, 4), memcpy(&w[7], &mesh->material->diffuse, 4); /* b778: the GE-lit list's AMC, DMC */
         h = hash_words(h ^ i, w, sizeof w);
     }
     return h | 1;
@@ -83,15 +102,112 @@ static int el_solid(const Geometry *g, const Mesh *mesh)
 /* what else the recorded words hold */
 P4_HOT static unsigned el_state(void)
 {
-    return sl_state_key() ^ sl_bits() ^ (unsigned)p4_env_bias * 0x9e3779b1u ^ (unsigned)(cull_atomic_flags >= 0 && (cull_atomic_flags & 0x2c) == 0x20);
+    return sl_state_key() ^ sl_bits() ^ (unsigned)p4_env_bias * 0x9e3779b1u ^ (unsigned)cull_class(cull_atomic_flags);
 }
-static void el_matrices(const Matrix *model)
+/* b775: what a lit pass's baked colour depends on beyond el_state: the scene light and the model's rotation (shade_setup
+   turns the light into model space; directional lights only, so the translation does not count) */
+P4_HOT static unsigned el_light_key(const SceneLight *light, const Matrix *model)
+{
+    unsigned h = hash_words(0x6c697431u, light, sizeof *light);
+    if (model) {
+        h = hash_words(h, &model->right, sizeof model->right);
+        h = hash_words(h, &model->up, sizeof model->up);
+        h = hash_words(h, &model->at, sizeof model->at);
+    }
+    return h | 1;
+}
+/* b778: the GE lights this pass (p4_env_lit_list 2) */
+static inline int el_ge(void) { return env_light && p4_env_lit_list == 2; }
+/* b778: the scene light of a GE-lit CALL: the atomic's, or (world_direct.h, outside the atomic's render) the scene's,
+   once a frame */
+static const SceneLight *el_lights_now(void)
+{
+    static SceneLight l;
+    static unsigned stamp;
+    if (env_light)
+        return env_light;
+    if (stamp != cache_frame + 1)
+        l = scene_lights(), stamp = cache_frame + 1;
+    return &l;
+}
+/* b778: the camera's view split into its rigid part and the view window's scale (one factor per output axis): rigid x
+   scale = view, and the rigid part's rotation is orthonormal */
+static void el_view_split(Matrix *rigid, float scale[3])
+{
+    const Matrix *v = (const Matrix *)((const char *)current_camera + CAMERA_VIEW);
+    const V3 *in[4] = { &v->right, &v->up, &v->at, &v->pos };
+    V3 *out[4] = { &rigid->right, &rigid->up, &rigid->at, &rigid->pos };
+    for (int a = 0; a < 3; a++) {
+        const float *c0 = &in[0]->x, *c1 = &in[1]->x, *c2 = &in[2]->x;
+        float l = sqrtf(c0[a] * c0[a] + c1[a] * c1[a] + c2[a] * c2[a]);
+        scale[a] = l > 0 ? l : 1;
+    }
+    for (int r = 0; r < 4; r++) {
+        out[r]->x = in[r]->x / scale[0], out[r]->y = in[r]->y / scale[1], out[r]->z = in[r]->z / scale[2];
+    }
+}
+static void el_matrices(const Matrix *model, int ge)
 {
     const Matrix identity = { .right = { 1, 0, 0 }, .up = { 0, 1, 0 }, .at = { 0, 0, 1 } };
     Matrix world;
+    if (ge) { /* b778: lit in the rigid view space, the scale last */
+        Matrix rigid, view = identity;
+        float scale[3];
+        el_view_split(&rigid, scale);
+        view.right.x = scale[0], view.up.y = scale[1], view.at.z = scale[2];
+        multiply(&world, model, &rigid);
+        set_matrix(GU_VIEW, &view);
+        set_matrix(GU_MODEL, &world);
+        return;
+    }
     multiply(&world, model, (const Matrix *)((const char *)current_camera + CAMERA_VIEW));
     set_matrix(GU_VIEW, &identity);
     set_matrix(GU_MODEL, &world);
+}
+/* b778: 1: env_light's colours fit the GE's light words (no factor over 1) */
+static int el_ge_light_ok(const SceneLight *l)
+{
+    const float *f = &l->ambient.x;
+    for (int i = 0; i < 3; i++)
+        if (!(f[i] <= 1.0f))
+            return 0;
+    const float *d0 = &l->diffuse.x, *d1 = &l->diffuse2.x;
+    for (int i = 0; i < 3; i++)
+        if (!(d0[i] <= 1.0f) || !(d1[i] <= 1.0f))
+            return 0;
+    return 1;
+}
+/* b778: the scene's words of the GE-lit pass, before its CALL (and its recording): global ambient, lights 0 and 1 as
+   bind_ge_light sets them, the directions turned into the rigid view space. Outside the list: they change with the
+   light and the camera, the list does not. */
+static void el_ge_lights(const SceneLight *l)
+{
+    Matrix rigid;
+    float scale[3];
+    el_view_split(&rigid, scale);
+    unsigned alc = 0;
+    for (int k = 0; k < 3; k++)
+        alc |= byte_colour((&l->ambient.x)[k] * 255.0f + 0.5f) << (k * 8);
+    ge_word(0x5C, alc), ge_word(0x5D, 0xff);
+    for (int i = 0; i < SCENE_DIRS; i++) {
+        const V3 *d = scene_dir(l, i);
+        const float *col = &scene_dir_colour(l, i)->x;
+        unsigned c = 0;
+        for (int k = 0; k < 3; k++)
+            c |= byte_colour(col[k] * 255.0f + 0.5f) << (k * 8);
+        if (c && (d->x || d->y || d->z)) {
+            V3 r = { d->x * rigid.right.x + d->y * rigid.up.x + d->z * rigid.at.x,
+                     d->x * rigid.right.y + d->y * rigid.up.y + d->z * rigid.at.y,
+                     d->x * rigid.right.z + d->y * rigid.up.z + d->z * rigid.at.z };
+            union { float f; unsigned u; } x = { -r.x }, y = { -r.y }, z = { -r.z };
+            ge_word(0x63 + 3 * i, x.u >> 8), ge_word(0x64 + 3 * i, y.u >> 8), ge_word(0x65 + 3 * i, z.u >> 8);
+            ge_word(0x5F + i, (GU_DIRECTIONAL << 8 & 0x300) | 0);
+            ge_word(0x90 + 3 * i, c), ge_word(0x8F + 3 * i, 0);
+            st_enable(GU_LIGHT0 + i, 1);
+        } else
+            st_enable(GU_LIGHT0 + i, 0);
+    }
+    gs.light_known = 0; /* bind_ge_light's words are not what the GE holds now */
 }
 static __attribute__((noinline, cold)) int el_record(EnvList *e, const Geometry *g, const V3 *normals, const Matrix *model, unsigned materials, unsigned key)
 {
@@ -101,11 +217,14 @@ static __attribute__((noinline, cold)) int el_record(EnvList *e, const Geometry 
     for (unsigned i = 0; i < g->mesh->numMeshes; i++)
     {
         const unsigned char *f = matfx_env_entry(first[i].material);
-        if (f && first[i].numIndices > 0 && *(const float *)(f + 8) > 0)
+        if (f && first[i].numIndices > 0 && *(const float *)(f + 8) > 0) {
             total += first[i].numIndices;
+            if (el_ge() && !(first[i].material->ambient <= 1.0f && first[i].material->diffuse <= 1.0f))
+                return 0; /* b778: a material term over 1: the CPU pass */
+        }
     }
     unsigned bytes = total * sizeof(EnvVertex);
-    if (!total || total > 65535 || el_bytes + bytes > EL_BUDGET || !list_room())
+    if (!total || total > 65535 || el_bytes + bytes > EL_BUDGET || !list_room(LK_ENV))
         return 0;
     EnvVertex *data = memalign(16, bytes), *v = data;
     if (!data)
@@ -113,9 +232,12 @@ static __attribute__((noinline, cold)) int el_record(EnvList *e, const Geometry 
     begin_frame();
     gu_mesh_begin();
     set_camera();
-    el_matrices(model);
+    int ge_lit = el_ge();
+    el_matrices(model, ge_lit);
     sl_forget();
     replay.valid = 0;
+    if (ge_lit) /* b778 */
+        el_ge_lights(env_light);
     const unsigned *from = gu_list->current;
     sl_recording = 1, sl_ntex = 0;
     gu_object_stack_depth++;
@@ -123,7 +245,11 @@ static __attribute__((noinline, cold)) int el_record(EnvList *e, const Geometry 
     st_enable(GU_CLIP_PLANES, 1);
     bind_texscale(0);
     bind_fog();
-    st_enable(GU_LIGHTING, 0);
+    st_enable(GU_LIGHTING, ge_lit);
+    if (ge_lit) { /* b778: lights 2 and 3 only make coordinates; the material terms come per mesh, none from the vertex */
+        st_enable(GU_LIGHT2, 0), st_enable(GU_LIGHT3, 0);
+        ge_word(0x53, 0), ge_word(0x54, 0), ge_word(0x57, 0);
+    }
     st_enable(GU_BLEND, 1);
     st_enable(GU_ALPHA_TEST, 0);
     st_enable(GU_DEPTH_TEST, 1);
@@ -149,11 +275,32 @@ static __attribute__((noinline, cold)) int el_record(EnvList *e, const Geometry 
         st_depth_mask(solid ? GU_TRUE : GU_FALSE);             /* GU_TRUE: no depth write */
         ge_word(0x47, solid ? z.u >> 8 : z0.u >> 8);           /* viewport z centre */
         EnvVertex *start = v;
+        ShadeSetup lk;
+        if (ge_lit) { /* b778: AMC = colour x ka, DMC = colour x kd; the coefficient as the blend's FIX */
+            unsigned amc = 0, dmc = 0, fix = byte_colour(coef * 255.0f + 0.5f);
+            for (int k = 0; k < 3; k++) {
+                float mc = material_colour >> (k * 8) & 255;
+                amc |= byte_colour(mc * mesh->material->ambient + 0.5f) << (k * 8);
+                dmc |= byte_colour(mc * mesh->material->diffuse + 0.5f) << (k * 8);
+            }
+            ge_word(0x55, amc), ge_word(0x58, 0xff), ge_word(0x56, dmc);
+            sceGuBlendFunc(GU_ADD, GU_FIX, GU_FIX, fix | fix << 8 | fix << 16, 0xffffff);
+            gs.blend_known = 0;
+        } else if (env_light) /* b775: the lit colour of matfx_env_pass (b756 lit_fast loop), once */
+            shade_setup(&lk, model, mesh->material, env_light);
         for (int k = 0; k < mesh->numIndices; k++, v++) {
             int j = mesh->indices[k];
             const V3 *n = &normals[j], *p = &positions[j];
             float l = sqrtf(n->x * n->x + n->y * n->y + n->z * n->z), q = l > 0 ? 32767.0f / l : 0;
-            v->colour = matfx_env_colour(g->preLit ? g->preLit[j] : 0, g->preLit != 0, material_colour, coef);
+            if (ge_lit)
+                v->colour = 0xffffffff; /* b778: unused (no colour material); the GE lights it */
+            else if (env_light) {
+                unsigned base = modulate_colour(shade_fast(0xff000000, n, &lk), material_colour), c = 0xff000000;
+                for (int s = 0; s < 24; s += 8)
+                    c |= (unsigned)((base >> s & 0xff) * coef + 0.5f) << s;
+                v->colour = c;
+            } else
+                v->colour = matfx_env_colour(g->preLit ? g->preLit[j] : 0, g->preLit != 0, material_colour, coef);
             v->nx = (short)lrintf(n->x * q), v->ny = (short)lrintf(n->y * q), v->nz = (short)lrintf(n->z * q), v->pad = 0;
             v->x = p->x, v->y = p->y, v->z = p->z;
         }
@@ -190,9 +337,11 @@ static __attribute__((noinline, cold)) int el_record(EnvList *e, const Geometry 
     e->list = list, e->data = data, e->words = n, e->draws = draws, e->bytes = bytes + (n + 1) * 4;
     e->g = g, e->verts = positions, e->normals = normals, e->prelit = g->preLit, e->header = g->mesh, e->camera = current_camera;
     e->materials = materials, e->key = key, e->mask = pixel_mask, e->count = g->numVertices, e->built = e->stamp = cache_frame;
+    e->mode = ge_lit ? 2 : env_light != 0;
     e->k.texgen = texture_generation;
     sl_tex_keep(&e->k);
     el_bytes += e->bytes, el_records++;
+    el_lit_records += env_light != 0;
     sl_forget();
     return 1;
 }
@@ -202,7 +351,9 @@ P4_HOT static void el_call(const EnvList *e, const Matrix *model)
     begin_frame();
     gu_mesh_begin();
     set_camera();
-    el_matrices(model);
+    el_matrices(model, e->mode == 2);
+    if (e->mode == 2) /* b778 */
+        el_ge_lights(el_lights_now());
     unsigned *l = gu_list->current;
     l[0] = 0x10u << 24 | ((unsigned)e->list >> 8 & 0xf0000); /* BASE */
     l[1] = 0x0Au << 24 | ((unsigned)e->list & 0xffffff);      /* CALL */
@@ -214,15 +365,29 @@ P4_HOT static void el_call(const EnvList *e, const Matrix *model)
     draws_since_stall += e->draws;
     el_hits++;
 }
+/* b778 world_direct.h: 0 when a learned entry's list no longer fits the lit mode (p4_env_lit_list changed, or the
+   scene light grew past the GE's words): the entry goes back to the body, whose el_try records again */
+static int el_mode_ok(const EnvList *e)
+{
+    if (!e->mode)
+        return 1;
+    if (e->mode != (p4_env_lit_list == 2 ? 2 : p4_env_lit_list ? 1 : -1))
+        return 0;
+    return e->mode != 2 || el_ge_light_ok(el_lights_now());
+}
 /* 1: drawn. locked: the geometry's lock flags before its base draw (that draw clears them). */
 P4_HOT static int el_try(const Geometry *g, const V3 *normals, const Matrix *model, int locked)
 {
-    if (!(p4_env_list & 2) || !normals || !model || rtt_target || p4_probe_3d || p4_draw_batch <= 1 || !p4_state_cache || p4_decal_bias ||
+    if (!(p4_env_list & 2) || !normals || !model || (env_light && !p4_env_lit_list) || rtt_target || p4_probe_3d || p4_draw_batch <= 1 || !p4_state_cache || p4_decal_bias ||
         p4_exp_scissor == 1 || g->numMorphTargets != 1 || (!el_table && !(el_table = calloc(EL_SLOTS, sizeof *el_table)))) {
         el_refused[0]++;
         return 0;
     }
-    unsigned materials = el_materials(g), key = el_state(), h = ((unsigned)g >> 4) * 2654435761u >> 25;
+    if (el_ge() && !el_ge_light_ok(env_light)) { /* b778: the CPU pass */
+        el_refused[0]++;
+        return 0;
+    }
+    unsigned materials = el_materials(g), key = el_state() ^ (el_ge() ? 0x47454c31u : env_light ? el_light_key(env_light, model) : 0), h = ((unsigned)g >> 4) * 2654435761u >> 25;
     if (!materials) {
         el_refused[1]++;
         return 0;
@@ -257,9 +422,10 @@ P4_HOT static int el_try(const Geometry *g, const V3 *normals, const Matrix *mod
         }
         return 1;
     }
-    if (!list_room()) /* the callers looked before the base draw; its words count too */
+    if (!list_room(LK_ENV)) /* the callers looked before the base draw; its words count too */
         return 1;
     el_call(e, model);
+    el_lit_hits += env_light != 0;
     el_seen = e;
     if (draws_since_stall >= (unsigned)p4_draw_batch && !gu_object_stack_depth)
         stall_flush();
@@ -270,8 +436,10 @@ static void el_report(void)
     if (!p4_env_list && !el_bytes)
         return;
     el_release(0);
-    p4_log("env list %d per window: base lists %u, env hits %u records %u, %u KB; recorded meshes writing depth %u, not %u; refused state %u frame %u wait %u words %u slot %u memory %u\n", p4_env_list,
-           el_base, el_hits, el_records, el_bytes >> 10, el_solid_n[0], el_solid_n[1], el_refused[0], el_refused[1], el_refused[2], el_refused[3], el_refused[4], el_refused[5]);
+    p4_log("env list %d per window: base lists %u, env hits %u records %u, %u KB; recorded meshes writing depth %u, not %u; refused state %u frame %u wait %u words %u slot %u memory %u; lit list %d hits %u records %u\n", p4_env_list,
+           el_base, el_hits, el_records, el_bytes >> 10, el_solid_n[0], el_solid_n[1], el_refused[0], el_refused[1], el_refused[2], el_refused[3], el_refused[4], el_refused[5],
+           p4_env_lit_list, el_lit_hits, el_lit_records);
+    el_lit_hits = el_lit_records = 0;
     el_base = el_hits = el_records = el_solid_n[0] = el_solid_n[1] = 0;
     memset(el_refused, 0, sizeof el_refused);
 }

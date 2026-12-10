@@ -25,21 +25,43 @@ int p4_col_cull_check = 0;
    (sphere and line queries, also with a grid built that moment): the party rose into the air and walked out of the
    map. The box skip (whole atomics a query cannot reach) stays: its check showed 0 diffs. 1: the subset again. */
 int p4_col_grid = 0;
+/* b730, the root cause of the b539 miss: RW keeps an RpCollision tree (the geometry's collision plugin, offset at
+   retail 0x7646BC) for some geometries. With a tree, RW (00393900 sphere, 00392bf0 line) walks the tree's leaves, and a
+   leaf names a range of triangle numbers of the ORIGINAL array (through the tree's optional index table): the subset
+   swapped into g->triangles is then read at those numbers - other triangles, or past its end. Only a geometry without
+   a tree is walked over g->triangles 0..n-1 (00392a50, 00392650), where the subset is RW's own walk minus triangles
+   it cannot report. p4_col_grid 2: the subset only for geometries without a tree; 1: for all (b467-b540, wrong). */
+#define COL_TREE(g) (*(void *const *)((const char *)(g) + R32(0x007646BC)))
+/* b732 p4_col_plane 1: the subset also leaves out a triangle whose plane the query cannot reach (default 1 with grid 2
+   off by default; only matters when p4_col_grid is on). */
+int p4_col_plane = 1;
+static unsigned col_plane_out, col_grid_bytes, col_nonuniform;
+/* b732 p4_col_uniform 1: an atomic whose matrix scales unevenly or shears goes to RW whole (no box skip, no subset) */
+int p4_col_uniform = 1;
+static unsigned col_pass_tree, col_pass_flat, col_flat_tris, col_tree_tris, col_line_pass, col_grid_built;
 static unsigned col_skipped, col_passed, col_built, col_diffs;
 static unsigned col_other[7], col_rw_calls, col_subset_calls, col_subset_tris, col_full_tris, col_sub_diffs;
 
-enum { COL_GRID_MIN = 96, COL_GRID = 16, COL_SUB_MAX = 2048 };
+enum { COL_GRID = 16, COL_SUB_MAX = 2048 };
+/* b733 p4_col_grid_min: the smallest geometry (triangles) that gets a grid (was COL_GRID_MIN 96); poke lower to test small pieces */
+int p4_col_grid_min = 96;
+#define COL_GRID_MIN p4_col_grid_min
 typedef struct ColGrid {
     float x0, z0, inv;     /* cell = (x - x0) * inv */
     unsigned short *start; /* COL_GRID * COL_GRID + 1 offsets into idx */
     unsigned short *idx;   /* triangle numbers per cell, ascending */
     float (*box)[6];       /* each triangle's world box */
+    unsigned bytes;        /* b732: heap held, for the report */
+    float (*plane)[4];     /* b732: each triangle's world plane (unit normal, distance); normal 0 = degenerate, no plane test */
 } ColGrid;
 typedef struct {
     const void *atomic, *g, *verts, *tris;
     unsigned m[12];
     float lo[3], hi[3];
     ColGrid *grid;
+    int uniform;    /* b732: rows of equal length and at right angles: RW's model-space sphere is the world sphere */
+    unsigned fp;    /* b734: geometry content fingerprint (counts, first and last vertex, first and last triangle) */
+    int grid_tried; /* b731: the grid is built at the first query that passes the box, once per box */
 } ColBox;
 enum { COL_BOXES = 1024 };
 static ColBox *col_box;
@@ -63,7 +85,7 @@ static void *col_trace_cb(void *intersection, void *triangle, float distance, vo
 static void col_grid_free(ColGrid *gr)
 {
     if (gr)
-        free(gr->start), free(gr->idx), free(gr->box), free(gr);
+        col_grid_bytes -= gr->bytes, free(gr->start), free(gr->idx), free(gr->box), free(gr->plane), free(gr);
 }
 
 static int col_cell(float x, float x0, float inv)
@@ -86,22 +108,39 @@ static ColGrid *col_grid_build(const Geometry *g, const Matrix *m, const ColBox 
     float sx = b->hi[0] - b->lo[0], sz = b->hi[2] - b->lo[2], size = sx > sz ? sx : sz;
     gr->x0 = b->lo[0], gr->z0 = b->lo[2], gr->inv = size > 0 ? COL_GRID / size * 0.9999f : 0;
     gr->box = malloc(nt * sizeof *gr->box);
+    gr->plane = malloc(nt * sizeof *gr->plane);
     gr->start = calloc(COL_GRID * COL_GRID + 1, sizeof *gr->start);
     unsigned short *fill = malloc(COL_GRID * COL_GRID * sizeof *fill);
-    if (!gr->box || !gr->start || !fill) {
+    if (!gr->box || !gr->plane || !gr->start || !fill) {
         free(fill), col_grid_free(gr);
         return 0;
     }
     unsigned total = 0;
     for (int t = 0; t < nt; t++) {
-        float *bx = gr->box[t];
+        float *bx = gr->box[t], wv[3][3];
         bx[0] = bx[1] = bx[2] = 1e30f, bx[3] = bx[4] = bx[5] = -1e30f;
         for (int k = 0; k < 3; k++) {
             const V3 *p = &v[tri[t * 4 + k]];
             for (int a = 0; a < 3; a++) {
                 float w = p->x * (&m->right.x)[a] + p->y * (&m->up.x)[a] + p->z * (&m->at.x)[a] + (&m->pos.x)[a];
+                wv[k][a] = w;
                 if (w < bx[a]) bx[a] = w;
                 if (w > bx[a + 3]) bx[a + 3] = w;
+            }
+        }
+        { /* b732: the plane, for a rejection by distance before the nearest-point test (reVC's cached triangle planes) */
+            float e1[3], e2[3], n[3];
+            for (int a = 0; a < 3; a++)
+                e1[a] = wv[1][a] - wv[0][a], e2[a] = wv[2][a] - wv[0][a];
+            n[0] = e1[1] * e2[2] - e1[2] * e2[1], n[1] = e1[2] * e2[0] - e1[0] * e2[2], n[2] = e1[0] * e2[1] - e1[1] * e2[0];
+            float len = sqrtf(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+            float *pl = gr->plane[t];
+            if (len > 1e-6f) {
+                for (int a = 0; a < 3; a++)
+                    pl[a] = n[a] / len;
+                pl[3] = pl[0] * wv[0][0] + pl[1] * wv[0][1] + pl[2] * wv[0][2];
+            } else {
+                pl[0] = pl[1] = pl[2] = pl[3] = 0;
             }
         }
         for (int a = 0; a < 3; a++) { /* rounding margin */
@@ -134,6 +173,8 @@ static ColGrid *col_grid_build(const Geometry *g, const Matrix *m, const ColBox 
                 gr->idx[fill[r * COL_GRID + c]++] = t;
     }
     free(fill);
+    gr->bytes = sizeof *gr + nt * (sizeof *gr->box + sizeof *gr->plane) + (COL_GRID * COL_GRID + 1) * sizeof *gr->start + total * sizeof *gr->idx;
+    col_grid_bytes += gr->bytes;
     return gr;
 }
 
@@ -252,6 +293,24 @@ static int col_subset(const ColBox *b, Geometry *g, void *atomic, void *intersec
                 const float *bx = gr->box[t];
                 if (qhi[0] < bx[0] || qlo[0] > bx[3] || qhi[1] < bx[1] || qlo[1] > bx[4] || qhi[2] < bx[2] || qlo[2] > bx[5])
                     continue;
+                if (p4_col_plane) { /* b732: the sphere's centre (or both ends of the segment) farther than r from the plane */
+                    const float *pl = gr->plane[t];
+                    if (pl[0] != 0 || pl[1] != 0 || pl[2] != 0) {
+                        float tol = r + (fabsf(pl[3]) + 1.0f) * 0.0001f;
+                        float da = pl[0] * s[0] + pl[1] * s[1] + pl[2] * s[2] - pl[3];
+                        if (!line ? fabsf(da) > tol : 0) {
+                            col_plane_out++;
+                            continue;
+                        }
+                        if (line) {
+                            float db = pl[0] * s[3] + pl[1] * s[4] + pl[2] * s[5] - pl[3];
+                            if ((da > tol && db > tol) || (da < -tol && db < -tol)) {
+                                col_plane_out++;
+                                continue;
+                            }
+                        }
+                    }
+                }
                 if (line ? !col_seg_box(s, s + 3, bx, bx + 3) : col_tri_far(b, g, t, s, r))
                     continue;
                 if (n == COL_SUB_MAX) { /* too many: clear the marks, RW takes the whole geometry */
@@ -288,6 +347,30 @@ static int col_subset(const ColBox *b, Geometry *g, void *atomic, void *intersec
     return 1;
 }
 
+/* b734: a geometry freed with its field and another allocated at the same addresses (atomic, geometry, vertices,
+   triangles) with the same matrix would keep the old box and grid: the content is checked too, and a scene change
+   drops every box (p4_col_flush from scene_menu.c's observe) */
+static unsigned col_fp(const Geometry *g)
+{
+    const unsigned *v = (const unsigned *)g->morphTarget->verts, *t = (const unsigned *)g->triangles;
+    unsigned nv = g->numVertices * 3, nt = g->numTriangles * 2, h = g->numTriangles * 2654435761u ^ g->numVertices;
+    h = (h ^ v[0]) * 16777619u, h = (h ^ v[1]) * 16777619u, h = (h ^ v[2]) * 16777619u;
+    h = (h ^ v[nv - 3]) * 16777619u, h = (h ^ v[nv - 2]) * 16777619u, h = (h ^ v[nv - 1]) * 16777619u;
+    if (t && nt)
+        h = (h ^ t[0]) * 16777619u, h = (h ^ t[1]) * 16777619u, h = (h ^ t[nt - 2]) * 16777619u, h = (h ^ t[nt - 1]) * 16777619u;
+    return h;
+}
+static unsigned col_flushes;
+void p4_col_flush(void)
+{
+    if (!col_box)
+        return;
+    for (int i = 0; i < COL_BOXES; i++)
+        col_grid_free(col_box[i].grid);
+    memset(col_box, 0, COL_BOXES * sizeof *col_box);
+    col_flushes++;
+}
+
 void *func_00394e70(void *atomic, void *intersection, void *callback, void *data)
 {
     int type = *(const int *)((const char *)intersection + 24); /* RpIntersection.type: 3 rpINTERSECTSPHERE */
@@ -311,9 +394,10 @@ void *func_00394e70(void *atomic, void *intersection, void *callback, void *data
     unsigned words[12];
     memcpy(words, &m->right, 12), memcpy(words + 3, &m->up, 12), memcpy(words + 6, &m->at, 12), memcpy(words + 9, &m->pos, 12);
     ColBox *b = &col_box[((unsigned)atomic >> 4) * 2654435761u >> 22];
-    if (b->atomic != atomic || b->g != g || b->verts != g->morphTarget->verts || b->tris != g->triangles ||
+    unsigned fp = col_fp(g);
+    if (b->fp != fp || b->atomic != atomic || b->g != g || b->verts != g->morphTarget->verts || b->tris != g->triangles ||
         memcmp(b->m, words, sizeof words)) {
-        col_grid_free(b->grid), b->grid = 0;
+        col_grid_free(b->grid), b->grid = 0, b->grid_tried = 0;
         float lo[3] = { 1e30f, 1e30f, 1e30f }, hi[3] = { -1e30f, -1e30f, -1e30f };
         const V3 *v = g->morphTarget->verts;
         for (int i = 0; i < g->numVertices; i++) {
@@ -333,10 +417,16 @@ void *func_00394e70(void *atomic, void *intersection, void *callback, void *data
             we += (fabsf(wc) + we) * 0.0001f + 0.01f; /* rounding margin */
             b->lo[a] = wc - we, b->hi[a] = wc + we;
         }
-        b->atomic = atomic, b->g = g, b->verts = g->morphTarget->verts, b->tris = g->triangles;
+        { /* b732: RW tests a sphere in model space with the radius scaled by one row's length (00394c70); with a
+             non-uniform scale or a shear that sphere is not the world sphere, and world-space culling is not exact */
+            float lr = r[0] * r[0] + r[1] * r[1] + r[2] * r[2], lu = u[0] * u[0] + u[1] * u[1] + u[2] * u[2];
+            float lt = t[0] * t[0] + t[1] * t[1] + t[2] * t[2];
+            float ru = r[0] * u[0] + r[1] * u[1] + r[2] * u[2], rt = r[0] * t[0] + r[1] * t[1] + r[2] * t[2];
+            float ut = u[0] * t[0] + u[1] * t[1] + u[2] * t[2], tol = lr * 0.002f;
+            b->uniform = fabsf(lr - lu) <= tol && fabsf(lr - lt) <= tol && fabsf(ru) <= tol && fabsf(rt) <= tol && fabsf(ut) <= tol;
+        }
+        b->atomic = atomic, b->g = g, b->verts = g->morphTarget->verts, b->tris = g->triangles, b->fp = fp;
         memcpy(b->m, words, sizeof words);
-        if (g->numTriangles >= COL_GRID_MIN && p4_col_grid)
-            b->grid = col_grid_build(g, m, b);
         col_built++;
     }
     const float *s = (const float *)intersection; /* RwSphere: centre, radius; RwLine: start, end */
@@ -350,6 +440,10 @@ void *func_00394e70(void *atomic, void *intersection, void *callback, void *data
     }
     float reach = type == 1 ? 0 : s[3] * 1.001f + 0.01f;
     prof_end(PROF_CBOX);
+    if (!b->uniform && p4_col_uniform) { /* b732: RW whole, no world-space cull */
+        col_nonuniform++;
+        return p4r_00394e70(atomic, intersection, callback, data);
+    }
     if (d2 > reach * reach) {
         col_skipped++;
         if (p4_col_cull_check) {
@@ -360,7 +454,19 @@ void *func_00394e70(void *atomic, void *intersection, void *callback, void *data
         return atomic;
     }
     col_passed++;
-    if (b->grid && p4_col_grid) {
+    if (COL_TREE(g))
+        col_pass_tree++, col_tree_tris += g->numTriangles;
+    else
+        col_pass_flat++, col_flat_tris += g->numTriangles;
+    col_line_pass += type == 1;
+    /* b731: built here, not with the box: a box kept from before p4_col_grid was poked had no grid (b730 PSP: grid 2 built none) */
+    if (!b->grid_tried && g->numTriangles >= COL_GRID_MIN && (p4_col_grid == 1 || (p4_col_grid == 2 && !COL_TREE(g)))) {
+        b->grid_tried = 1;
+        prof_begin(PROF_CGRID);
+        b->grid = col_grid_build(g, m, b), col_grid_built++;
+        prof_end(PROF_CGRID);
+    }
+    if (b->grid && (p4_col_grid == 1 || (p4_col_grid == 2 && !COL_TREE(g)))) {
         if (p4_col_cull_check) { /* the full call reaches the game; the subset's triangles are compared with it */
             static ColTrace full, part;
             full.n = part.n = 0;
@@ -376,8 +482,8 @@ void *func_00394e70(void *atomic, void *intersection, void *callback, void *data
                     b->grid = col_grid_build(g, m, b);
                     int redone = b->grid && col_subset(b, g, atomic, intersection, (void *)col_trace_cb, &again);
                     int same = redone && again.n == full.n && !memcmp(full.v, again.v, (full.n < 64 ? full.n : 64) * sizeof full.v[0]);
-                    p4_log("collision subset diff: geometry %p v%d t%d type %d full %u subset %u; grid built now: %s (%u)\n", (void *)g,
-                           g->numVertices, g->numTriangles, type, full.n, part.n, !redone ? "none" : same ? "same" : "still differs", again.n);
+                    p4_log("collision subset diff: geometry %p v%d t%d type %d tree %p full %u subset %u; grid built now: %s (%u)\n", (void *)g,
+                           g->numVertices, g->numTriangles, type, COL_TREE(g), full.n, part.n, !redone ? "none" : same ? "same" : "still differs", again.n);
                     logged++;
                 }
             }
@@ -398,6 +504,16 @@ void p4_col_report(void)
         p4_log("collision cull check %d per 256 frames: skipped %u passed %u boxes built %u diffs %u; subset calls %u (RW %u) triangles %u of %u diffs %u\n",
                p4_col_cull_check, col_skipped, col_passed, col_built, col_diffs, col_subset_calls, col_rw_calls, col_subset_tris,
                col_full_tris, col_sub_diffs);
+    if (col_passed)
+        p4_log("collision passed by kind per 256 frames: tree %u (their triangles %u) flat %u (triangles %u, RW tests all) lines %u; grids built %u (mode %d)\n",
+               col_pass_tree, col_tree_tris, col_pass_flat, col_flat_tris, col_line_pass, col_grid_built, p4_col_grid);
+    if (col_grid_bytes || col_plane_out || col_nonuniform)
+        p4_log("collision grid memory %u KB (all grids alive), plane rejections per 256 frames %u (p4_col_plane %d), non-uniform matrices to RW %u\n",
+               col_grid_bytes >> 10, col_plane_out, p4_col_plane, col_nonuniform);
+    col_plane_out = col_nonuniform = 0;
+    if (col_flushes)
+        p4_log("collision boxes dropped at scene changes: %u\n", col_flushes), col_flushes = 0;
+    col_pass_tree = col_pass_flat = col_flat_tris = col_tree_tris = col_line_pass = col_grid_built = 0;
     if (col_other[0] + col_other[1] + col_other[2] + col_other[3] + col_other[4] + col_other[5] + col_other[6])
         p4_log("collision to RW whole: line %u other type %u; sphere without geometry %u frame %u morph %u verts %u count %u\n", col_other[0],
                col_other[1], col_other[2], col_other[3], col_other[4], col_other[5], col_other[6]);

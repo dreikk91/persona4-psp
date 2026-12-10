@@ -63,11 +63,18 @@ static int p4_static_validate_world(const P4StaticHeader *h, unsigned bytes, con
         const uint32_t *w = (const void *)(base + m->commands);
         if (w[0] != (0x12000000 | m->vtype) || w[1] != 0x10000000 || w[2] != (0x01000000 | m->vertex) || w[m->words - 1] != 0x0b000000)
             return 0;
+        /* b812: the mesh list as one PRIM (VTYPE, BASE, VADDR, PRIM, RET, zeros, RET); strip runs are then windows of one
+           strip, each starting on an even vertex 2 vertices before the one before it ends */
+        int merged = runs > 1 && w[3] == (0x04000000 | (b->command >> 16) << 16 | m->vertices) && w[4] == 0x0b000000;
+        int windows = merged && b->command >> 16 == 4;
+        for (unsigned k = 5; merged && k + 1 < m->words; k++)
+            if (w[k]) return 0;
         unsigned vertex = m->vertex;
         for (unsigned j = 0; j < runs; j++, b++, first++) {
             unsigned prim = b->command >> 16, count = b->command & 0xffff;
             if (b->index != vertex || count < 3 || count > P4ST_BATCH_TRIANGLES * 3 || (prim != 4 && (prim != 3 || count % 3)) ||
-                w[3 + j] != (0x04000000 | b->command)) return 0;
+                (merged ? prim != (w[3] >> 16 & 7) || (windows && (vertex - m->vertex) / h->stride % 2)
+                        : w[3 + j] != (0x04000000 | b->command))) return 0;
             for (int k = 0; k < 3; k++)
                 if (!(b->lo[k] >= h->lo[k] && b->hi[k] <= h->hi[k] && b->lo[k] <= b->hi[k])) return 0;
             for (unsigned k = 0; k < count; k++) {
@@ -77,9 +84,9 @@ static int p4_static_validate_world(const P4StaticHeader *h, unsigned bytes, con
                     if (x < b->lo[axis] || x > b->hi[axis]) return 0;
                 }
             }
-            vertex += count * h->stride;
+            vertex += (windows ? count - 2 : count) * h->stride;
         }
-        if (vertex != m->vertex + m->vertices * h->stride) return 0;
+        if (vertex + (windows ? 2 * h->stride : 0) != m->vertex + m->vertices * h->stride) return 0;
         next = p4_static_align(m->commands + m->words * 4);
     }
     return first == h->batches && next == p4_static_align(bytes);

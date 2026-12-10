@@ -57,6 +57,7 @@ int kwlnTaskRunUpdate(KwlnTask *task);
 /* p4_shuffle_force_bonus (census FIXES in btlShuffleBonusRoll): 1 = Shuffle Time's Arcana Chance roll always passes
    once the game's flags allow it. 0: the retail roll. */
 int p4_shuffle_force_bonus = 0;
+#include "ge_prof.h" /* b711 p4_ge_prof: the GE's own time (its hooks sit in prof.h's sections) */
 #include "prof.h" /* the profiler and the task runner */
 #include "arena.h" /* b376: the caches' own memory */
 static void disk_jobs_reap(void); /* b535 disk_jobs.h */
@@ -93,8 +94,24 @@ int p4_pipeline = 1;
 /* b325: two frame lists of LIST_WORDS each, on the heap (allocated in func_003fe700). They were 64 K words in .bss
    with nothing bounding a frame: battles with fog wrote up to 67927 words and ran over the following memory (crashes in
    btlUnitColorPacketUpdate and sdkOtFlushBuckets with garbage pointers). Draws are now refused near the end
-   (list_room). */
-enum { LIST_WORDS = 128 * 1024, LIST_RESERVE = 4096 };
+   (list_room).
+   b721 (issue #38): b632 still wrote a battle list 101 words past its end (frame 1961: 131173 of 131072) and then
+   crashed in mdlSyncAtomicMatFx on a frame pointer that held a GE word (BadVAddr 3d0289f7, a VIEWD command); the
+   frames before it refused the battle menu (it flashed). list_room kept 4096 words for "the next draw", but world
+   sectors were never checked, the 2D drawn after the scene was refused first, wd_flush emitted its queue unchecked
+   and a sceGuGetMemory block (Im3D vertices, static world cuts, late copies) could be any size. Now 3D draws stop
+   LIST_RESERVE words before the end, so the 2D drawn after the scene still fits; 2D draws stop LIST_TAIL words before
+   the end; no check hands out the tail: it holds the bounded state words written between two checks and the frame's
+   last words. A sceGuGetMemory block that would pass the 3D limit comes from the top of the frame's vertex pool
+   instead (list_spill). */
+enum { LIST_WORDS = 128 * 1024, LIST_RESERVE = 16 * 1024, LIST_TAIL = 4096 };
+#ifdef P4_HW_PROFILE
+/* b721 diagnostic: the limits as if the frame list held only this many words (0: LIST_WORDS), to run them in PPSSPP */
+int p4_exp_list_cap = 0;
+#define LIST_CAP ((unsigned)(p4_exp_list_cap > 2 * LIST_RESERVE && p4_exp_list_cap < LIST_WORDS ? p4_exp_list_cap : LIST_WORDS))
+#else
+#define LIST_CAP LIST_WORDS
+#endif
 static unsigned (*list_store)[LIST_WORDS];
 static unsigned *list;
 static unsigned list_refused_draws;
@@ -157,7 +174,6 @@ void p4_lists_unpark(void)
         list = (unsigned *)heap + (list - (unsigned *)list_store), list_store = heap;
     lists_volatile = lists_parked = 0;
 }
-static int in_frame;
 /* Frameskip (b147). The game advances a fixed 1/30 s a frame (iGpffff8040 = 0x3D088889): at 15 FPS it ran at half
    speed. When the game falls behind real time by more than half a tick, the next frame runs its logic and draws
    nothing: camera begin and clear, 2D, atomics, world sectors and Im3D return at once, and present neither waits nor
@@ -190,6 +206,19 @@ int p4_calendar_skip_prepare(void)
    Bits: 1 root frame + attached model matrices, 2 effect transforms, 4 child models' indexed matrices. 0: as b277. */
 int p4_skip_model_lite = 7; /* b279 default: Heaven -3..4 ms CPU (b278 A/B), picture unchanged */
 int p4_tick_lite(int bit) { return (p4_skip_model_lite & bit) && skip_frame; }
+/* Issue #48: bit 1 skips the model's root frame only when the frame already holds this matrix. Game logic reads frame
+   LTMs between drawn ticks too: a social-link NPC's "!" is placed once at actor init from its head bone, and a model
+   whose root was never written (its ticks so far all undrawn) gave a model-space head (bubble near the room origin). */
+int p4_root_lite_last;
+int p4_root_lite(void *frame, const void *matrix)
+{
+    const float *f = (const float *)((char *)frame + 16), *m = matrix;
+    int same = p4_tick_lite(1);
+    for (int k = 0; same && k < 15; k++)
+        if ((k & 3) != 3 && f[k] != m[k])
+            same = 0;
+    return p4_root_lite_last = same;
+}
 /* b198: avoid audited render-only preparation in undrawn ticks. OT callbacks, animation,
  * blend tracks, child/effect progression and queue construction still execute. */
 int p4_skip_visual_bits = 3; /* bit 1: material draw-pass walks, bit 2: model material tint */
@@ -275,7 +304,7 @@ static void skip_decide(int cap)
             ;
     }
 }
-static int pipe_set, pipe_peak_v, pipe_peak_i;
+static int pipe_set, pipe_peak_v, pipe_peak_i, pipe_peak_t, pipe_peak_top; /* b817: _t vertex_used + flat_taken, _top flat_taken */
 extern int ge_list_executed[];
 /* Frame lists finished by the CPU and reached by the GE. Not sceGeListSync on the list id: a finished list frees its
    id and the next sceGuStart gets it again, so the sync waited on the new, unfinished list (b76: black screen, main
@@ -406,6 +435,7 @@ static int gate_at_present;
 volatile int p4_shot;
 void *volatile p4_shot_buf;
 void *p4_video_low_scratch(unsigned bytes);
+static void shot_rtt(unsigned short *out);
 static void shot_poll(const void *fb)
 {
     if (p4_shot == 3) {
@@ -425,6 +455,7 @@ static void shot_poll(const void *fb)
             unsigned c = in[y * STRIDE + x]; /* ABGR */
             out[y * 480 + x] = (unsigned short)(((c >> 3) & 0x1f) << 11 | ((c >> 10) & 0x3f) << 5 | ((c >> 19) & 0x1f));
         }
+    shot_rtt(out);
     sceKernelDcacheWritebackRange(out, 480 * 272 * 2);
     p4_shot_buf = out, p4_shot = 2;
 }
@@ -454,15 +485,94 @@ static int flip_main(SceSize size, void *arg)
 static int gate_poll(void);
 typedef struct { unsigned *start, *current; int parent_context; } GuList; /* libpspgu's display list record */
 extern GuList *gu_list;
-/* 0: the frame list has less than LIST_RESERVE words left; the draw must be left out */
-static int list_room(void)
+static int in_frame;
+/* words of the frame list written so far; 0 before the frame's list is opened (begin_frame), when gu_list->current
+   still points into the previous list */
+static unsigned list_used(void)
 {
-    unsigned used = (((unsigned)gu_list->current & ~0x40000000u) - ((unsigned)list & ~0x40000000u)) / 4;
-    if (used < LIST_WORDS - LIST_RESERVE)
+    return in_frame ? (((unsigned)gu_list->current & ~0x40000000u) - ((unsigned)list & ~0x40000000u)) / 4 : 0;
+}
+/* b721: what the frame list's words went to, booked at each check to the kind that checked before (the words of
+   writers that do not check go to the kind before them); the peak frame of every 256 is logged */
+enum { LK_3D, LK_WORLD, LK_2D, LK_IM3D, LK_FX, LK_ENV, LK_SHADOW, LK_LATE, LK_OTHER, LK_N }; /* b722: shadow, late */
+static unsigned lk_words[LK_N], lk_peak[LK_N], lk_refused[LK_N], lk_mark;
+static int lk_kind = LK_OTHER;
+static unsigned list_blocks, list_block_words, list_block_max, list_spills, list_spill_words, list_lost, list_overruns;
+static unsigned lk_peak_blocks, list_given_back, list_unused_kept, list_frame_pool, list_frame_unused, list_frame_given;
+/* b722 (issue #38, list_hunt.h): the operation a check opens (what it draws), the 8 largest operations of the frame
+   from its start (always: one compare a check), and the detailed record of the rest of a frame past 3/4 of the list */
+static const void *lk_key, *lk_geo;
+static unsigned lk_n;
+typedef struct { const void *key, *geo; unsigned words, before; unsigned char kind, pad[3]; } LkTop;
+enum { LK_TOP = 8 };
+static LkTop lk_top[LK_TOP], lk_peak_top[LK_TOP];
+static unsigned lk_top_min;
+static int lh_on;
+static void lh_close(unsigned used);
+static void lh_open(int kind, unsigned used);
+static void lh_start(unsigned used);
+static void lh_report(unsigned used, int frame);
+static void lk_top_log(const char *head, const LkTop *t);
+static void lk_top_add(unsigned words)
+{
+    int low = 0;
+    for (int i = 1; i < LK_TOP; i++)
+        if (lk_top[i].words < lk_top[low].words)
+            low = i;
+    lk_top[low] = (LkTop){ lk_key, lk_geo, words, lk_mark, { (unsigned char)lk_kind } };
+    lk_top_min = lk_top[0].words;
+    for (int i = 1; i < LK_TOP; i++)
+        if (lk_top[i].words < lk_top_min)
+            lk_top_min = lk_top[i].words;
+}
+static void list_book(int kind)
+{
+    unsigned used = list_used();
+    if (used >= lk_mark) {
+        unsigned words = used - lk_mark;
+        lk_words[lk_kind] += words;
+        if (words > lk_top_min)
+            lk_top_add(words);
+        if (lh_on)
+            lh_close(used);
+    }
+    lk_mark = used, lk_kind = kind;
+}
+static void list_kinds_log(const char *head, const unsigned *w, unsigned blocks)
+{
+    p4_log("%swords 3d %u world %u 2d %u im3d %u fx %u env %u shadow %u late %u other %u; in blocks %u\n", head, w[LK_3D],
+           w[LK_WORLD], w[LK_2D], w[LK_IM3D], w[LK_FX], w[LK_ENV], w[LK_SHADOW], w[LK_LATE], w[LK_OTHER], blocks);
+}
+/* 0: the draw must be left out: a 3D draw (any kind but LK_2D) once less than LIST_RESERVE words are left, a 2D draw
+   once less than LIST_TAIL + 256 */
+static void lh_refused(int kind, unsigned limit, unsigned asked, const char *why);
+/* b722: 3/4 of the list, or 4 K words before the 3D limit if that comes first (only with p4_exp_list_cap) */
+#define LH_TRIGGER (LIST_CAP / 4 * 3 < LIST_CAP - LIST_RESERVE - 4096 ? LIST_CAP / 4 * 3 : LIST_CAP - LIST_RESERVE - 4096)
+/* key: the atomic, sector, raster or matrix the draw is for; geo: its geometry (0: none); n: its vertex count when
+   there is no geometry */
+/* b722: an operation that writes words without a check of its own (batched capsule shadows, the late translucent
+   pass, clears) starts here, so its words are not booked to the draw before it */
+static void list_mark(int kind, const void *key, const void *geo, unsigned n)
+{
+    list_book(kind);
+    lk_key = key, lk_geo = geo, lk_n = n;
+    if (!lh_on && in_frame && lk_mark >= LH_TRIGGER)
+        lh_start(lk_mark);
+    if (lh_on)
+        lh_open(kind, lk_mark);
+}
+static int list_room_id(int kind, const void *key, const void *geo, unsigned n)
+{
+    list_mark(kind, key, geo, n);
+    unsigned limit = kind == LK_2D ? LIST_CAP - LIST_TAIL - 256 : LIST_CAP - LIST_RESERVE;
+    if (lk_mark < limit)
         return 1;
-    list_refused_draws++;
+    list_refused_draws++, lk_refused[kind]++;
+    if (lh_on)
+        lh_refused(kind, limit, 0, kind == LK_2D ? "2d limit" : "3d limit");
     return 0;
 }
+#define list_room(kind) list_room_id(kind, 0, 0, 0)
 
 /* The display list through the data cache. libpspgu's sceGuStart writes the list through the uncached alias
    (0x40000000): b125 Heaven, an uncached store cost 124 cycles while the GE ran (cached 18), so every GE word did,
@@ -552,11 +662,33 @@ int p4_load_release_late = 0; /* b510: off. b509 PSP: the curtain was there with
 static unsigned load_release_late_at;
 static void load_release_check(void);
 static void vram_pool_check(void); /* b601 vram_pool.h */
-static void pressure_flush_check(void); /* b583 */
+static void pressure_flush_check(void); /* b583 */ static void static_group_trim(void); /* b763 */ static void static_group_scene(void); /* b766 */
 static int frame_colour_pending, in_camera_clear; /* b379, im2d.h p4_keep_previous */
 static unsigned keep_previous_copies;
 extern int p4_cull_back; /* b381, bind_depth */
 static int cull_atomic_flags = -1; /* b382: the flags of the geometry atomic_render_body is drawing (-1: none) */
+/* b634 p4_cull_char: p4_cull_back 3/4 also culls textured lit geometry without prelight (flags 0x77: characters) when
+   RenderWare asks for it. Their skin is double-sided by duplicated triangles with flipped normals: unlit both sides look
+   the same, lit the inner one shows through as dark/grey spots on the faces (docs/lighting.md). -1: follow
+   p4_light_char; 0 never; 1 always. */
+int p4_cull_char = -1;
+extern int p4_light_char;
+/* b818 p4_cull_char_field: 0 = the 0x77 class is not culled when the atomic is field geometry (its static pack binding
+   is in a group the game opened as a field pack part, sg[].field). Field strips do not keep one winding: PSP b817
+   GE dump, 4/16 evening, field 7 room 2, the curtains (class 0x24, RenderWare cull back) lost every other triangle
+   (dark sawtooth), as b505 (all meshes culled) and b635 (the tank floor) did. The PS2 never culls them. Field geometry
+   without a binding (not in the pack) is still culled. 1 = as b777-b817. */
+int p4_cull_char_field = 0;
+static int cull_atomic_field; /* set by static_pack_try / static_pack_fast_emit for the atomic being drawn */
+static inline int cull_class(int flags)
+{
+    if (flags < 0)
+        return 0;
+    int cull_char = p4_cull_char < 0 ? p4_light_char : p4_cull_char;
+    if (cull_atomic_field && !p4_cull_char_field)
+        cull_char = 0;
+    return (flags & 0x2c) == 0x20 || (cull_char && (flags & 0x2c) == 0x24);
+}
 static unsigned cull_back_draws;
 extern int p4_keep_previous;
 static void gu_dirty(void);
@@ -565,6 +697,13 @@ static int census2d_shown;
 static int ge_time_begin(void);
 static unsigned ge_time_end(int started, int category);
 extern int p4_exp_ge_time;
+extern int p4_sphere_repair; /* b703 */
+static unsigned sphere_repairs, sphere_atomic_marks, sphere_culled; /* b703-b706, defined again below */
+static unsigned sphere_repairs_model, sphere_repairs_other; /* b711, defined again below */
+static unsigned sphere_dbl_calls, sphere_dbl_done, sphere_dbl_kept, sphere_dbl_evicted, sphere_dbl_nomem;
+extern int p4_sphere_double;
+static void sphere_dbl_check(const char *when); /* b714 */
+extern int p4_sphere_cull; /* b706 */
 static unsigned ge_time_frames;
 static unsigned kept_textures, kept_cameras, kept_lights, mesh_modes; /* the mesh state cache, logged */
 static unsigned textures_bound, lights_bound; /* b174: binds that wrote GE state (tbind, lbind: their cost) */
@@ -591,6 +730,7 @@ static void look_report(void);
 static unsigned hanim_nan_fixed;
 static unsigned hanim_nan_after_update;
 static unsigned skipped_bone_updates;
+extern int p4_look_skip; static unsigned look_skipped, look_caught_up; /* b785, hanim.h */
 static void census2d_report(unsigned frames);
 int p4_im3d = 1; /* 0: RwIm3D not drawn, as before b134 */
 static unsigned im3d_draws, im3d_vertices;
@@ -624,6 +764,7 @@ extern int p4_skin_diff;
 static unsigned skin_diff_checked, skin_diff_count;
 extern int p4_churn_top;
 extern int p4_ge_skin;
+int p4_clock_hold = 1; /* b780: hwperf windows set the CPU back to 333 MHz when something else changed it (0: log only) */
 int p4_skin_alpha = 1; /* 0: skinned batches' alpha unknown, two TEST_1 passes, as b128 */
 int p4_bone_direct = 1; /* 0: sceGuBoneMatrix for every slot of every batch, as b123 */
 static unsigned bones_sent;
@@ -663,7 +804,7 @@ static unsigned work_shaded, work_ge_emitted, work_cpu_emitted, work_ge_draws;
 #ifdef P4_PGO_GEN /* b606: the training build's counters need .bss: half the pool (a normal scene uses a third of it) */
 enum { POOL_VERTICES = 64 * 1024 };
 #else
-enum { POOL_VERTICES = 125 * 1024 };
+enum { POOL_VERTICES = 124 * 1024 }; /* b819: 124 K (b818 125 K; s817 peak 59.9k of a 62k half, b772 battle) */
 #endif /* b193, b202, b232: 1 K vertices of room for .bss each (peak seen ~9.3k of 64k a half) */
 static Vertex3D vertex_store[POOL_VERTICES] __attribute__((aligned(64)));
 static Vertex3D *vertex_pool = vertex_store;
@@ -683,6 +824,12 @@ static int guard_meshes, guard_clipped, guard_dropped, guard_spheres, guard_vert
 static unsigned guard_cut_edge[16], guard_cut_near, guard_cut_side, guard_cut_both; /* b355: guard_cut_stats in guard.h */
 static unsigned guard_pool_recovered, guard_pool_exhausted; /* b309 */
 int p4_light_unprelit = 1; /* 0: lit unprelit untextured meshes at full material colour, as b57 */
+/* b633 p4_light_char 1: textured lit geometry without prelight (flags 0x77: characters, held props) is lit on the GE as
+   on the PS2: min(1, ka x ambient + kd x sum of directional x N.L) x material colour (docs/lighting.md, checked against
+   a PS2 GS dump). 0: drawn at full brightness, as b632. b777: on by default (PSP b776, settled arms, ship pack: entrance
+   standing 0 ms, Heaven/entrance moving +0.7..1.3 ms, Junes CPU +0.5..1.3 ms, tank battle frame 33.6 -> 34.0 ms with CPU
+   23.5 -> 32.6 ms: the lit MatFX env pass is coloured on the CPU; docs/lighting.md). Changing it re-records every list. */
+int p4_light_char = 1;
 int p4_decal_bias = 0; /* depth units added to overlay passes; 0 as b57 */
 int p4_guard_fast = 2; /* 0: the b72 classify loop, 1: b73 FPU loop, 2: VFPU */
 int p4_guard_memo = 1; /* 1: an array classified all-inside with the same matrices last time skips the classify */
@@ -712,6 +859,8 @@ int p4_guard_boxes = 1; /* b109 room with the hash fixed: 50.0 ms without, 45.0 
                           GUARD_CHUNK triangles (PS2RC's chunks): inside the band -> the GE, off screen -> dropped,
                           only the rest per vertex; the array-level per-vertex classify is skipped (sphere only) */
 static unsigned guard_box_whole, guard_box_inside, guard_box_partial, guard_box_culled, guard_box_builds, guard_lazy_vertices;
+static unsigned guard_batch_meshes, guard_batch_vertices; /* b754 p4_guard_batch (guard.h) */
+extern int p4_guard_batch;
 int p4_guard_small = 0; /* b199: 0 as b198; 1 small partial chunks drawn uncut; 2 also whole meshes as a mesh-hit CALL.
                            b199 dialogue: no chunk qualifies (its band-crossing triangles are large): off until a split */
 static unsigned guard_small_chunks, guard_small_whole, guard_box_same; /* same: guard box rebuilds of an entry that held the mesh */
@@ -829,6 +978,7 @@ int func_003fe700(void)
     if (flip_event < 0)
         p4_log("flip event failed %x, polling\n", flip_event);
     sceGuSetCallback(GU_CALLBACK_FINISH, on_ge_finish);
+    sceGuSetCallback(GU_CALLBACK_SIGNAL, on_ge_signal); /* b711 p4_ge_prof: no other SIGNAL is ever written */
     flip_thread = sceKernelCreateThread("p4flip", flip_main, 0x0f, 4096, PSP_THREAD_ATTR_USER, 0);
     if (flip_thread < 0 || sceKernelStartThread(flip_thread, 0, 0) < 0) {
         p4_log("flip thread failed %x, pipeline off\n", flip_thread);
@@ -977,9 +1127,115 @@ static int mip_levels(const Raster *r)
         levels++;
     return levels;
 }
-/* level l in rows (stride bytes a row) from level 0's rows: texel (x << l, y << l) */
+/* b805 p4_mip_filter 1: an indexed 3D level's texel is the palette entry nearest the average colour of its block
+   (2^l x 2^l texels of level 0). Point decimation dropped every other row: thin dark lines (the corridor's floor planks)
+   vanished from the levels and the floor read as a smear past a few metres.
+   The search only takes entries that level 0 uses (the levels stay a subset of its entries, as raster_used_entries
+   assumes) AND that have the block's alpha. b804 searched by colour alone: an opaque block could take a transparent
+   entry of similar colour, the alpha test dropped it, and the classroom floor vanished wherever the GE chose a smaller
+   level (the user saw it on camera turns). A block whose texels differ in alpha keeps its corner texel, as the point
+   decimation did, so cutouts are unchanged.
+   No allocation: the sorted entries (1.5 KB) live on swizzle_raster_body's stack (b804's 64 KB from the arena per
+   raster is gone). b805's first search over all 256 entries took 10 s for one classroom entry (point decimation:
+   0.23 s). Load time only; nothing per frame. 0: point decimation. */
+int p4_mip_filter = 1;
+/* the used entries sorted by green (the heaviest weight): a search walks out from the average's green both ways and
+   stops a side once 4 dg^2 alone is no better than the best so far; a few entries a texel instead of 256 */
+typedef struct { unsigned char g, r, b, a; unsigned short e; } MipEntry;
+/* b808: plus the searched averages of this raster (direct-mapped by the average, e 0xFFFF empty): a texture's blocks
+   repeat a few entry mixes, so most skip the search. On swizzle_raster_body's stack (3 KB); BSS has no room. */
+typedef struct { MipEntry sorted[256]; unsigned key[256]; unsigned short e[256]; } MipWork;
+static const unsigned char *mip_used;
+static MipWork *mip_w;
+static int mip_n;
+static int mip_nearest(unsigned argb)
+{
+    int cr = argb & 255, cg = argb >> 8 & 255, cb = argb >> 16 & 255;
+    unsigned alpha = argb >> 24;
+    int lo = 0, hi = mip_n;
+    while (lo < hi) { /* first entry with g >= cg */
+        int mid = (lo + hi) >> 1;
+        if (mip_w->sorted[mid].g < cg) lo = mid + 1; else hi = mid;
+    }
+    int best = -1, up = lo, down = lo - 1;
+    unsigned best_d = ~0u;
+    while (up < mip_n || down >= 0) {
+        for (int side = 0; side < 2; side++) {
+            int i = side ? down : up;
+            if (i < 0 || i >= mip_n)
+                continue;
+            const MipEntry *m = &mip_w->sorted[i];
+            int dg = (int)m->g - cg;
+            if ((unsigned)(4 * dg * dg) >= best_d) { /* this side cannot do better */
+                if (side) down = -1; else up = mip_n;
+                continue;
+            }
+            if (side) down--; else up++;
+            if (m->a != alpha)
+                continue;
+            int dr = (int)m->r - cr, db = (int)m->b - cb;
+            unsigned d = (unsigned)(2 * dr * dr + 4 * dg * dg + 3 * db * db);
+            if (d < best_d)
+                best_d = d, best = m->e;
+        }
+    }
+    return best;
+}
+/* one 2x2 block of the level above (rows src, src_stride bytes a row) -> the entry for its texel */
+static int mip_block_entry(const Raster *r, const unsigned char *src, int src_stride, int sx, int sy)
+{
+    const unsigned *pal = (const unsigned *)r->palette;
+    unsigned sum_r = 0, sum_g = 0, sum_b = 0, alpha = 0;
+    int first = -1, same = 1;
+    for (int by = 0; by < 2; by++) {
+        const unsigned char *br = src + (sy + by) * src_stride;
+        for (int bx = 0; bx < 2; bx++) {
+            int px = sx + bx;
+            int e = r->depth == 8 ? br[px] : br[px >> 1] >> ((px & 1) * 4) & 15;
+            unsigned c = pal[e];
+            if (first < 0)
+                first = e, alpha = c >> 24;
+            else if (c >> 24 != alpha)
+                return first;
+            same &= e == first;
+            sum_r += c & 255, sum_g += c >> 8 & 255, sum_b += c >> 16 & 255;
+        }
+    }
+    if (same)
+        return first;
+    unsigned key = (sum_r + 2) >> 2 | ((sum_g + 2) >> 2) << 8 | ((sum_b + 2) >> 2) << 16 | alpha << 24;
+    unsigned slot = key * 2654435761u >> 24;
+    if (mip_w->e[slot] != 0xFFFF && mip_w->key[slot] == key)
+        return mip_w->e[slot];
+    int e = mip_nearest(key);
+    if (e < 0)
+        return first; /* cannot happen (first has this alpha and is used); kept safe */
+    mip_w->key[slot] = key, mip_w->e[slot] = (unsigned short)e;
+    return e;
+}
+/* level l in rows (stride bytes a row). Filtered: from level l - 1, which the call before left in out (2 x stride bytes
+   a row; level 1 reads level 0): each row is made in row[] and then written over the level above in place (output row
+   y ends before input row 2y + 2 starts), so the levels need no buffer of their own. Point: texel (x << l, y << l). */
 static void mip_decimate(const Raster *r, int level, unsigned char *out, int stride)
 {
+    if (p4_mip_filter && mip_used && mip_w && r->palette && r->depth <= 8 && !swizzle_mips_alpha) {
+        int w = r->width >> level, h = r->height >> level;
+        const unsigned char *src = level == 1 ? r->originalPixels : out;
+        int src_stride = level == 1 ? r->stride : 2 * stride;
+        unsigned char row[512];
+        for (int y = 0; y < h; y++) {
+            memset(row, 0, stride);
+            for (int x = 0; x < w; x++) {
+                int e = mip_block_entry(r, src, src_stride, 2 * x, 2 * y);
+                if (r->depth == 8)
+                    row[x] = (unsigned char)e;
+                else
+                    row[x >> 1] |= e << ((x & 1) * 4);
+            }
+            memcpy(out + y * stride, row, stride);
+        }
+        return;
+    }
     int w = r->width >> level, h = r->height >> level;
     memset(out, 0, stride * h);
     for (int y = 0; y < h; y++) {
@@ -1062,12 +1318,32 @@ static void swizzle_raster_body(Raster *r, int later)
     unsigned char *pixels = base + SWIZZLE_HEAD;
     ge_swizzle(pixels, r->originalPixels, r->stride, r->height, wbytes, rows, 1);
     unsigned char *level = pixels + wbytes * rows;
+    unsigned char used[32];
+    MipWork work;
+    MipEntry *sorted = work.sorted;
+    if (levels > 1 && p4_mip_filter && r->palette && r->depth <= 8 && !swizzle_mips_alpha) { /* b805 */
+        raster_used_entries(r, used);
+        const unsigned *pal = (const unsigned *)r->palette;
+        int n = 0;
+        for (int e = 0; e < (1 << r->depth); e++) {
+            if (!(used[e >> 3] >> (e & 7) & 1))
+                continue;
+            MipEntry m = { pal[e] >> 8 & 255, pal[e] & 255, pal[e] >> 16 & 255, pal[e] >> 24, (unsigned short)e };
+            int i = n++;
+            while (i > 0 && sorted[i - 1].g > m.g)
+                sorted[i] = sorted[i - 1], i--;
+            sorted[i] = m;
+        }
+        mip_used = used, mip_w = &work, mip_n = n;
+        memset(work.e, 0xFF, sizeof work.e);
+    }
     for (int l = 1; l < levels; l++) {
         int size = mip_level_size(r, l, &w, &h), stride = ((r->width >> l) * r->depth + 7) / 8;
         mip_decimate(r, l, linear, stride);
         ge_swizzle(level, linear, stride, r->height >> l, w, h, 1);
         level += size;
     }
+    mip_used = 0, mip_w = 0, mip_n = 0;
     p4a_free(linear);
     SwizzleHead *head = (SwizzleHead *)base;
     *head = (SwizzleHead){ SWIZZLE_MAGIC, (unsigned)pixels ^ SWIZZLE_MAGIC, wbytes, rows, {0}, 0, levels };
@@ -1180,6 +1456,28 @@ static int feedback_ram_ready(void)
 typedef struct { Raster *raster; unsigned offset, bytes; int w, h, psm, scale, fade; } RttSlot; /* fade: b332 */
 static RttSlot rtt[RTT_SLOTS];
 static RttSlot *rtt_target; /* the camera texture being drawn into; 0: the screen */
+/* b792 diagnostic p4_shot_rtt: a p4_shot also carries the 8888 camera textures up to 128x128 (the field shadow
+   cameras), as they were at the shown frame, over the shot's top left: RGB in the top row, the alpha byte (the
+   silhouette's stencil) as grey below it. */
+int p4_shot_rtt = 0;
+static void shot_rtt(unsigned short *out)
+{
+    int x0 = 0;
+    for (int i = 0; p4_shot_rtt && i < RTT_SLOTS && x0 + 128 <= 480; i++) {
+        const RttSlot *r = &rtt[i];
+        if (!r->raster || r->psm != GU_PSM_8888 || r->w > 128 || r->h > 128)
+            continue;
+        const unsigned *in = (const unsigned *)(0x44000000 + r->offset);
+        for (int y = 0; y < r->h; y++)
+            for (int x = 0; x < r->w; x++) {
+                unsigned c = in[y * r->w + x], a = c >> 24;
+                out[y * 480 + x0 + x] = (unsigned short)(((c >> 3) & 0x1f) << 11 | ((c >> 10) & 0x3f) << 5 | ((c >> 19) & 0x1f));
+                if (y + 130 < 272)
+                    out[(y + 130) * 480 + x0 + x] = (unsigned short)((a >> 3) << 11 | (a >> 2) << 5 | (a >> 3));
+            }
+        x0 += r->w + 4;
+    }
+}
 static int rtt_restore;     /* a target vanished outside a list: the next list starts by binding the screen */
 static unsigned rtt_passes, rtt_clears, rtt_atomics, rtt_2d, rtt_sampled; /* per 256 frames, for the log */
 int p4_rtt_census = 0; /* b401: the geometries drawn into camera textures, logged with the rtt line */
@@ -1254,6 +1552,47 @@ static RttSlot *rtt_get(Raster *r)
         p4_log("rtt raster %x %dx%dx%d: no VRAM, drawn on the screen\n", (unsigned)r, r->width, r->height, r->depth);
     return 0;
 }
+/* b785 p4_shadow_reuse (census FIXES in k_shadow.c): the field shadow camera (Junes, Living Room) redraws a caster's
+   128x128 silhouette every other drawn frame. The camera is still placed on the caster every frame, so the shadow
+   follows it; in between, the texture keeps the last silhouette (no clear, no model draws, no fade strips): the pose
+   in the shadow lags by one frame. A caster drawn in full in the drawn frame before may reuse; a new or returning one
+   draws first. s784 Junes standing (profiled): the shadow camera task 4.9 M cycles a frame of 14.6 M. Undrawn ticks
+   are as before (frames are counted by drawn game ticks: the decision holds through a tick). 0: every frame, as the game. */
+int p4_shadow_reuse = 0;
+static unsigned shadow_reused, shadow_full, shadow_drawn_index, shadow_seen_frame;
+static int shadow_keep_fade; /* the next camera texture bind keeps its fade flag (a reused pass draws no strips) */
+enum { SHADOW_CAMS = 16 };
+static struct { const void *camera; unsigned full, decided; int reuse; } shadow_cam[SHADOW_CAMS];
+int p4_shadow_reuse_cam(void *camera)
+{
+    if (!p4_shadow_reuse || skip_frame || !camera)
+        return 0;
+    if (shadow_seen_frame != p4_anim_tick)
+        shadow_seen_frame = p4_anim_tick, shadow_drawn_index++;
+    unsigned d = shadow_drawn_index;
+    int i, free_i = -1, old_i = 0;
+    for (i = 0; i < SHADOW_CAMS && shadow_cam[i].camera != camera; i++) {
+        if (!shadow_cam[i].camera && free_i < 0)
+            free_i = i;
+        if (d - shadow_cam[i].decided > d - shadow_cam[old_i].decided)
+            old_i = i;
+    }
+    if (i == SHADOW_CAMS) {
+        i = free_i >= 0 ? free_i : old_i;
+        shadow_cam[i].camera = camera;
+        shadow_cam[i].full = shadow_cam[i].decided = d - 100;
+    }
+    if (shadow_cam[i].decided != d) {
+        shadow_cam[i].decided = d;
+        shadow_cam[i].reuse = shadow_cam[i].full == d - 1;
+        if (shadow_cam[i].reuse)
+            shadow_reused++;
+        else
+            shadow_cam[i].full = d, shadow_full++;
+    }
+    return shadow_cam[i].reuse;
+}
+void p4_shadow_keep_fade(void) { shadow_keep_fade = 1; }
 /* Point the GE at a camera texture (s) or back at the screen (0). Needs an open list. */
 static void rtt_bind_target(RttSlot *s)
 {
@@ -1261,7 +1600,9 @@ static void rtt_bind_target(RttSlot *s)
     if (rtt_target && rtt_target != s)
         sceGuTexFlush(); /* the texture cache may hold the rectangle as it was before this pass */
     rtt_target = s;
-    if (s)
+    if (s && shadow_keep_fade)
+        shadow_keep_fade = 0; /* b785: a reused shadow pass keeps the texture and its fade */
+    else if (s)
         s->fade = 0; /* b332: set again if this pass draws a shadow fade */
     rtt_passes += s != 0;
     target_w = s ? s->w : SCREEN_W;
@@ -1404,10 +1745,13 @@ static void sl_tex_note(const void *r)
         sl_tex[sl_ntex] = r;
     sl_ntex++;
 }
+static int render_state[64]; /* MAX_STATE */
 int func_003fb830(void *out, Raster *r)
 {
     translucent_flush();
     raster_changed(r); /* b258: prepared lists that bind it are made again */
+    if (render_state[1] == (int)r)
+        render_state[1] = 0; /* no Im2D draw binds a freed raster (persona4-portable VELOCITY01 STABILITY 01) */
     RttSlot *slot = rtt_find(r);
     if (slot) {
         if (rtt_target == slot && in_frame)
@@ -1509,6 +1853,7 @@ int func_003f7490(void *camera, unsigned *colour, int mask)
     if (p4_probe_2d == 3 && census2d_shown < 64)
         census2d_shown++, p4_log("census2d camera clear mask %d colour %08x\n", mask, *colour);
     int bits = (mask & 1 ? GU_COLOR_BUFFER_BIT | GU_STENCIL_BUFFER_BIT : 0) | (mask & 2 ? GU_DEPTH_BUFFER_BIT : 0);
+    list_mark(LK_OTHER, camera, 0, 0); /* b722 */
     in_camera_clear = 1; /* b379: a clear is not a draw that needs the previous frame */
     begin_frame();
     in_camera_clear = 0;
@@ -1571,6 +1916,7 @@ int p4_vsync_late = 1; /* 0: a frame slower than its vblank cap flips at once in
 /* rwSTANDARDRASTERSHOWRASTER */
 int p4_video_renderer_begin(void);
 void p4_video_renderer_end(void);
+static void cc_report(void); /* cov_census.h */
 static void lists_sleep_check(void)
 {
     static int busy;
@@ -1612,8 +1958,9 @@ int func_003f79b0(void *raster, void *device, int flags)
     if (p4_timeline)
         tl_frame[(ge_queued + 1) & 7].present = tl_now();
     static int cull_back_seen;
-    if (p4_cull_back != cull_back_seen) /* b382: prepared lists hold the cull state */
-        cull_back_seen = p4_cull_back, texture_generation++, texture_epoch++;
+    int cull_now = p4_cull_back | (p4_cull_char < 0 ? p4_light_char : p4_cull_char) << 8; /* b634: and the class it culls */
+    if (cull_now != cull_back_seen) /* b382: prepared lists hold the cull state */
+        cull_back_seen = cull_now, texture_generation++, texture_epoch++;
     static int clut32_seen;
     if (p4_clut32 != clut32_seen) /* b370: prepared lists that bound a 32-bit texture are made again */
         clut32_seen = p4_clut32, texture_generation++, texture_epoch++;
@@ -1629,14 +1976,25 @@ int func_003f79b0(void *raster, void *device, int flags)
         cpu_us += before_sync - present_end;
 #endif
     watch_device_table(frames);
-    { /* b325: the frame's display list peak (LIST_WORDS words, list_room refuses draws near the end) */
-        unsigned used = (((unsigned)gu_list->current & ~0x40000000u) - ((unsigned)list & ~0x40000000u)) / 4;
+    { /* b325: the frame's display list peak (LIST_WORDS words, list_room refuses draws near the end); b721: by kind */
+        list_book(LK_OTHER);
+        unsigned used = list_used();
         if (used > list_peak_words)
-            list_peak_words = used;
-        if (used > LIST_WORDS - LIST_RESERVE && list_full_logged < 8) {
+            list_peak_words = used, memcpy(lk_peak, lk_words, sizeof lk_peak), lk_peak_blocks = list_block_words,
+            memcpy(lk_peak_top, lk_top, sizeof lk_peak_top);
+        if (lh_on) /* b722: past 3/4 of the list: the report (list_hunt.h) */
+            lh_report(used, frames);
+        if (used > LIST_CAP - LIST_RESERVE && list_full_logged < 8) {
             list_full_logged++;
             p4_log("TRACE display list nearly full: %u of %u words, frame %d\n", used, (unsigned)LIST_WORDS, frames);
+            list_kinds_log("TRACE  ", lk_words, list_block_words);
         }
+        if (used > LIST_CAP && list_overruns++ < 8) /* past the end: a writer that no check bounds */
+            p4_log("TRACE display list OVERRUN: %u of %u words, frame %d\n", used, (unsigned)LIST_WORDS, frames);
+        memset(lk_words, 0, sizeof lk_words);
+        memset(lk_top, 0, sizeof lk_top);
+        lk_mark = 0, lk_kind = LK_OTHER, list_block_words = 0, lk_top_min = 0, lh_on = 0;
+        list_frame_pool = list_frame_unused = list_frame_given = 0;
     }
     int present_new_frame = in_frame;
     if (present_new_frame && p4_fps_overlay && !rtt_target)
@@ -1645,7 +2003,10 @@ int func_003f79b0(void *raster, void *device, int flags)
         ge_time_frames++;
     prof_begin(PROF_SYNC);
     int pipe = p4_pipeline && flip_thread >= 0;
+    unsigned ge_prof_wait_from = p4_ge_prof ? tl_now() : 0; /* b711: the CPU's work on this list ends here */
     if (vertex_used > pipe_peak_v) pipe_peak_v = vertex_used;
+    if (vertex_used + flat_taken > pipe_peak_t) pipe_peak_t = vertex_used + flat_taken;
+    if (flat_taken > pipe_peak_top) pipe_peak_top = flat_taken;
     if (index_used > pipe_peak_i) pipe_peak_i = index_used;
     if (pipe) {
         /* frame N-1 on screen: this list may run and be handed to the flip thread. b115 hung here entering a battle
@@ -1677,6 +2038,8 @@ int func_003f79b0(void *raster, void *device, int flags)
                 break;
             }
         }
+        if (p4_ge_prof || gp_pending) /* b711: the GE is idle; the list's last signal, then its release */
+            ge_prof_present(ge_prof_wait_from, pipe);
         gate_at_present = 1; /* b364: with p4_list_double the only place the gate opens */
         gate_poll();
         gate_at_present = 0;
@@ -1716,6 +2079,7 @@ int func_003f79b0(void *raster, void *device, int flags)
     cache_frame++;
     swz_retry_frame(); /* b572 */
     pressure_flush_check(); /* b583 */
+    static_group_trim(); /* b763 */
     { void p4_mesh_cache_trim(void); p4_mesh_cache_trim(); } /* b572 */
     { extern volatile int p4_cache_flush_pending; extern unsigned p4_mesh_cache_release(void);
       if (p4_cache_flush_pending) p4_cache_flush_pending = 0, p4_mesh_cache_release(), load_release_pending = p4_load_release,
@@ -1819,6 +2183,14 @@ int func_003f79b0(void *raster, void *device, int flags)
         extern int p4_tex2d_census;
         if (p4_tex2d_census)
             p4_tex2d_census = 0, tex2d_report();
+        if (sphere_repairs || sphere_atomic_marks || sphere_culled) /* b703-b706 */
+            p4_log("sphere repair %d cull %d: geometries %u (game-doubled %u, other %u) atomics marked %u, atomics off the screen %u\n", p4_sphere_repair, p4_sphere_cull,
+                   sphere_repairs, sphere_repairs_model, sphere_repairs_other, sphere_atomic_marks, sphere_culled),
+                sphere_repairs = sphere_repairs_model = sphere_repairs_other = sphere_atomic_marks = sphere_culled = 0;
+        sphere_dbl_check("window"); /* b714 */
+        if (sphere_dbl_calls) /* b711 */
+            p4_log("sphere double %d: atomics %u doubled %u kept %u evicted %u nomem %u\n", p4_sphere_double, sphere_dbl_calls, sphere_dbl_done,
+                   sphere_dbl_kept, sphere_dbl_evicted, sphere_dbl_nomem), sphere_dbl_calls = sphere_dbl_done = sphere_dbl_kept = sphere_dbl_evicted = sphere_dbl_nomem = 0;
         if (p4_cull_back)
             p4_log("cull back %d: draws culled-mode %u\n", p4_cull_back, cull_back_draws), cull_back_draws = 0;
         if (keep_previous_copies)
@@ -1829,9 +2201,15 @@ int func_003f79b0(void *raster, void *device, int flags)
             p4_log("swz copy %d prescale %d: binds %u made %u prescaled %u (pack %u)\n", p4_swz_copy, p4_swz_prescale, swz_binds,
                    swz_made, swz_prescaled, sprite_pack_hits), swz_binds = swz_made = swz_prescaled = sprite_pack_hits = 0;
         p4_log("copy retry %d: refused %u retried %u\n", p4_copy_retry, copy_refused, copy_retried), copy_refused = copy_retried = 0; /* b572 */
-        p4_log("hwperf n=%u ms=%u cpu_us=%u ge_wait_us=%u present_us=%u\n",
+        /* b780: the window's clock (2026-12-07: that day's PSP runs were at 423 MHz; the target is 333). Another clock
+           (a plugin, the PSPLink shell) is set back to 333 and counted. */
+        int mhz = scePowerGetCpuClockFrequencyInt();
+        static unsigned clock_resets;
+        if (mhz != 333 && p4_clock_hold)
+            scePowerSetClockFrequency(333, 333, 166), clock_resets++;
+        p4_log("hwperf n=%u ms=%u cpu_us=%u ge_wait_us=%u present_us=%u mhz=%d resets=%u\n",
                samples, (after_present - window_start) / 1000,
-               cpu_us / samples, ge_us / samples, vblank_us / samples);
+               cpu_us / samples, ge_us / samples, vblank_us / samples, mhz, clock_resets);
         samples = cpu_us = ge_us = vblank_us = 0;
         window_start = after_present;
     }
@@ -1853,17 +2231,31 @@ int func_003f79b0(void *raster, void *device, int flags)
         { void p4_mem_audit_report(void); p4_mem_audit_report(); } /* b584 */
         { extern int p4_mem_audit; void p4_mem_audit_textures(void); if (p4_mem_audit) p4_mem_audit_textures(); } /* b586 */
         p4_log("frames %d atomics %d skipped %d ptanks %d/%d sectors %d skinned %d other %d tests %d out %d af48 %d\n", frames, atomics_drawn, atomics_skipped, ptanks_drawn, particles_drawn, sectors_drawn, skinned_drawn, pipeline_other, frustum_tests, frustum_out, G32(0xaf48 - 0x10000));
-        p4_log("display list peak %u of %u words; draws refused for room %u\n", list_peak_words, (unsigned)LIST_WORDS, list_refused_draws);
+        p4_log("display list peak %u of %u words; draws refused for room %u (3d %u world %u 2d %u im3d %u fx %u env %u)\n",
+               list_peak_words, (unsigned)LIST_WORDS, list_refused_draws, lk_refused[LK_3D], lk_refused[LK_WORLD],
+               lk_refused[LK_2D], lk_refused[LK_IM3D], lk_refused[LK_FX], lk_refused[LK_ENV]);
+        p4_log("display list blocks %u largest %u words; from the vertex pool %u (%u words), lost %u; given back %u words; "
+               "overruns %u\n", list_blocks, list_block_max / 4, list_spills, list_spill_words, list_lost, list_given_back,
+               list_overruns);
+        if (list_peak_words) {
+            list_kinds_log("display list peak frame: ", lk_peak, lk_peak_blocks);
+            lk_top_log("display list peak frame top: ", lk_peak_top);
+        }
         list_peak_words = list_refused_draws = 0;
+        memset(lk_refused, 0, sizeof lk_refused);
+        list_blocks = list_block_max = list_spills = list_spill_words = list_lost = list_given_back = list_unused_kept = 0;
         p4_log("guard near_drop %d dropped %u; on %d meshes %d clipped %d dropped %d spheres %d vertices %d uvrebase %d uvmemo %d hits %u dstalpha_skipped %d\n", p4_guard_near_drop, guard_near_dropped, p4_guard_clip, guard_meshes, guard_clipped, guard_dropped, guard_spheres, guard_vertices, uv_rebased, p4_uv_memo, uv_memo_hits, dst_alpha_skipped);
         guard_big_report();
+        { void p4_guard_runs_report(void); p4_guard_runs_report(); } /* b750 guard.h */
         if (guard_pool_recovered || guard_pool_exhausted) {
             p4_log("guard pool recovered %u exhausted %u\n", guard_pool_recovered, guard_pool_exhausted);
             guard_pool_recovered = guard_pool_exhausted = 0;
         }
         uv_memo_hits = 0;
         if (rtt_passes)
-            p4_log("rtt passes %u clears %u atomics %u 2d %u sampled %u\n", rtt_passes, rtt_clears, rtt_atomics, rtt_2d, rtt_sampled);
+            p4_log("rtt passes %u clears %u atomics %u 2d %u sampled %u; shadow reuse %d: reused %u full %u\n", rtt_passes, rtt_clears,
+                   rtt_atomics, rtt_2d, rtt_sampled, p4_shadow_reuse, shadow_reused, shadow_full);
+        shadow_reused = shadow_full = 0;
         for (int i = 0; p4_rtt_census && rtt_census && i < RTT_CENSUS && rtt_census[i].g; i++) /* b401 */
             p4_log("rtt census %d: geometry %p vertices %d %s into %dx%d, %u calls per 256 frames\n", i, rtt_census[i].g,
                    rtt_census[i].verts, rtt_census[i].skinned ? "skinned" : "static", rtt_census[i].w, rtt_census[i].h, rtt_census[i].calls);
@@ -1875,13 +2267,14 @@ int func_003f79b0(void *raster, void *device, int flags)
         { extern void p4_matfx_report(void); p4_matfx_report(); }
         { extern unsigned p4_gs_alpha_splits(void); unsigned n = p4_gs_alpha_splits(); if (n) p4_log("gs alpha fb_only splits %u\n", n); }
         p4_log("guard near_ge %d triangles %u clip_fast %d checks %u diffs %u gnear %d offscreen %u\n", p4_guard_near_ge, guard_near_ge, p4_guard_clip_fast, guard_clip_checks, guard_clip_diffs, p4_guard_gnear, guard_offscreen);
-        p4_log("guard boxes %d meshes whole %u chunks inside %u partial %u culled %u builds %u lazy vertices %u vfpu %d checks %u diffs %u\n", p4_guard_boxes, guard_box_whole, guard_box_inside, guard_box_partial, guard_box_culled, guard_box_builds, guard_lazy_vertices, p4_guard_box_vfpu, guard_box_checks, guard_box_diffs);
+        p4_log("guard boxes %d meshes whole %u chunks inside %u partial %u culled %u builds %u lazy vertices %u vfpu %d checks %u diffs %u batch %d meshes %u vertices %u\n", p4_guard_boxes, guard_box_whole, guard_box_inside, guard_box_partial, guard_box_culled, guard_box_builds, guard_lazy_vertices, p4_guard_box_vfpu, guard_box_checks, guard_box_diffs, p4_guard_batch, guard_batch_meshes, guard_batch_vertices);
         guard_box_checks = guard_box_diffs = 0;
         guard_near_ge = guard_clip_checks = guard_clip_diffs = guard_offscreen = 0;
         p4_log("guard small %d chunks %u whole %u; box rebuilds of the same mesh %u\n", p4_guard_small, guard_small_chunks, guard_small_whole, guard_box_same);
         guard_result_report();
         guard_box_same = 0;
         guard_box_whole = guard_box_inside = guard_box_partial = guard_box_culled = guard_box_builds = guard_lazy_vertices = 0;
+        guard_batch_meshes = guard_batch_vertices = 0;
         guard_small_chunks = guard_small_whole = 0;
         struct mallinfo heap = mallinfo();
         /* b114 set the budget to what the cache held when the heap was short; during a load that was 0 and the cache
@@ -1965,6 +2358,7 @@ int func_003f79b0(void *raster, void *device, int flags)
         cover_report(256);
         far_lod_report();
         sl_report();
+        cc_report(); /* b761 */
         { void p4_wd_report(void), p4_col_report(void); p4_wd_report(); p4_col_report(); }
         ds_report();
         flat_report();
@@ -1978,6 +2372,7 @@ int func_003f79b0(void *raster, void *device, int flags)
         morph_drawn = morph_moving = 0;
         other_report(256);
         hanim_report();
+        { void p4_prim_merge_report(void); p4_prim_merge_report(); } /* b827 */
         census2d_report(256);
         translucent_report();
         {
@@ -2002,11 +2397,18 @@ int func_003f79b0(void *raster, void *device, int flags)
             if (p4_mem_audit)
                 p4_log("memaudit pools since boot: vertices %d of %d indices %d of %d\n", boot_v, vertex_cap, boot_i, index_cap);
         }
-        p4_log("pipeline %d peak vertices %d/%d indices %d/%d texture waits %u\n", p4_pipeline, pipe_peak_v, vertex_cap, pipe_peak_i, index_cap, texture_waits);
+        { /* b817: the pool's whole use a frame (the bottom's vertices and the top's flat copies and list spills) */
+            static int boot_t;
+            if (pipe_peak_t > boot_t) boot_t = pipe_peak_t;
+            p4_log("pipeline %d peak vertices %d/%d indices %d/%d texture waits %u; pool with top %d (top %d), since boot %d\n", p4_pipeline,
+                   pipe_peak_v, vertex_cap, pipe_peak_i, index_cap, texture_waits, pipe_peak_t, pipe_peak_top, boot_t);
+        }
         p4_log("flip event %d: idle wakeups %u error %x; list cached %d writebacks %u\n", p4_flip_event, flip_wakeups, flip_event_error, p4_list_cached, list_writebacks);
         p4_log("frameskip %d max %d: ticks %u skipped %u debt_us %d cap %d\n", p4_frameskip, p4_frameskip_max, skip_ticks, skipped_frames, skip_debt_us, skip_cap);
         skip_ticks = skipped_frames = 0;
-        p4_log("frameskip bones %d: bone updates skipped %u\n", p4_frameskip_bones, skipped_bone_updates);
+        p4_log("frameskip bones %d: bone updates skipped %u; look skip %d: skipped %u caught up %u\n", p4_frameskip_bones,
+               skipped_bone_updates, p4_look_skip, look_skipped, look_caught_up);
+        look_skipped = look_caught_up = 0;
         p4_log("hanim nan fix: frames fixed %u, nan right after update %u; bone check %d: bad bone matrices %u\n", hanim_nan_fixed, hanim_nan_after_update, p4_bone_check, bone_bad_count);
         { extern unsigned p4_hanim_equal_keys[2];
           p4_log("hanim key span: equal-time keys plain %u compressed %u\n", p4_hanim_equal_keys[0], p4_hanim_equal_keys[1]);
@@ -2024,7 +2426,7 @@ int func_003f79b0(void *raster, void *device, int flags)
         list_writebacks = 0;
         texture_waits = 0;
         flip_wakeups = 0;
-        pipe_peak_v = pipe_peak_i = 0;
+        pipe_peak_v = pipe_peak_i = pipe_peak_t = pipe_peak_top = 0;
         guard_memo_hits = guard_check_diffs = 0;
         cache_hits = cache_builds = cache_misses = cache_noslot = 0;
         if (current_camera)
@@ -2120,6 +2522,7 @@ int p4_state_cache = 1; /* 0: every state sent every time, as b77 */
 int p4_draw_batch = 8;  /* mesh draws between stall-address updates; 1: every draw, as b77 */
 static int gu_mesh_mode;
 static int gu_fog_active; /* b322: GU_FOG is on for a 3D mesh draw */
+enum { SCENE_LIGHT_WORDS = 15, GE_LIGHT_KEY = 3 + SCENE_LIGHT_WORDS + 1 }; /* bind_ge_light: colour, ka, kd, SceneLight, 0 */
 static struct {
     unsigned enabled, known; /* one bit per GU state */
     int alpha_known, alpha_func, alpha_ref;
@@ -2128,7 +2531,7 @@ static struct {
     int pixel_known; unsigned pixel;
     int stencil_known; unsigned stencil_ref;
     int tex_known, tex_wrap; const void *tex_raster, *tex_pixels, *tex_palette; unsigned tex_generation;
-    int light_known; unsigned light_key[13];
+    int light_known; unsigned light_key[GE_LIGHT_KEY];
     int camera_known; unsigned camera_key[14], camera_far, camera_pos[3];
     int texscale_known;
 } gs;
@@ -2156,19 +2559,73 @@ P4_HOT static int gate_poll(void)
    sprites): while the pipeline gate is closed that let the GE draw the next frame into the buffer on screen (b82:
    the screen flickered). Linked with --wrap: the same jump over the block, without the stall update. */
 void *__real_sceGuGetMemory(int size);
+static unsigned *gm_block, *gm_next; /* b721: the last block taken from the list, while nothing follows it */
+static int sl_recording, sk_recording, flat_hold; /* defined with p4_flat_all below */
+/* b721: a block from the top of this frame's vertex pool (as p4_flat_all's copies), written through the uncached
+   alias: the callers fill it and draw from it without a writeback. Its first and last lines are its own (the pool top
+   holds cached scratch: skin_tmp). Not while a list records: a recording keeps its words past the frame. */
+static void *list_spill(int bytes)
+{
+    if (sl_recording || sk_recording || flat_hold)
+        return 0;
+    unsigned top = (unsigned)(vertex_pool + vertex_cap), end = (unsigned)(vertex_pool + vertex_cap - flat_taken) & ~63u;
+    unsigned at = (end - bytes) & ~63u;
+    int taken = (int)((top - at + sizeof(Vertex3D) - 1) / sizeof(Vertex3D));
+    if (vertex_used + 4096 + taken > vertex_cap) /* the slack p4_flat_all leaves for writers that fill first */
+        return 0;
+    flat_taken = taken;
+    sceKernelDcacheWritebackInvalidateRange((void *)at, end - at);
+    list_spills++, list_spill_words += bytes / 4, list_frame_pool += bytes / 4;
+    return (void *)(at | 0x40000000u);
+}
+/* b721: the unused end of the last block goes back to the list, while nothing was written after it and the GE has
+   not been let past its JUMP (static_world.h asks for its worst case) */
+static void list_give_back(void *block, void *end)
+{
+    if (!gm_block || block != gm_block)
+        return;
+    unsigned *at = gm_block - 2, *next = (unsigned *)(((unsigned)end + 3) & ~3u);
+    if (next < gm_block || next > gm_next)
+        return;
+    if (gu_list->current != gm_next || !list_cached_now || list_flushed > ((unsigned)gm_block & ~0x40000000u) - 8) {
+        list_unused_kept += gm_next - next, list_frame_unused += gm_next - next; /* b722: reserved, never written, still in the list */
+        return;
+    }
+    list_given_back += gm_next - next, list_frame_given += gm_next - next;
+    at[0] = 0x10u << 24 | ((unsigned)next >> 8 & 0xf0000);
+    at[1] = 0x08u << 24 | ((unsigned)next & 0xffffff);
+    gu_list->current = next;
+    gm_block = 0;
+}
 void *__wrap_sceGuGetMemory(int size)
 {
+    size = (size + 3) & ~3;
+    gm_block = 0;
+    list_blocks++, list_block_words += size / 4;
+    if ((unsigned)size > list_block_max)
+        list_block_max = size;
+    /* b721: past the 3D limit a block takes no more list words: the 2D still to come needs them */
+    if (in_frame && list_used() + size / 4 + 2 > LIST_CAP - LIST_RESERVE) {
+        void *p = list_spill(size);
+        if (p)
+            return p;
+        if (lh_on)
+            lh_refused(LK_OTHER, LIST_CAP - LIST_RESERVE, size / 4, "block: vertex pool full");
+        /* ponytail: list reserve and pool both full (not seen): the block goes on into the tail; past the end it is
+           an overrun, logged at present. A spare buffer would cost .bss, which has under 100 KB left. */
+        list_lost += list_used() + size / 4 + 2 > LIST_CAP - LIST_TAIL;
+    }
     /* cached list (b127): the real one moves the stall, so the wrapper writes back, before the caller fills the
        block; its vertices then stayed in the cache past list_flushed (b126: 2D glitches in the save menu). Without
        the stall move the next one writes the block back with the draw that reads it. */
     if (!gate_closed && !list_cached_now)
         return __real_sceGuGetMemory(size);
-    size = (size + 3) & ~3;
     unsigned *at = gu_list->current;
     unsigned *next = (unsigned *)((unsigned)at + size + 8);
     at[0] = 0x10u << 24 | ((unsigned)next >> 8 & 0xf0000);
     at[1] = 0x08u << 24 | ((unsigned)next & 0xffffff);
     gu_list->current = next;
+    gm_block = at + 2, gm_next = next;
     return at + 2;
 }
 P4_HOT static void stall_flush(void)
@@ -2382,8 +2839,8 @@ static int sl_recording, sk_recording;
 static int flat_hold; /* a GeCall record (p4_mesh_call, p4_skin_call) is being made: its words are CALLed in later frames */
 static int compact_room(unsigned bytes)
 {
-    unsigned used = (((unsigned)gu_list->current & ~0x40000000u) - ((unsigned)list & ~0x40000000u)) / 4;
-    return used < LIST_WORDS - LIST_RESERVE && bytes / 4 <= LIST_WORDS - LIST_RESERVE - used;
+    unsigned used = list_used();
+    return used < LIST_CAP - LIST_RESERVE && bytes / 4 <= LIST_CAP - LIST_RESERVE - used;
 }
 
 static int vt_stride(unsigned vt)
@@ -2597,13 +3054,15 @@ static unsigned ge_time_end(int started, int category)
    Time cards already do in Im3D (b?): 1 culls with CCW as the front face, 2 with CW, 0 never culls (as before). The
    limousine floor patch (Velvet Room, 4-vertex lit untextured quad, normals down) is coplanar with the carpet: a back
    face from the camera, drawn over the carpet with culling off. */
-int p4_cull_back = 3; /* b382: 3 by default (Velvet Room PSP: the patch gone, CCW front). b505 tried 1 again: the living-room window lost its white glare as on the PS2, but walls and curtains lost every other triangle (holes, sawtooth) in the 4/16 evening: back to 3 */
+int p4_cull_back = 1; /* 1: honour RenderWare's rwCULLMODECULLBACK (CCW front) now that guard.h preserves odd-triangle winding in unpacked strips (#36, #27) */
 static void bind_depth(void)
 {
     /* 3 and 4: only lit, untextured meshes without prelight (the f73 class of the limousine floor patch), CCW / CW */
     int cull = p4_cull_back && gu_mesh_mode && render_state[RS_CULLMODE] == 2;
     if (cull && p4_cull_back >= 3) {
-        cull = cull_atomic_flags >= 0 && (cull_atomic_flags & 0x2c) == 0x20;
+        cull = cull_class(cull_atomic_flags);
+    } else if (cull && cull_atomic_field && !p4_cull_char_field && cull_atomic_flags >= 0 && (cull_atomic_flags & 0x2c) == 0x24) {
+        cull = 0; /* b821: b818's field exemption holds in modes 1/2 too (4/16 hero's room curtains, class 0x24 in the pack) */
     }
     if (cull) {
         sceGuFrontFace(p4_cull_back == 2 || p4_cull_back == 4 ? GU_CW : GU_CCW);
@@ -3134,7 +3593,13 @@ void p4_draw_cri_logo(int texture)
 }
 typedef struct { void *parentGeom; float sphere[4]; V3 *verts; V3 *normals; } MorphTarget;
 typedef struct { void *texture; unsigned colour; void *pipeline; float ambient, specular, diffuse; } Material;
-typedef struct { V3 ambient, diffuse, direction; } SceneLight;
+/* b633: two directional lights (the PS2 lights a battle's atomics with B and C) on GE lights 0 and 1; a zero colour is
+   no light. Lights 2 and 3 stay free: env_list.h generates its texture coordinates from their positions. */
+typedef struct { V3 ambient, diffuse, direction, diffuse2, direction2; } SceneLight;
+_Static_assert(sizeof(SceneLight) == SCENE_LIGHT_WORDS * 4, "SceneLight: GE_LIGHT_KEY");
+enum { SCENE_DIRS = 2 };
+static inline V3 *scene_dir(const SceneLight *l, int i) { return (V3 *)(i == 0 ? &l->direction : &l->direction2); }
+static inline V3 *scene_dir_colour(const SceneLight *l, int i) { return (V3 *)(i == 0 ? &l->diffuse : &l->diffuse2); }
 typedef struct { unsigned short *indices; int numIndices; Material *material; } Mesh;
 typedef struct { unsigned flags; unsigned short numMeshes, serial; unsigned totalIndices, firstMeshOffset; } MeshHeader;
 typedef struct {
@@ -3375,7 +3840,9 @@ static void *atomic_draw(void *atomic, Geometry *g, char *frame, const Matrix *m
 /* b425 (with p4_model_census): the tick each frame root last had an atomic drawn on the screen (not into a camera
    texture). The game's frustum test runs before this callback: a root that is not here was not on screen. */
 enum { DRAWN_ROOTS = 1024 };
-static struct { const void *root; unsigned tick; } drawn_root[DRAWN_ROOTS];
+typedef struct { const void *root; unsigned tick; } VuDrawnRoot[DRAWN_ROOTS]; /* b760: in the image's VU block (vu_place.h) */
+_Static_assert(sizeof(VuDrawnRoot) <= VU_DRAWN_ROOT_SIZE, "vu_place.h: drawn_root grew");
+#define drawn_root VU_PLACE(VuDrawnRoot, VU_DRAWN_ROOT)
 static int drawn_slot(const void *root) { return ((unsigned)root >> 4) * 2654435761u >> 22; } /* 10 bits */
 static unsigned drawn_tick_of(const void *root)
 {
@@ -3396,6 +3863,89 @@ static void drawn_note(void *atomic)
             return;
         }
 }
+#ifdef P4_HW_PROFILE
+/* b633 p4_probe_light 1: each new lit or env-mapped geometry once (flags, prelit range, every material with its
+   texture, colour, ka, kd and MatFX env coefficient), and the lights each time they change (docs/lighting.md). */
+int p4_probe_light = 0;
+static int matfx_geometry_env(const Geometry *g);
+static void probe_light(const Geometry *g, const V3 *normals)
+{
+    static const Geometry **seen; /* heap: .bss is full */
+    static int count;
+    static SceneLight last;
+    if (p4_probe_light == 2 || p4_probe_light == 4) /* 2 (4): forget the geometries seen so far, then go on as 1 (3) */
+        count = 0, p4_probe_light--;
+    if (!seen && !(seen = calloc(512, sizeof *seen)))
+        return;
+    SceneLight l = scene_lights();
+    if (memcmp(&l, &last, sizeof l)) {
+        last = l;
+        p4_log("light now world %08x amb %d %d %d d0 %d %d %d at %d %d %d d1 %d %d %d at %d %d %d (/1000)\n",
+               R32(0x8872e4), (int)(l.ambient.x * 1000), (int)(l.ambient.y * 1000), (int)(l.ambient.z * 1000),
+               (int)(l.diffuse.x * 1000), (int)(l.diffuse.y * 1000), (int)(l.diffuse.z * 1000),
+               (int)(l.direction.x * 1000), (int)(l.direction.y * 1000), (int)(l.direction.z * 1000),
+               (int)(l.diffuse2.x * 1000), (int)(l.diffuse2.y * 1000), (int)(l.diffuse2.z * 1000),
+               (int)(l.direction2.x * 1000), (int)(l.direction2.y * 1000), (int)(l.direction2.z * 1000));
+    }
+    if (!(g->flags & 0x20) && !matfx_geometry_env(g))
+        return;
+    for (int i = 0; i < count; i++)
+        if (seen[i] == g)
+            return;
+    if (count == 512)
+        return;
+    seen[count++] = g;
+    unsigned lo = 0xffffffff, hi = 0;
+    for (int j = 0; g->preLit && j < g->numVertices; j++)
+        for (int s = 0; s < 32; s += 8) {
+            unsigned c = g->preLit[j] >> s & 255;
+            if (c < (lo >> s & 255)) lo = (lo & ~(255u << s)) | c << s;
+            if (c > (hi >> s & 255)) hi = (hi & ~(255u << s)) | c << s;
+        }
+    p4_log("light geom %08x flags %02x v%d skin %d normals %d drawn lit %d prelit %d lo %08x hi %08x\n", (unsigned)g, g->flags & 0xff, g->numVertices,
+           SKIN_OF_GEOMETRY(g) != 0, g->morphTarget->normals != 0, normals != 0, g->preLit != 0, g->preLit ? lo : 0, g->preLit ? hi : 0);
+    const Mesh *m = (const Mesh *)((const char *)g->mesh + sizeof(MeshHeader) + g->mesh->firstMeshOffset);
+    for (unsigned i = 0; i < g->mesh->numMeshes && i < 8; i++) {
+        const Material *mt = m[i].material;
+        const unsigned char *e = matfx_env_entry(mt);
+        const void *tx = mt->texture;
+        p4_log("light geom %08x mesh %u %-24.24s colour %08x ka %d kd %d env %d coef %d/1000 fbalpha %d\n", (unsigned)g, i,
+               tx ? (const char *)tx + 0x10 : "-", mt->colour, (int)(mt->ambient * 1000), (int)(mt->diffuse * 1000), e != 0,
+               e ? (int)(*(const float *)(e + 8) * 1000) : 0, e ? *(const int *)(e + 0xc) : 0);
+        /* the mesh's normals: |N| range, short ones, their mean, and the mean position (face spots, docs/lighting.md) */
+        const V3 *nv = g->morphTarget->normals, *pv = g->morphTarget->verts;
+        if (!nv || !m[i].numIndices)
+            continue;
+        float lmin = 1e30f, lmax = 0, s[3] = { 0, 0, 0 }, p[3] = { 0, 0, 0 };
+        int shorts = 0, n = m[i].numIndices;
+        for (int k = 0; k < n; k++) {
+            const V3 *a = &nv[m[i].indices[k]], *b = &pv[m[i].indices[k]];
+            float len = sqrtf(a->x * a->x + a->y * a->y + a->z * a->z);
+            lmin = len < lmin ? len : lmin, lmax = len > lmax ? len : lmax, shorts += len < 0.5f;
+            s[0] += a->x, s[1] += a->y, s[2] += a->z, p[0] += b->x, p[1] += b->y, p[2] += b->z;
+        }
+        p4_log("light geom %08x mesh %u normals |n| %d-%d short %d/%d mean %d %d %d at %d %d %d (/1000)\n", (unsigned)g, i,
+               (int)(lmin * 1000), (int)(lmax * 1000), shorts, n, (int)(s[0] / n * 1000), (int)(s[1] / n * 1000),
+               (int)(s[2] / n * 1000), (int)(p[0] / n * 1000), (int)(p[1] / n * 1000), (int)(p[2] / n * 1000));
+        const char *name = tx ? (const char *)tx + 0x10 : "";
+        if (p4_probe_light < 3 || !(strstr(name, "face") || strstr(name, "eye") || strstr(name, "mauth") || strstr(name, "hair")))
+            continue;
+        extern int p4_log_sync;
+        int sync = p4_log_sync;
+        p4_log_sync = 1; /* thousands of lines: the ring would drop them */
+        for (int k = 0; k < n; k++) { /* 3: every vertex of the face, eye, mouth and hair meshes, once per index run */
+            int v = m[i].indices[k], dup = 0;
+            for (int q = 0; q < k && !dup; q++)
+                dup = m[i].indices[q] == v;
+            if (!dup)
+                p4_log("light vert %08x %u %d p %d %d %d n %d %d %d\n", (unsigned)g, i, v, (int)(pv[v].x * 1000),
+                       (int)(pv[v].y * 1000), (int)(pv[v].z * 1000), (int)(nv[v].x * 1000), (int)(nv[v].y * 1000),
+                       (int)(nv[v].z * 1000));
+        }
+        p4_log_sync = sync;
+    }
+}
+#endif
 P4_HOT void *func_003be9f0(void *atomic)
 {
     if (SKIPPING)
@@ -3405,7 +3955,9 @@ P4_HOT void *func_003be9f0(void *atomic)
         drawn_note(atomic);
 #endif
     prof_begin(PROF_ATOMIC);
+    unsigned p4sk = P4_SUB_BEGIN(); /* b827: 0x100 the whole atomic render */
     void *r = atomic_render_body(atomic);
+    P4_SUB_END(p4sk, 0x100);
     prof_end(PROF_ATOMIC);
     return r;
 }
@@ -3477,6 +4029,16 @@ int p4_matfx_env_vfpu_check = 0;
 #else
 enum { p4_matfx_env_vfpu_check = 0 };
 #endif
+/* b633: the env pass of a geometry p4_light_char lights (no prelight): the PS2 draws it with the lit vertex colour (GS dump:
+   both passes carry the same RGBAQ), times the coefficient. Set by atomic_draw around the pass; 0: white, as b632. */
+static const SceneLight *env_light;
+static unsigned matfx_env_lit_vertices;
+/* b756 p4_matfx_env_lit_vfpu 1: a lit env pass takes the coordinates from matfx_env_fill_vfpu (b593's loop, checked on the
+   PSP) and computes only the lit colour per vertex in the scalar loop's formula; the square root and the division per
+   vertex leave the scalar loop. Same coordinates as the unlit VFPU path, same colours as the scalar loop. 0: the scalar
+   loop for lit passes, as b755. */
+int p4_matfx_env_lit_vfpu = 1;
+static unsigned matfx_env_lit_fast;
 static unsigned matfx_env_checked, matfx_env_colour_diffs;
 static float matfx_env_max_diff;
 static unsigned matfx_env_colour(unsigned prelit, int has, unsigned material_colour, float coef)
@@ -3566,9 +4128,20 @@ static void matfx_env_pass(const Geometry *g, const V3 *positions, const V3 *nor
         unsigned material_colour = modulate ? mesh->material->colour | 0xff000000 : 0xffffffff;
         Vertex3D *v = vertex_pool + vertex_used;
         vertex_used += count;
-        if (p4_matfx_env_vfpu)
-            matfx_env_fill_vfpu(v, positions, normals, g->preLit, count, r, material_colour, coef);
-        for (int j = 0; p4_matfx_env_vfpu_check && p4_matfx_env_vfpu && j < count; j++) {
+        ShadeSetup lk;
+        if (env_light) /* lit: the scalar loop below, colour per vertex */
+            shade_setup(&lk, model, mesh->material, env_light);
+        int lit_fast = env_light && p4_matfx_env_vfpu && p4_matfx_env_lit_vfpu;
+        if (p4_matfx_env_vfpu && (!env_light || lit_fast))
+            matfx_env_fill_vfpu(v, positions, normals, env_light ? 0 : g->preLit, count, r, material_colour, coef);
+        for (int j = 0; lit_fast && j < count; j++) { /* b756: the scalar loop's colour, the coordinates from the VFPU */
+            unsigned base = modulate_colour(shade_fast(0xff000000, &normals[j], &lk), material_colour), c = 0xff000000;
+            for (int s = 0; s < 24; s += 8)
+                c |= (unsigned)((base >> s & 0xff) * coef + 0.5f) << s;
+            v[j].colour = c;
+        }
+        matfx_env_lit_fast += lit_fast ? count : 0;
+        for (int j = 0; p4_matfx_env_vfpu_check && p4_matfx_env_vfpu && (!env_light || lit_fast) && j < count; j++) {
             const V3 *n = &normals[j];
             float q[3], l = 0;
             for (int a = 0; a < 3; a++)
@@ -3576,10 +4149,10 @@ static void matfx_env_pass(const Geometry *g, const V3 *positions, const V3 *nor
             float k = l > 1e-12f ? 0.5f / sqrtf(l) : 0, du = fabsf(0.5f + q[0] * k - v[j].u), dv = fabsf(0.5f + q[1] * k - v[j].v);
             if (!(du <= matfx_env_max_diff)) matfx_env_max_diff = du;
             if (!(dv <= matfx_env_max_diff)) matfx_env_max_diff = dv;
-            matfx_env_colour_diffs += v[j].colour != matfx_env_colour(g->preLit ? g->preLit[j] : 0, g->preLit != 0, material_colour, coef);
+            matfx_env_colour_diffs += !env_light && v[j].colour != matfx_env_colour(g->preLit ? g->preLit[j] : 0, g->preLit != 0, material_colour, coef);
             matfx_env_checked++;
         }
-        for (int j = 0; j < count && !p4_matfx_env_vfpu; j++) {
+        for (int j = 0; j < count && (!p4_matfx_env_vfpu || (env_light && !lit_fast)); j++) {
             const V3 *n = &normals[j];
             float x = n->x * r[0][0] + n->y * r[1][0] + n->z * r[2][0];
             float y = n->x * r[0][1] + n->y * r[1][1] + n->z * r[2][1];
@@ -3588,7 +4161,8 @@ static void matfx_env_pass(const Geometry *g, const V3 *positions, const V3 *nor
             float k = l > 1e-12f ? 0.5f / sqrtf(l) : 0;
             v[j].u = 0.5f + x * k;
             v[j].v = 0.5f + y * k;
-            unsigned base = modulate_colour(g->preLit ? double_colour(g->preLit[j]) : 0xffffffff, material_colour);
+            unsigned base = modulate_colour(env_light ? shade_fast(0xff000000, n, &lk) : g->preLit ? double_colour(g->preLit[j]) : 0xffffffff,
+                                            material_colour);
             unsigned c = 0xff000000;
             for (int s = 0; s < 24; s += 8)
                 c |= (unsigned)((base >> s & 0xff) * coef + 0.5f) << s;
@@ -3597,6 +4171,7 @@ static void matfx_env_pass(const Geometry *g, const V3 *positions, const V3 *nor
             v[j].y = positions[j].y;
             v[j].z = positions[j].z;
         }
+        matfx_env_lit_vertices += env_light ? count : 0;
         sceKernelDcacheWritebackRange(v, count * sizeof *v);
         sceKernelDcacheWritebackRange(mesh->indices, mesh->numIndices * 2);
         if (!ready) {
@@ -3626,6 +4201,10 @@ static void matfx_env_pass(const Geometry *g, const V3 *positions, const V3 *nor
 void p4_matfx_report(void)
 {
     el_report();
+    if (p4_light_world || p4_light_char) /* b633 */
+        p4_log("light world %d char %d: world reads %u, none (old globals) %u, directionals over %d dropped %u\n", p4_light_world, p4_light_char,
+               light_world_calls, light_world_none, SCENE_DIRS, light_world_dirs_dropped);
+    light_world_calls = light_world_none = light_world_dirs_dropped = 0;
     if (matfx_env_atomics || matfx_env_no_normals || matfx_env_ge_skin)
         p4_log("matfx env %d atomics %u draws %u vertices %u no normals %u ge skin %u; on the GE %d: batches %u\n", p4_matfx_env, matfx_env_atomics,
                matfx_env_draws, matfx_env_vertices, matfx_env_no_normals, matfx_env_ge_skin, p4_matfx_env_ge, matfx_env_ge_draws);
@@ -3633,13 +4212,17 @@ void p4_matfx_report(void)
         p4_log("matfx env vfpu check: vertices %u, largest uv difference %d/1e6, colours differing %u\n", matfx_env_checked,
                (int)(matfx_env_max_diff * 1e6f), matfx_env_colour_diffs);
     matfx_env_checked = matfx_env_colour_diffs = 0, matfx_env_max_diff = 0;
-    if (matfx_env_atomics)
-        p4_log("matfx env skinned atomics %u (lit %u)\n", matfx_env_skinned, matfx_env_skinned_lit);
-    matfx_env_ge_draws = matfx_env_skinned = matfx_env_skinned_lit = 0;
+    if (matfx_env_atomics || matfx_env_skinned)
+        p4_log("matfx env skinned atomics %u (lit %u), lit env vertices %u (VFPU coordinates %u, p4_matfx_env_lit_vfpu %d), lit GE env batches %u (p4_matfx_env_ge_lit %d), from groups %u (p4_matfx_env_grp %d)\n",
+               matfx_env_skinned, matfx_env_skinned_lit, matfx_env_lit_vertices, matfx_env_lit_fast, p4_matfx_env_lit_vfpu, matfx_env_ge_lit_draws, p4_matfx_env_ge_lit,
+               matfx_env_ge_grp_draws, p4_matfx_env_grp);
+    matfx_env_lit_vertices = matfx_env_lit_fast = 0;
+    matfx_env_ge_draws = matfx_env_ge_lit_draws = matfx_env_ge_grp_draws = matfx_env_skinned = matfx_env_skinned_lit = 0;
     matfx_env_atomics = matfx_env_draws = matfx_env_vertices = matfx_env_no_normals = matfx_env_ge_skin = 0;
 }
 
 #include "fx_direct.h"
+#include "fx_keys.h" /* b823 */
 
 /* b511 diagnostic: geometries whose RenderWare bounding sphere does not hold all their vertices. The PS2 sends an
    atomic whose sphere is wholly inside the view to its non-clipping VU code, which drops triangles crossing the near
@@ -3675,6 +4258,10 @@ static void sphere_lie_check(const Geometry *g, char *frame)
         if (sphere_lie_seen[k].over > 1.02f)
             p4_log("sphere lie: geometry %p v%d sphere %d %d %d r %d, farthest vertex %d%% of r\n", (const void *)g, g->numVertices,
                    (int)s[0], (int)s[1], (int)s[2], (int)s[3], (int)(sphere_lie_seen[k].over * 100));
+        else if (sphere_lie_seen[k].over < 0.5f) /* b701: a sphere far larger than its vertices (radius in the millions) */
+            p4_log("sphere loose: geometry %p v%d meshes %d flags %x sphere %d %d %d r bits %08x, farthest vertex %d/1000 of r (%d units)\n",
+                   (const void *)g, g->numVertices, g->mesh ? (int)g->mesh->numMeshes : -1, g->flags, (int)s[0], (int)s[1], (int)s[2],
+                   *(const unsigned *)&s[3], (int)(sphere_lie_seen[k].over * 1000), (int)(sphere_lie_seen[k].over * s[3]));
     }
     if (sphere_lie_seen[k].over <= 1.02f || !current_camera)
         return;
@@ -3697,6 +4284,166 @@ static void sphere_lie_check(const Geometry *g, char *frame)
         p4_log("sphere lie drawn: geometry %p sphere beyond near (centre %d, r %d), nearest vertex %d, near %d\n", (const void *)g,
                (int)zc, (int)(s[3] * scale), (int)zmin, (int)near);
 }
+/* b703 p4_sphere_repair: a geometry whose bounding sphere is absurd gets a true radius. PSP b702, the Junes food court
+   event (e164): the chairs (v478, 27 a frame) carry a radius of 7.7e9 and a 16-vertex prop (25 a frame) 1.4e9, against
+   57 and 41 units of vertices; every other geometry of Heaven, Junes and the event is within 2x. A sphere that large is
+   never inside the guard band, so every copy went through the CPU guard path, its static list was refused while
+   recording ("static guard lists ... not ready") and RenderWare's body drew it each frame: ~26 + 5 ms a frame. The
+   centre is kept (RenderWare sorts by it). Only one-target, unskinned geometries, so the morph target's vertices are
+   what is drawn. The PS2 sends such an atomic to its clipping VU code, which costs it nothing; the picture is the same.
+   Where it comes from (b707): the game's mdlDoubleAtomicEntryW (FUN_00477900) doubles the morph target's radius once
+   for every atomic made from a model, and the geometry is shared: on the disc the chair (FIELD/RMD/M009_012.RMD) has
+   radius 57.57, and 57.57 x 2^27 = 7.73e9 for 27 copies; the prop 41.9 x 2^25 = 1.4e9. Every model with one copy has
+   twice its radius (the "499/1000" geometries of the b702 census), which is what the game means.
+   2 (b707): a geometry whose radius is more than twice that (two doublings or more) gets 2 x its farthest vertex, as
+   one copy has; checked once per geometry and radius (a table keyed by both), so 3..20 copies are caught too.
+   1 (b703): only radii of 1e6 and more, set to 1 x the farthest vertex. 0: as b702. */
+int p4_sphere_repair = 2; /* b710: 2 measured on b709 (event, Heaven, Junes, tank: same frames and pictures, 3 battle geometries repaired) */
+enum { SPHERE_ABSURD = 1000000, SPHERE_SLOTS = 1024 }; /* units; the largest true sphere seen (sky domes) is ~20000 */
+static unsigned sphere_repairs, sphere_atomic_marks, sphere_culled, sphere_checks;
+int p4_sphere_cull = 0; /* b706: see atomic_render_body */
+typedef struct { const Geometry *g; unsigned bits; } SphereSeen;
+static SphereSeen *sphere_seen; /* heap: .bss is full */
+/* b711 p4_sphere_double: the cause at its source. mdlSetupPreparedModel (FUN_00477ca0) runs mdlDoubleAtomicEntryW
+   (FUN_00477900) over every atomic of a model it sets up: each morph target's radius x 2, interpolator flag 2 (the
+   atomic takes its sphere again). The decomp has no other caller and nothing that halves it again; the geometry is
+   shared by every copy of the model (RpClumpClone), so N copies leave 2^N x the disc's radius. One copy, 2x, is
+   what the game means (a margin for the PS2's culling; skinned models move their vertices beyond the bind pose).
+   0: the game's, every atomic doubles (b710 and before). 1: an unskinned one-target geometry is doubled once: the
+   radius after our doubling is kept per geometry (table below), a later copy finding that very radius leaves it.
+   A geometry freed and another made at the same address with a different radius is doubled again (its bits differ).
+   2: as 1 for every geometry (skinned, morphs). Either way the table counts the game's doublings per geometry, so a
+   repair (p4_sphere_repair) can say whether its geometry came through here ("sphere repair ... game x N"). */
+int p4_sphere_double = 0;
+enum { SPHERE_DBL_SLOTS = 2048, SPHERE_DBL_PROBE = 8 };
+typedef struct { const Geometry *g; unsigned bits, count; } SphereDouble;
+static SphereDouble *sphere_dbl; /* heap (24 KB): .bss is full */
+static unsigned sphere_dbl_calls, sphere_dbl_done, sphere_dbl_kept, sphere_dbl_evicted, sphere_dbl_nomem;
+static SphereDouble *sphere_dbl_find(const Geometry *g, int make)
+{
+    if (!sphere_dbl && (!make || !(sphere_dbl = calloc(SPHERE_DBL_SLOTS, sizeof *sphere_dbl)))) {
+        sphere_dbl_nomem += make;
+        return 0;
+    }
+    unsigned h = ((unsigned)g >> 4) * 2654435761u >> 21;
+    SphereDouble *empty = 0;
+    for (int i = 0; i < SPHERE_DBL_PROBE; i++) {
+        SphereDouble *e = &sphere_dbl[(h + i) & (SPHERE_DBL_SLOTS - 1)];
+        if (e->g == g)
+            return e;
+        if (!e->g && !empty)
+            empty = e;
+    }
+    if (!make)
+        return 0;
+    if (!empty) /* full run: the home slot goes; its geometry, if doubled again, is doubled once more (game behaviour) */
+        empty = &sphere_dbl[h & (SPHERE_DBL_SLOTS - 1)], sphere_dbl_evicted++;
+    empty->g = g, empty->bits = 0, empty->count = 0;
+    return empty;
+}
+/* b714 diagnostic (b711 crashed under memory pressure, b712 without the table and b713 with an unused block of the
+   same size did not): is the table freed or written by someone else? Logged once each. */
+extern void *p4_arena_watch;
+extern unsigned p4_arena_watch_ra, p4_arena_watch_hits;
+static unsigned sphere_dbl_bad_logged, sphere_dbl_free_logged;
+static void sphere_dbl_check(const char *when)
+{
+    if (!sphere_dbl)
+        return;
+    p4_arena_watch = sphere_dbl;
+    if (p4_arena_watch_hits && !sphere_dbl_free_logged++)
+        p4_log("TRACE sphere table %p FREED by someone (ra %08x, seen at %s)\n", (void *)sphere_dbl, p4_arena_watch_ra, when);
+    const ArenaBlock *b = (const ArenaBlock *)((const char *)sphere_dbl - 16);
+    unsigned bad = 0, first = 0, value = 0;
+    for (int i = 0; i < SPHERE_DBL_SLOTS; i++) {
+        unsigned v = (unsigned)sphere_dbl[i].g;
+        if (v && ((v & 3) || v < 0x08800000u || v >= 0x0c000000u)) /* 64 MB mode: RAM up to 0x0c000000 */
+            if (!bad++)
+                first = i, value = v;
+    }
+    if ((bad || (b->size & AB_FREE)) && sphere_dbl_bad_logged < 4) {
+        sphere_dbl_bad_logged++;
+        p4_log("TRACE sphere table %p at %s: block size %x%s, %u foreign entries (first slot %u: %08x %08x %08x)\n", (void *)sphere_dbl, when,
+               b->size, b->size & AB_FREE ? " FREE" : "", bad, first, value, sphere_dbl[first].bits, sphere_dbl[first].count);
+    }
+}
+void *mdlDoubleAtomicEntryW(void *atomic, void *context)
+{
+    (void)context;
+    Geometry *g = *(Geometry **)((char *)atomic + ATOMIC_GEOMETRY);
+    if (g && g->numMorphTargets > 0) {
+        sphere_dbl_calls++;
+        float *r0 = &g->morphTarget[0].sphere[3];
+        /* b715: the table only when this switch is on. b711 (table kept in mode 0 too, for the repair's "game xN")
+           crashed under memory pressure (pressure.sh, field 63, main camera's endUpdate 0x0f000000) 3 times of 3;
+           b712 (no table in mode 0), b713 (an unused block of the same size) and b714 (the table, watched: never
+           freed, never written by another) did not: a layout-sensitive fault elsewhere, see docs/sphere_repair.md. */
+        SphereDouble *e = p4_sphere_double ? sphere_dbl_find(g, 1) : 0;
+        int same = e && e->bits == *(const unsigned *)r0; /* the radius we left after the last doubling */
+        int once = p4_sphere_double >= 2 || (p4_sphere_double == 1 && g->numMorphTargets == 1 && !SKIN_OF_GEOMETRY(g));
+        if (once && same && e->count)
+            sphere_dbl_kept++;
+        else {
+            for (int k = 0; k < g->numMorphTargets; k++)
+                g->morphTarget[k].sphere[3] *= 2.0f;
+            sphere_dbl_done++;
+            if (e)
+                e->count = same ? e->count + 1 : 1;
+        }
+        if (e)
+            e->bits = *(const unsigned *)r0;
+    }
+    *(unsigned *)((char *)atomic + 0x4c) |= 2; /* rpINTERPOLATORDIRTYSPHERE, as the game */
+    return atomic;
+}
+static unsigned sphere_repairs_model, sphere_repairs_other; /* b711: repaired geometries the game doubled / did not */
+static void sphere_repair(Geometry *g)
+{
+    float *s = g->morphTarget->sphere;
+    if (g->numMorphTargets != 1 || SKIN_OF_GEOMETRY(g) || g->numVertices <= 0)
+        return;
+    unsigned bits = *(const unsigned *)&s[3];
+    SphereSeen *seen = 0;
+    if (p4_sphere_repair >= 2) {
+        if (!sphere_seen && !(sphere_seen = calloc(SPHERE_SLOTS, sizeof *sphere_seen)))
+            return;
+        seen = &sphere_seen[((unsigned)g >> 4) * 2654435761u >> 22];
+        if (seen->g == g && seen->bits == bits)
+            return;
+    }
+    sphere_checks++;
+    const V3 *v = g->morphTarget->verts;
+    float worst = 0;
+    for (int i = 0; i < g->numVertices; i++) {
+        float dx = v[i].x - s[0], dy = v[i].y - s[1], dz = v[i].z - s[2], d = dx * dx + dy * dy + dz * dz;
+        if (d > worst)
+            worst = d;
+    }
+    float far = sqrtf(worst) * 1.001f + 1e-3f;
+    float want = p4_sphere_repair >= 2 ? 2 * far : far;
+    int repair = p4_sphere_repair >= 2 ? !(s[3] <= 2.02f * want) : !(s[3] < (float)SPHERE_ABSURD);
+    if (repair && want < (float)SPHERE_ABSURD) {
+        /* b711: was it the game's doubling? The count is of doublings since the radius was last set by someone else
+           (a repair resets it). "not a model": no mdlDoubleAtomicEntryW for it, its radius was set by its owner
+           (eff_after.c writes 1e9 to its trail geometry every update; rings and wind rewrite their vertices): the
+           candidates for a wrong repair, logged every time (32 at most) */
+        const SphereDouble *e = sphere_dbl_find(g, 0);
+        unsigned doubled = e && e->bits == bits ? e->count : 0;
+        static unsigned other_logged;
+        if (doubled)
+            sphere_repairs_model++;
+        else
+            sphere_repairs_other++;
+        if (sphere_repairs++ < 16 || (!doubled && other_logged < 32))
+            other_logged += !doubled,
+            p4_log("sphere repair %d: geometry %p v%d centre %d %d %d radius bits %08x (%d) -> %d, %s x%u, ratio %d/10\n", p4_sphere_repair, (void *)g,
+                   g->numVertices, (int)s[0], (int)s[1], (int)s[2], bits, s[3] < 2e9f ? (int)s[3] : -1, (int)want,
+                   doubled ? "game" : !sphere_dbl ? "untracked (p4_sphere_double 0)" : e ? "not since set" : "not a model", doubled, s[3] < 2e9f ? (int)(s[3] * 10 / far) : -1);
+        s[3] = want;
+    }
+    if (seen)
+        seen->g = g, seen->bits = *(const unsigned *)&s[3];
+}
 int p4_shadow_draw_off = 0; /* b545 diagnostic: sheared character shadows (mdlUpdateDrawState) not drawn at all */
 /* 2026-11-30 census (docs/dissidia_012_render.md, GE MORPHWEIGHT): every 3D path (atomic_draw, static lists) takes
    morph target 0 only. Atomics drawn here whose geometry has more targets, and how many of them RW's interpolator
@@ -3716,9 +4463,10 @@ static void morph_census(const void *atomic, const Geometry *g)
                g->numMorphTargets, start, end, (int)(time * 1000));
     }
 }
-static void *atomic_render_body(void *atomic)
+#include "cov_census.h" /* b761 p4_cov_census: what still takes this body, and where it goes */
+static void *atomic_render_inner(void *atomic)
 {
-    if (!list_room()) /* b325: the frame list is nearly full */
+    if (!list_room_id(LK_3D, atomic, *(void **)((char *)atomic + ATOMIC_GEOMETRY), 0)) /* b325: the frame list is nearly full */
         return atomic;
     if ((p4_probe_flags & 16) && rtt_target) /* b327 diagnostic: nothing 3D drawn into camera textures */
         return atomic;
@@ -3728,6 +4476,7 @@ static void *atomic_render_body(void *atomic)
     char *frame = *(char **)((char *)atomic + ATOMIC_FRAME);
     char *tank = PTANK_OF_ATOMIC(atomic);
     cull_atomic_flags = g ? (int)(g->flags & 0xffff) : -1;
+    cull_atomic_field = 0; /* b818: static_pack_try tells */
     ib_before(g); /* b254: a batch of other atomics is drawn first, so the order holds */
     rtt_atomics += rtt_target != 0;
     if (rtt_target && p4_rtt_census && g && (rtt_census || (rtt_census = calloc(RTT_CENSUS, sizeof *rtt_census)))) /* b401: what the game draws into camera textures (the field shadow camera) */
@@ -3747,18 +4496,30 @@ static void *atomic_render_body(void *atomic)
     }
     if (g->numMorphTargets > 1)
         morph_census(atomic, g);
+    /* b816 p4_rw_slim (rw_slim.h): a slim geometry has no RenderWare arrays to draw from. Only the static pack (sl_try,
+       below) draws it as it is; a camera texture, a shadow or an effect path gets the arrays back first. */
+    GeoSlim *slim = gs_n ? gs_find(g) : 0;
+    if (slim && slim->state == GS_LOST)
+        return atomic;
+    if (slim && slim->state != GS_SLIM)
+        slim = 0;
+    if (slim && (shadow_shear_m || rtt_target || tank || (p4_fx_direct && fx_marked(atomic))) && gs_restore(slim, 0))
+        slim = 0;
     /* p4_fx_direct: effect geometry rebuilt every frame takes its own path (fx_direct.h) */
     if (p4_fx_direct && !shadow_shear_m && fx_marked(atomic)) {
-        if (fx_draw(atomic, g, frame)) {
+        unsigned p4s2 = P4_SUB_BEGIN(); /* b829: 0x110 an effect atomic's own path */
+        int p4fx = fx_draw(atomic, g, frame);
+        P4_SUB_END(p4s2, 0x110);
+        if (p4fx) {
             atomics_drawn++;
-            return atomic;
+            return CC_PATH(CP_FX), atomic;
         }
         fx_fallback++;
     }
     if (shadow_shear_m && p4_shadow_draw_off) /* b545 diagnostic: no character shadows at all (the most they cost) */
         return atomic;
     if (p4_shadow_capsule && shadow_shear_m && capsule_shadow(atomic, g, frame))
-        return atomic;
+        return CC_PATH(CP_OTHER), atomic;
     if ((p4_probe_flags & 1) || (unsigned)g == p4_probe_geometry || (unsigned)g == p4_probe_geometry2 ||
         (unsigned)g == p4_probe_geometry3 || (unsigned)g == p4_probe_geometry4) {
         if (probe_select_frame != cache_frame || probe_last_geometry != p4_probe_geometry) {
@@ -3789,6 +4550,19 @@ static void *atomic_render_body(void *atomic)
         return atomic;
     }
     atomics_drawn++;
+    if (p4_sphere_repair >= 2 || (p4_sphere_repair && !(g->morphTarget->sphere[3] < (float)SPHERE_ABSURD))) /* b703, b707 */
+        sphere_repair(g);
+    /* b704: the atomic keeps its own copy of the sphere (RpAtomic +0x1c centre, +0x28 radius) and its world sphere
+       (+0x2c), the ones RpAtomicGetWorldBoundingSphere (func_003bfae0) hands the visibility test; the copy is taken
+       from the geometry again only when interpolator flag 2 (+0x4c, rpINTERPOLATORDIRTYSPHERE) is set. b703 PSP:
+       with the geometry repaired the atomics still held 7.7e9, so the 11 chairs behind the camera's sides were drawn
+       (2 x 845 vertices each through their static lists). Mark it dirty (and its world sphere, private flag 1). */
+    if (p4_sphere_repair && g->numMorphTargets == 1 && !SKIN_OF_GEOMETRY(g) && /* b707: any copy larger than its geometry's */
+        !(*(const float *)((const char *)atomic + 0x28) <= g->morphTarget->sphere[3] * 1.01f)) {
+        *(unsigned *)((char *)atomic + 0x4c) |= 2;
+        ((unsigned char *)atomic)[3] |= 1;
+        sphere_atomic_marks++;
+    }
     sphere_lie_check(g, frame); /* b511 diagnostic */
     if (rtt_target && (rtt_atomics & 255) <= 2) { /* b328: where a camera-texture atomic lands (clip x y w), its depth state */
         const Matrix *m = p4r_003e9700(frame);
@@ -3812,10 +4586,10 @@ static void *atomic_render_body(void *atomic)
     }
     const V3 *normals = 0;
     /* shortcut: fill missing lighting on zero-prelit meshes; match other dynamic pipelines before changing their baked colours. */
-    if ((g->flags & 0x20) && g->preLit && g->morphTarget->normals) {
+    if ((g->flags & 0x20) && (g->preLit || (slim && slim->flags & GSF_PRELIT)) && g->morphTarget->normals) {
         prof_begin(PROF_ABLACK);
-        int black = 1;
-        for (int i = 0; i < g->numVertices; i++)
+        int black = slim ? (slim->flags & GSF_BLACK) != 0 : 1; /* b816: answered when it went slim */
+        for (int i = 0; !slim && i < g->numVertices; i++)
             if (g->preLit[i] & 0xffffff) { black = 0; break; }
         if (black || p4_light_prelit) normals = g->morphTarget->normals;
         prof_end(PROF_ABLACK);
@@ -3824,8 +4598,15 @@ static void *atomic_render_body(void *atomic)
        panel. Textured unprelit meshes (characters, f77) stay as they are until their own pipeline is matched. */
     if (p4_light_unprelit && (g->flags & 0x2c) == 0x20 && g->morphTarget->normals)
         normals = g->morphTarget->normals;
+    if (p4_light_char && (g->flags & 0x2c) == 0x24 && g->morphTarget->normals)
+        normals = g->morphTarget->normals;
+#ifdef P4_HW_PROFILE
+    if (p4_probe_light)
+        probe_light(g, normals);
+#endif
     if (p4_probe_flags & 8)
         normals = 0;
+    CC_LIT(normals != 0);
     prof_begin(PROF_ALTM);
     const Matrix *model = p4r_003e9700(frame); /* RwFrameGetLTM: the matrix in the frame is out of date after a move */
     static Matrix sheared __attribute__((aligned(16)));
@@ -3834,10 +4615,21 @@ static void *atomic_render_body(void *atomic)
         model = &sheared;
     }
     prof_end(PROF_ALTM);
+    /* b706 p4_sphere_cull: an unskinned one-target atomic whose (true) sphere is wholly off the screen is not drawn.
+       Some callers hand atomics here without RenderWare's visibility test: b704 PSP, the food court event (e164),
+       317 of 812 3D draws (33k of 119k triangles) wholly off the screen, 14 of them chairs. The PS2's clipping VU code
+       drops such triangles one by one. Not for sheared shadows (the matrix is not the atomic's), parallel cameras or
+       spheres still absurd. 0: off (default until measured). */
+    if (p4_sphere_cull && !shadow_shear_m && !SKIN_OF_GEOMETRY(g) && g->numMorphTargets == 1 && g->morphTarget->sphere[3] > 0 &&
+        g->morphTarget->sphere[3] < (float)SPHERE_ABSURD && *(const int *)((const char *)current_camera + CAMERA_PROJECTION) != 2 &&
+        guard_sphere_offscreen(model, g->morphTarget->sphere, *(const float *)((const char *)current_camera + CAMERA_NEAR))) {
+        sphere_culled++;
+        return CC_PATH(CP_CULL), atomic;
+    }
     if (p4_cull_far > 0 && g->numVertices >= p4_cull_min_vertices && atomic_far(g, model)) {
         cull_far_atomics++;
         cull_far_note(g);
-        return atomic;
+        return CC_PATH(CP_CULL), atomic;
     }
     /* b246 p4_cull_cover N (0 off): an atomic of at least p4_cull_min_vertices whose bounding sphere covers less than
        N / 100000 of the view is not drawn. By size on the screen, not by depth, so far backdrops that are large stay.
@@ -3845,43 +4637,71 @@ static void *atomic_render_body(void *atomic)
        took the frame from 66.7 to 50.0 ms. */
     if (p4_cull_cover > 0 && g->numVertices >= p4_cull_min_vertices && atomic_cover(g, model) * 100000.0f < (float)p4_cull_cover) {
         cull_cover_atomics++;
-        return atomic;
+        return CC_PATH(CP_CULL), atomic;
     }
     if (p4_tex_census) /* b394 */
         tex_census_atomic(g, model);
     /* b268: an env-mapped atomic needs its second pass right after it, so it skips the batched and prepared paths */
     prof_begin(PROF_AENV); /* b280: sections for the static atomic's way to its list (aenv aib afp asl) */
+    unsigned p4s3 = P4_SUB_BEGIN(); /* b829: 0x114 the env test and light */
     int env = !shadow_shear_m && matfx_geometry_env(g);
+    static SceneLight env_light_now;
+    env_light = 0;
+    if (env && normals && !g->preLit && p4_light_char) /* b633: its env pass takes the lit colour */
+        env_light_now = scene_lights(), env_light = &env_light_now;
+    P4_SUB_END(p4s3, 0x114);
     prof_end(PROF_AENV);
     sp_why = env ? 30 : 98; /* b554 p4_world_prof: where the body went (98: past the env test, no list path taken) */
     matfx_env_atomics += env;
+    if (slim) { /* b816: the pack, or the arrays back */
+        if (!env) {
+            if (ib.count)
+                ib_flush();
+            prof_begin(PROF_ASL);
+            int taken = sl_try_census(atomic, g, model, normals);
+            prof_end(PROF_ASL);
+            if (taken)
+                return CC_PATH(sp_why >= 40 && sp_why <= 63 ? CP_PACK : CP_LIST), atomic;
+        }
+        if (!gs_restore(slim, 0))
+            return atomic;
+    }
     if (!env) { /* b254 far_lod.h: repeated small scenery in one draw; far static scenery as one untextured mesh */
         int skinned = SKIN_OF_GEOMETRY(g) != 0;
         prof_begin(PROF_AIB);
+        p4s3 = P4_SUB_BEGIN(); /* b829: 0x112 instance batch, memo and far proxy tries */
         int taken = !p4_inst_call && ib_take(g, model, normals, skinned); /* b281: instances take the memo instead */
         if (!taken && ib.count)
             ib_flush();
         prof_end(PROF_AIB);
         if (taken) {
+            P4_SUB_END(p4s3, 0x112);
             sp_why = 31;
+            CC_PATH(CP_IB);
             return atomic;
         }
         if (!skinned && sl_memo_try(g, model, normals)) {
+            P4_SUB_END(p4s3, 0x112);
             sp_why = 32;
+            CC_PATH(CP_MEMO);
             return atomic;
         }
         prof_begin(PROF_AFP);
         taken = fp_try(atomic, g, model, normals, skinned);
+        P4_SUB_END(p4s3, 0x112);
         prof_end(PROF_AFP);
         if (taken) {
             sp_why = 33;
+            CC_PATH(CP_FP);
             return atomic;
         }
         prof_begin(PROF_ASL);
-        taken = !skinned && sl_try(atomic, g, model, normals); /* b258: one CALL to a prepared list */
+        p4s3 = P4_SUB_BEGIN(); /* b829: 0x111 the prepared list */
+        taken = !skinned && sl_try_census(atomic, g, model, normals); /* b258: one CALL to a prepared list; b740 census */
+        P4_SUB_END(p4s3, 0x111);
         prof_end(PROF_ASL);
         if (taken)
-            return atomic;
+            return CC_PATH(sp_why >= 40 && sp_why <= 63 ? CP_PACK : CP_LIST), atomic;
     }
     if (env && p4_env_list & 1 && !SKIN_OF_GEOMETRY(g)) { /* b616 env_list.h: the base draw from a list, the env pass right after it */
         if (ib.count)
@@ -3889,14 +4709,19 @@ static void *atomic_render_body(void *atomic)
         int locked = g->locked;
         sl_env_base = 1;
         prof_begin(PROF_ASL);
-        int taken = sl_try(atomic, g, model, normals);
+        p4s3 = P4_SUB_BEGIN(); /* b829: 0x113 the env base list and its env pass */
+        int taken = sl_try_census(atomic, g, model, normals);
         prof_end(PROF_ASL);
         sl_env_base = 0;
+        if (!taken)
+            P4_SUB_END(p4s3, 0x113);
         if (taken) {
+            CC_PATH(CP_ENVLIST);
             el_base++;
             prof_begin(PROF_ENVP);
             if (!el_try(g, g->morphTarget->normals, model, locked))
                 matfx_env_pass(g, g->morphTarget->verts, g->morphTarget->normals, model);
+            P4_SUB_END(p4s3, 0x113);
             prof_end(PROF_ENVP);
             return atomic;
         }
@@ -3910,7 +4735,9 @@ static void *atomic_render_body(void *atomic)
     unsigned work_before[8] = { work_idx, work_uniq, work_wslots, work_batches, work_wreal, work_wslotv, work_rigid, work_tris };
     ge_work_on = cover_on;
     int timed = ge_time_begin();
+    unsigned p4sk = P4_SUB_BEGIN(); /* b827: 0x101 past the list paths (GE skin, CPU skin, plain mesh) */
     void *r = atomic_draw(atomic, g, frame, model, normals, env);
+    P4_SUB_END(p4sk, 0x101);
     unsigned ge_us = ge_time_end(timed, GT_ATOMIC);
     ge_work_on = 0;
     prof_begin(PROF_ACOVER);
@@ -3930,16 +4757,20 @@ static void *atomic_draw(void *atomic, Geometry *g, char *frame, const Matrix *m
     const Skin *skin = SKIN_OF_GEOMETRY(g);
     const Hierarchy *hierarchy = HIERARCHY_OF_ATOMIC(atomic);
     if (skin && skin->skinToBone && hierarchy && hierarchy->matrices && !(hierarchy->flags & HIERARCHY_NO_MATRICES)) {
-        int env_ge = env && p4_matfx_env_ge && !normals && g->morphTarget->normals; /* b359: the env pass on the GE */
+        /* b359: the env pass on the GE; b635: lit characters too (p4_matfx_env_ge_lit, the lit stream's normals serve both) */
+        int env_ge = env && p4_matfx_env_ge && (!normals || p4_matfx_env_ge_lit) && g->morphTarget->normals;
         matfx_env_skinned += env != 0, matfx_env_skinned_lit += env && normals;
         skin_why_now = !p4_ge_skin ? CW_GE_OFF : CW_ENV; /* b565: why the CPU skins it, if it does */
         if (p4_ge_skin && (!normals || g->morphTarget->normals) && !(env && p4_matfx_env_skin && !env_ge) && p4_probe_bind_pose != 2) {
             prof_begin(PROF_GESKIN);
             draw_site = DS_SKIN;
+            unsigned p4sk = P4_SUB_BEGIN(); /* b827: 0x102 GE skinning */
             int done = draw_skinned_ge(g, skin, hierarchy, model, normals != 0, g->flags & 0x40, env_ge);
+            P4_SUB_END(p4sk, 0x102);
             draw_site = DS_OTHER;
             prof_end(PROF_GESKIN);
             if (done) {
+                CC_PATH(CP_GESKIN);
                 skinned_drawn++;
                 matfx_env_ge_skin += env && !env_ge; /* the posed vertices stay on the GE: no env pass (b359: unless env_ge) */
                 return atomic;
@@ -3948,6 +4779,7 @@ static void *atomic_draw(void *atomic, Geometry *g, char *frame, const Matrix *m
         const V3 *skinned = p4_probe_bind_pose == 2 ? 0 : skin_vertices(g, skin, hierarchy, 0);
         if (skinned) {
             skin_cpu_why[skin_why_now]++, skin_cpu_verts += g->numVertices;
+            CC_PATH(CP_CPUSKIN);
             positions = skinned;
             churn_atomic_skinned = 1;
             if (normals) normals = skin_vertices(g, skin, hierarchy, 1);
@@ -3975,6 +4807,8 @@ static void *atomic_draw(void *atomic, Geometry *g, char *frame, const Matrix *m
     }
     /* the morph target's sphere is in the geometry's space; skinned vertices are not */
     draw_geometry = positions == g->morphTarget->verts ? g : 0; /* CPU-skinned arrays change without a lock */
+    if (!churn_atomic_skinned)
+        CC_PATH(CP_PLAIN);
     draw_meshes(g->mesh, positions, g->numTexCoordSets ? g->texCoords[0] : 0, g->preLit, g->numVertices, model, g->flags & 0x40, normals,
                 positions == g->morphTarget->verts && p4_guard_sphere ? g->morphTarget->sphere : 0);
     draw_geometry = 0;
@@ -3991,7 +4825,9 @@ static void *atomic_draw(void *atomic, Geometry *g, char *frame, const Matrix *m
 }
 
 #include "world_direct.h" /* b453: the field passes without RenderWare's walk */
+#include "ge_prof_body.h" /* b711 */
 #include "collision.h" /* b466: the field's sphere sweeps skip atomics they cannot reach */
+#include "list_hunt.h" /* b722: issue #38, what fills a frame list past 3/4 */
 
 /* RxPipelineExecute: the game's own atomic callbacks, such as toon outlines, come here after setting up their state. */
 enum { OBJECT_ATOMIC = 1 };
@@ -4063,7 +4899,7 @@ static void im3d_transform(const unsigned *pool)
 }
 static void im3d_draw(const unsigned *stash)
 {
-    if (!list_room()) /* b325 */
+    if (!list_room_id(LK_IM3D, (const void *)stash[1], 0, im3d_count)) /* b325 */
         return;
     static const int prims[7] = { -1, GU_LINES, GU_LINE_STRIP, GU_TRIANGLES, GU_TRIANGLE_STRIP, GU_TRIANGLE_FAN, GU_POINTS };
     unsigned flags = stash[0], type = stash[9], nidx = stash[11], count = im3d_count;
@@ -4169,6 +5005,8 @@ void *func_003c9640(WorldSector *sector)
 {
     if (SKIPPING)
         return sector;
+    if (!list_room_id(LK_WORLD, sector, 0, sector->numVertices)) /* b721: sectors (battle stages) were never checked */
+        return sector;
     sectors_drawn++;
     ib_before(0);
     prof_begin(PROF_SECTOR);
@@ -4203,7 +5041,10 @@ void *func_003e3b70(void **registry, void *object)
 }
 
 /* _rwDMAOpenVIFPkt: packets for the GS that nothing here sends. Their writers go on filling this and nothing reads it. */
-static unsigned char dma_sink[16 * 1024] __attribute__((aligned(16)));
+/* b633: in the image's VU block (vu_place.h): RenderWare opens packets only after main has loaded the image */
+typedef unsigned char DmaSink[16 * 1024];
+_Static_assert(sizeof(DmaSink) <= VU_DMA_SINK_SIZE, "vu_place.h: dma_sink grew");
+#define dma_sink VU_PLACE(DmaSink, VU_DMA_SINK)
 
 int func_003f3eb0(unsigned mode, int quads)
 {
@@ -4415,6 +5256,17 @@ void p4_mem_audit_report(void)
            ptank_spill_bytes >> 10, (unsigned)(2 * sizeof *list_store) >> 10, arena_used >> 10, (unsigned)(arena_end - arena_base) >> 10);
     p4_log("memaudit heap KB: used %u free %u unclaimed %u | sys free %u max %u\n", m.uordblks >> 10, m.fordblks >> 10,
            p4_heap_unclaimed() >> 10, (unsigned)sceKernelTotalFreeMemSize() >> 10, (unsigned)sceKernelMaxFreeMemSize() >> 10);
+    { /* b817: where free memory is and how it is cut: heap's largest block, arena's, groups by home, rw slim's freed */
+        extern unsigned p4_heap_largest(void);
+        extern int p4_heapmap;
+        void p4_heap_map(const char *why);
+        unsigned hb, hn = sg_heap_held(&hb);
+        p4_log("memaudit room KB: heap largest %u | arena free %u largest %u peak %u refused %u | groups %u (heap %u in %u) | "
+               "rw slim freed %u normals %u\n", p4_heap_largest() >> 10, arena_free_bytes() >> 10, arena_largest() >> 10,
+               arena_peak >> 10, p4_arena_fail_total, sg_live_bytes >> 10, hb >> 10, hn, gs_freed_now >> 10, gs_normals_now >> 10);
+        if (p4_heapmap) /* without memstat (a census build) the poke is answered here */
+            p4_heapmap = 0, p4_heap_map("memaudit");
+    }
 }
 /* b587 RenderWare's resource arena (PS2 instance data): 3.5 MB that the PSP paths do not fill. psp_hw_debug.py and
    psp_link.py wrap both calls: the engine start gets p4_rw_res_kb, and every entry request is counted. The first

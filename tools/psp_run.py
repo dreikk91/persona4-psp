@@ -11,7 +11,7 @@ PSPDEV = Path(os.environ["PSPDEV"])
 
 EMU = Path(os.environ["PPSSPP_DIR"])  # PPSSPP folder that holds memstick/
 GAME = EMU / "memstick" / "PSP" / "GAME" / "P4"
-DIST = ROOT / "build" / "psp_dist" / "PSP" / "GAME" / "P4"
+DIST = Path(os.environ.get("P4_DIST", ROOT / "build" / "psp_dist" / "PSP" / "GAME" / "P4"))  # P4_DIST=build/psplink_bNNN: only that build's files
 EMU_LOG = ROOT / "build" / "ppsspp.log"
 END = ("kwlnBoot returned", "too many missing")
 
@@ -25,7 +25,7 @@ def main():
             if not target.exists():
                 shutil.copytree(f, target)
             continue
-        if not target.exists() or target.stat().st_size != f.stat().st_size or target.stat().st_mtime < f.stat().st_mtime:
+        if not target.exists() or target.stat().st_size != f.stat().st_size or target.stat().st_mtime != f.stat().st_mtime:  # != : an A/B back to an older build must copy it too
             shutil.copy2(f, GAME)
     route = GAME / "route.txt"  # P4_ROUTE=tools/routes/x.txt: the game presses its buttons by the PSP clock (pad.c)
     route.unlink(missing_ok=True)

@@ -162,7 +162,7 @@ BATTLE_WORLD = ('F222_', 'F240_', 'F241_', 'F242_', 'F243_', 'F244_', 'F245_', '
 WORLD_RUN = 8  # --run: triangles a world batch (b538: 8 best on the PSP, the default since b553)
 
 
-def write_world(blob, meshes, packed, points, base_type):
+def write_world(blob, meshes, packed, points, base_type, strips=None):
     """b538 P4ST_WORLD v3: each mesh's triangles in their own order, cut into runs of WORLD_RUN; a run is a strip or a
     list of plain vertices (no index buffer), the runs of a mesh back to back so the GE's VADDR runs on from one PRIM
     to the next. Per run a batch row (model-space box, the run's vertex offset, its PRIM). Per mesh one prepared list:
@@ -171,6 +171,8 @@ def write_world(blob, meshes, packed, points, base_type):
     crossing are cut on the CPU in place, runs outside are skipped. Order is kept exactly."""
     stride = len(packed[0])
     table = len(blob)
+    if WORLD_WINDOWS:
+        return write_world_windows(blob, meshes, packed, points, base_type, stride, table, strips or [None] * len(meshes))
     runs = [[mesh[i:i + WORLD_RUN] for i in range(0, len(mesh), WORLD_RUN)] for mesh in meshes]
     blob += bytes(sum(map(len, runs)) * BATCH.size)
     first = vertices = words = 0
@@ -191,6 +193,74 @@ def write_world(blob, meshes, packed, points, base_type):
         commands = [0x12000000 | base_type, 0x10000000, 0x01000000 | vertex, *prims, 0x0b000000]
         blob += struct.pack(f'<{len(commands)}I', *commands)
         MESH.pack_into(blob, HEADER.size + mi * MESH.size, vertex, count, 0, count, co, len(commands), first - len(group), base_type)
+        vertices += count
+        words += len(commands)
+    struct.pack_into('<2I', blob, 88, table, first)
+    return dict(vertices=vertices, indices=0, batches=first, ge_words=words)
+
+
+WORLD_WINDOWS = True  # b812: --no-windows writes the b538 layout (a strip a run, a PRIM a run in the mesh list)
+WINDOW_POSITIONS = 120  # strip positions a window at most (P4ST_BATCH_TRIANGLES * 3 - 2 = 190 in port/static_world.h)
+
+
+def strip_windows(order):
+    """b812: (first position, vertex count) of each window of a mesh strip: WORLD_RUN real triangles (an index
+    repeated: a join's zero-area triangle, not counted), ending on an odd position so the next starts even (its
+    triangles keep their winding when it is drawn alone or cut on the CPU). Windows share their 2 edge vertices."""
+    n = len(order) - 2
+    out, s = [], 0
+    while s < n:
+        e, real = s, 0
+        while e < n:
+            a, b, c = order[e:e + 3]
+            real += a != b and b != c and a != c
+            if real == WORLD_RUN or e - s + 1 >= WINDOW_POSITIONS - 1:
+                break
+            e += 1
+        e = min(e, n - 1)
+        if not e & 1 and e < n - 1:
+            e += 1
+        out.append((s, e - s + 3))
+        s = e + 1
+    return out
+
+
+def write_world_windows(blob, meshes, packed, points, base_type, stride, table, strips):
+    """b812 P4ST_WORLD windows: a mesh is one strip (as RenderWare draws it: GE dump of Junes, s812: runs of 8 as
+    their own strips sent 10,666 PRIMs and 212k vertices where the RW lists sent 952 and 179k for the same triangles;
+    the packets' GE world time was +4.9 ms, mostly with texturing on). The boxes stay per WORLD_RUN triangles: a
+    batch row is a window of the strip (its first vertex, its PRIM), the next window starting 2 vertices before the
+    last one ends. The mesh list draws the whole strip in one PRIM; port/static_world.h merges consecutive drawn
+    windows into one PRIM. A mesh the strip builder leaves as a list: runs of WORLD_RUN triangles back to back, one
+    PRIM in the mesh list too. Mesh list: VTYPE, BASE, VADDR, PRIM, RET, zero words, RET (words = 4 + runs, as
+    before)."""
+    layouts = []
+    for mesh, raw in zip(meshes, strips):
+        prim, order = (4, raw) if raw and len(raw) <= 65535 else ordered_strip(mesh)
+        if prim == 4 and len(order) > 65535:
+            prim, order = 3, [v for t in mesh for v in t]
+        if prim == 4:
+            wins = strip_windows(order)
+        else:
+            wins = [(i * 3, len(mesh[i:i + WORLD_RUN]) * 3) for i in range(0, len(mesh), WORLD_RUN)]
+        layouts.append((prim, order, wins))
+    blob += bytes(sum(len(w) for _, _, w in layouts) * BATCH.size)
+    first = vertices = words = 0
+    for mi, (prim, order, wins) in enumerate(layouts):
+        vertex = align(blob)
+        blob += b''.join(packed[v] for v in order)
+        for s, count in wins:
+            bounds = list(zip(*(points[i] for i in order[s:s + count])))
+            BATCH.pack_into(blob, table + first * BATCH.size, *map(min, bounds), *map(max, bounds), vertex + s * stride,
+                            prim << 16 | count)
+            first += 1
+        count = len(order)
+        co = align(blob)
+        commands = [0x12000000 | base_type, 0x10000000, 0x01000000 | vertex, 0x04000000 | prim << 16 | count, 0x0b000000]
+        if len(wins) > 1:
+            commands += [0] * (len(wins) - 2) + [0x0b000000]
+        blob += struct.pack(f'<{len(commands)}I', *commands)
+        MESH.pack_into(blob, HEADER.size + mi * MESH.size, vertex, count, 0, count, co, len(commands), first - len(wins), base_type)
         vertices += count
         words += len(commands)
     struct.pack_into('<2I', blob, 88, table, first)
@@ -230,17 +300,34 @@ def make_entry(g, lit, optimizer, error=0.125, *, world=False, split=(), budget=
             budget -= len(meshes[mi]) - original
     lo = [min(p[k] for p in positions) for k in range(3)]
     hi = [max(p[k] for p in positions) for k in range(3)]
-    step = STEP
-    if world and max(b - a for a, b in zip(lo, hi)) > 65532 * STEP:
-        step *= 2
-    origin = [round((a + b) / (2 * step)) for a, b in zip(lo, hi)]
-    centre = [v * step for v in origin]
-    quantized = [tuple(round(p[k] / step) - origin[k] for k in range(3)) for p in positions]
-    # Leave one signed unit for outward-rounded boxes.
-    extent = max(abs(v) for p in quantized for v in p)
-    bits = 8 if not world and extent <= 126 else 16 if extent <= 32766 else 0
-    if not bits:
-        raise ValueError('outside integer grid; no float vertex fallback')
+    # b762: a world entry tries other lattices before it is skipped: finer when the quarter unit flips or collapses a
+    # triangle, coarser when the geometry is too large for s16 (sky and backdrop planes). The first step that fits and
+    # keeps every face is the one used, so entries that packed before keep their lattice (max_position_error per entry).
+    steps = [STEP] if not world else [STEP / 2 ** k for k in range(5)] + [STEP * 2 ** k for k in range(1, 7)]
+    failure = None
+    for step in steps:
+        origin = [round((a + b) / (2 * step)) for a, b in zip(lo, hi)]
+        centre = [v * step for v in origin]
+        quantized = [tuple(round(p[k] / step) - origin[k] for k in range(3)) for p in positions]
+        # Leave one signed unit for outward-rounded boxes.
+        extent = max(abs(v) for p in quantized for v in p)
+        bits = 8 if not world and extent <= 126 else 16 if extent <= 32766 else 0
+        if not bits:
+            failure = failure or 'outside integer grid; no float vertex fallback'
+            continue
+        if world:
+            try:
+                for mesh in meshes:
+                    for a, b, c in mesh:
+                        if not sliver(positions, a, b, c):
+                            check_face(positions, quantized, a, b, c)
+            except ValueError as e:
+                failure = str(e)
+                continue
+        failure = None
+        break
+    if failure:
+        raise ValueError(failure)
     scale = step * (128 if bits == 8 else 32768)
     ul = [min(p[k] for p in uv) for k in range(2)]
     uh = [max(p[k] for p in uv) for k in range(2)]
@@ -282,10 +369,11 @@ def make_entry(g, lit, optimizer, error=0.125, *, world=False, split=(), budget=
     HEADER.pack_into(blob, 0, WORLD_MAGIC if world else MAGIC, nv, nm, lit, bits, stride, base_type, HEADER.size,
                      *centre, scale, *decode, *lo, *hi, 0, 0)
     if world:
-        for mesh in meshes:
-            for a, b, c in mesh:
-                check_face(positions, quantized, a, b, c)
-        stats = write_world(blob, meshes, packed, points, base_type)
+        # b812: a mesh RenderWare keeps as a strip is drawn from that strip (Junes: 1.85 vertices a triangle against
+        # 2.28 for the runs' own strips) when it still holds the same triangles in the same order
+        strips = [list(g['meshes'][mi]) if g['strip'] == 1 and mi not in split and
+                  mesh_triangles(g['meshes'][mi], 1) == meshes[mi] else None for mi in range(nm)]
+        stats = write_world(blob, meshes, packed, points, base_type, strips)
         if len(blob) > MAX_ENTRY:
             raise ValueError('entry exceeds runtime cache budget')
         triangles = sum(map(len, meshes))
@@ -363,6 +451,15 @@ def make_entry(g, lit, optimizer, error=0.125, *, world=False, split=(), budget=
     return bytes(blob), dict(stats)
 
 
+def sliver(positions, a, b, c):
+    """b767: under 1/64 unit high (STEP / 16, 8x under the lattice error every packed vertex has): no pixel either way, so a flip or collapse on the lattice is not checked.
+    The triangle stays in the mesh, as it is in the game's own data (b762 dropped them with a looser test and emptied meshes)."""
+    p, q, r = positions[a], positions[b], positions[c]
+    u, v = [q[k] - p[k] for k in range(3)], [r[k] - p[k] for k in range(3)]
+    area2 = math.sqrt(sum(x * x for x in (u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0])))
+    return area2 < max(math.dist(p, q), math.dist(q, r), math.dist(r, p)) * STEP / 16
+
+
 def check_face(positions, quantized, a, b, c):
     def face(stream):
         u = [stream[b][k] - stream[a][k] for k in range(3)]
@@ -382,6 +479,38 @@ def group_blob(entries):
         index += struct.pack('<5I', *key, offset + len(data), len(blob), fnv1a(blob))
         data += blob + bytes(-len(blob) % 16)
     return bytes(index + bytes(offset - len(index)) + data)
+
+
+RESTORE_MAGIC = 0x53523450  # 'P4RS'
+RESTORE_PAGE = 256
+
+
+def restore_record(g):
+    """b816 (port/rw_slim.h): what the PSP frees of a geometry drawn from its world packet and reads back if RenderWare
+    needs it again: texture coordinates, prelight colours, each mesh's indices, as in source_bytes (the key proves it)."""
+    return bytes(g['uv']) + bytes(g['prelit']) + b''.join(struct.pack(f'<{len(m)}H', *m) for m in g['meshes'])
+
+
+def write_restore(path, rows, records, pack_path):
+    """rows: {key: (offset, bytes)} into records. Header (8 u32: magic, version 1, rows, page rows, pack bytes, pack
+    groups, rows offset, records offset), each page's first (key, check), sorted (key, check, offset, bytes) rows, records."""
+    rows = sorted(rows.items())
+    pages = [rows[i][0] for i in range(0, len(rows), RESTORE_PAGE)]
+    with Path(pack_path).open('rb') as f:
+        _, _, pack_groups, _ = struct.unpack('<4I', f.read(16))
+    pack_bytes = Path(pack_path).stat().st_size
+    rows_at = 32 + len(pages) * 8
+    records_at = -(-(rows_at + len(rows) * 16) // 16) * 16
+    temp = Path(path).with_suffix('.tmp')
+    with temp.open('wb') as f:
+        f.write(struct.pack('<8I', RESTORE_MAGIC, 1, len(rows), RESTORE_PAGE, pack_bytes & 0xffffffff, pack_groups, rows_at, records_at))
+        for key in pages:
+            f.write(struct.pack('<2I', *key))
+        for key, (offset, size) in rows:
+            f.write(struct.pack('<4I', *key, records_at + offset, size))
+        f.write(bytes(records_at - f.tell()))
+        f.write(records)
+    temp.replace(path)
 
 
 def write_pack(path, groups):
@@ -413,6 +542,7 @@ def main():
     ap.add_argument('--world-path', action='append', default=None,
                     help='b538: world packets for the matching ISO paths only, the rest of the pack as usual')
     ap.add_argument('--run', type=int, default=8, help='--world: triangles a batch (b538 PSP, battle 512: 8 48.6 ms, 16 53.8, 32 59.8)')
+    ap.add_argument('--no-windows', action='store_true', help='b812: world meshes as the b538 runs (a strip a run, a PRIM a run)')
     ap.add_argument('--world', action='store_true', help='Build ordered world batches for the selected field/arena assets')
     ap.add_argument('--split-texture', action='append', default=[], help='Bisect interior edges only on a named problem surface')
     args = ap.parse_args()
@@ -425,11 +555,13 @@ def main():
     if args.world_path is None:
         args.world_path = [] if args.no_battle_world else list(BATTLE_WORLD)
     split_names = {name.lower() for name in args.split_texture}
-    global WORLD_RUN
+    global WORLD_RUN, WORLD_WINDOWS
     WORLD_RUN = args.run
+    WORLD_WINDOWS = not args.no_windows
     remaining = MAX_ADDED_TRIANGLES
     optimizer = None if args.world else Meshopt(args.library)
-    made, identities, groups, reports, skipped = {}, {}, {}, [], Counter()  # made: source digest -> (key, blob) or None
+    restore_rows, restore_data, restore_at = {}, bytearray(), {}  # b816: world entries' RenderWare render arrays
+    made, identities, groups, reports, skipped, skips = {}, {}, {}, [], Counter(), []  # skips: b762, which geometry and why  # made: source digest -> (key, blob) or None
     started = time.monotonic()
     reported = 0
     for name, data in iso_files(args.iso):
@@ -457,10 +589,18 @@ def main():
                         identities[key] = digest
                         blob, stats = make_entry(g, lit, optimizer, args.error, world=world, split=split, budget=remaining)
                         made[digest] = key, blob
+                        if world:
+                            record = restore_record(g)
+                            where = hashlib.sha256(record).digest()
+                            if where not in restore_at:
+                                restore_at[where] = len(restore_data), len(record)
+                                restore_data += record + bytes(-len(record) % 16)
+                            restore_rows[key] = restore_at[where]
                         reports.append(dict(path=name, key=list(key), lit=lit, bytes=len(blob), world=world, **stats))
                         remaining -= stats['output_triangles'] - stats['input_triangles'] if world else 0
                     except (ValueError, struct.error) as e:
                         skipped[str(e)] += 1
+                        skips.append(dict(path=name, reason=str(e), lit=lit, world=world, vertices=g['nverts'], meshes=len(g['meshes'])))
                 if made[digest]:
                     entries[made[digest][0]] = made[digest][1]
             if args.limit and len(reports) >= args.limit:
@@ -473,12 +613,14 @@ def main():
     if args.world and not any(groups.values()):
         ap.error('no world entries matched or passed validation')
     write_pack(args.out, groups)
+    if restore_rows:
+        write_restore(args.out.with_suffix('.rst'), restore_rows, restore_data, args.out)
     report = dict(version=3, world=args.world, meshoptimizer=None if args.world else 'v0.25',
                   position_step=STEP, simplification_error=0 if args.world else args.error,
                   split_textures=sorted(split_names), added_triangles=MAX_ADDED_TRIANGLES - remaining,
                   groups=sum(1 for e in groups.values() if e),
                   group_bytes_max=max((sum(map(len, e.values())) for e in groups.values()), default=0),
-                  entries=reports, skipped=dict(skipped), bytes=args.out.stat().st_size)
+                  entries=reports, skipped=dict(skipped), skips=skips, bytes=args.out.stat().st_size)
     args.out.with_suffix('.json').write_text(json.dumps(report, indent=2), encoding='utf-8')
     print(f'{args.out}: {len(reports)} entries in {report["groups"]} file groups, {report["bytes"]} bytes, '
           f'largest group {report["group_bytes_max"]}, {time.monotonic() - started:.1f}s')

@@ -17,7 +17,10 @@ enum {
     VU_HANIM_SAVED = VU_PARTITIONS + VU_PARTITIONS_SIZE, VU_HANIM_SAVED_SIZE = 16384, /* hanim.h saved */
     VU_COL_SUB = VU_HANIM_SAVED + VU_HANIM_SAVED_SIZE, VU_COL_SUB_SIZE = 16384, /* collision.h sub */
     VU_COL_PICK = VU_COL_SUB + VU_COL_SUB_SIZE, VU_COL_PICK_SIZE = 4096, /* collision.h pick */
-    VU_USED = VU_COL_PICK + VU_COL_PICK_SIZE
+    VU_DMA_SINK = VU_COL_PICK + VU_COL_PICK_SIZE, VU_DMA_SINK_SIZE = 16384, /* rwsky.c dma_sink (b633: .bss was full) */
+    VU_LIST_HUNT = VU_DMA_SINK + VU_DMA_SINK_SIZE, VU_LIST_HUNT_SIZE = 16384, /* list_hunt.h lh_rec, lh_key (b760: .bss was full) */
+    VU_DRAWN_ROOT = VU_LIST_HUNT + VU_LIST_HUNT_SIZE, VU_DRAWN_ROOT_SIZE = 8192, /* rwsky.c drawn_root (b760) */
+    VU_USED = VU_DRAWN_ROOT + VU_DRAWN_ROOT_SIZE
 };
 _Static_assert(VU_BASE + VU_USED <= VU_END, "VU placement past the VU run");
 #ifdef P4_K

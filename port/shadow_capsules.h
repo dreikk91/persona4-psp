@@ -47,6 +47,8 @@ enum { p4_capsule_vfpu_check = 0 };
 static unsigned capsule_vfpu_pieces, capsule_vfpu_unaligned, capsule_vfpu_checks;
 static float capsule_vfpu_max_diff, capsule_vfpu_max_rdiff;
 static unsigned sm_built, sm_failed, sm_groups_drawn, sm_tris, sm_bytes; /* b567 shadow meshes */
+static unsigned sm_freed; /* b788: replaced meshes handed to ge_free_later (the list in flight may still draw them) */
+static unsigned sm_held_bytes(void);
 static unsigned capsule_arc_mask(float ex, float ez, const float circle[16][2])
 {
     float ax = fabsf(ex), az = fabsf(ez); /* direction k (0..4) of 22.5 deg steps from the x axis, within the quadrant */
@@ -72,10 +74,9 @@ static unsigned capsule_arc_mask(float ex, float ez, const float circle[16][2])
    in the same mask. The projection onto the floor, its alpha and the untouched scene stencil/depth are as before.
    0: capsules for skinned atomics too (b546-b561). */
 int p4_shadow_silhouette = 0; /* 2 (diagnostic): blocks built, not drawn (the CPU side alone) */
-/* 2026-11-30 p4_capsule_atest 1 (experiment, after Dissidia's colour-tested shadow composite): alpha test GREATER 0 on
-   the projected mask quad, so the empty part of the mask is not blended. Same picture: alpha 0 blends to the frame
-   unchanged. PSP b569 tank battle, 3 rounds: +0.03 ms (no gain); kept off. */
-int p4_capsule_atest = 0;
+int p4_shadow_direct = 0; /* b787, below at sd_mul */
+int p4_shadow_field_direct = 1; /* b791, at the end; b794 on by default (s793 PSP Junes CPU 28.4 -> 21.8 ms, shots match) */
+int p4_shadow_ps2_alpha = 1; /* b792, at capsule_receiver's call */
 /* 2026-11-30 p4_capsule_ellipse 1 (experiment, after Dissidia 012's 7 ellipsoids a character): each piece in the mask
    as one prebuilt s16 unit disc (18-vertex fan, in .rodata) that the GE places with a model matrix: centre = the
    piece's middle, one axis along it (half length + radius), the other its radius; the view maps world x z onto the
@@ -91,7 +92,7 @@ int p4_capsule_ellipse = 0;
    PSP b569 tank battle: 7 -1.77, 12 -1.73, 16 -1.59 ms a frame (23 -> 24 FPS); off until the look is approved. */
 int p4_capsule_max = 0;
 int p4_capsule_show_mask = 0; /* b563 diagnostic: the last mask of the frame drawn at the screen's top left, 1:1 */
-enum { SIL_MAX = 48 };
+enum { SIL_MAX = 160 }; /* b787: rigid shadow meshes take a block each (tank battle: 55 pieces) */
 static unsigned *sil_block[SIL_MAX];
 static int sil_count;
 static float sil_x0, sil_z0, sil_x1, sil_z1;
@@ -130,9 +131,10 @@ static void capsule_report(unsigned frames)
     p4_log("capsule shadow %d: draws %u segments %u fallback %u rigid %u per %u frames\n",
            p4_shadow_capsule, capsule_draws, capsule_segments, capsule_fallbacks, capsule_rigid, frames);
     capsule_draws = capsule_segments = capsule_fallbacks = capsule_rigid = 0;
-    if (p4_shadow_silhouette)
-        p4_log("shadow silhouette %d per %u frames: atomics %u fallbacks %u bones %u list words %u; meshes built %u failed %u (%u KB) groups drawn %u\n",
-               p4_shadow_silhouette, frames, sil_atoms, sil_fallbacks, sil_bone_words, sil_words, sm_built, sm_failed, sm_bytes >> 10, sm_groups_drawn);
+    if (p4_shadow_silhouette || p4_shadow_direct || p4_shadow_field_direct)
+        p4_log("shadow silhouette %d per %u frames: atomics %u fallbacks %u bones %u list words %u; meshes built %u failed %u (%u KB built, %u KB held, %u freed) groups drawn %u\n",
+               p4_shadow_silhouette, frames, sil_atoms, sil_fallbacks, sil_bone_words, sil_words, sm_built, sm_failed, sm_bytes >> 10,
+               sm_held_bytes() >> 10, sm_freed, sm_groups_drawn);
     sil_atoms = sil_fallbacks = sil_bone_words = sil_words = sm_groups_drawn = 0;
     if (p4_capsule_arc_check)
         p4_log("capsule arc check per %u frames: decisions %u differing %u\n", frames, capsule_arc_checks, capsule_arc_diffs);
@@ -208,6 +210,7 @@ static int capsule_receiver(CapsuleQuadVertex out[16], const V3 corners[4], unsi
 
 static int capsule_render(ShadowCapsule *cap, int count, float floor_y)
 {
+    list_mark(LK_SHADOW, cap, 0, (unsigned)count); /* b722 */
     float x0 = sil_count ? sil_x0 : 1e30f, z0 = sil_count ? sil_z0 : 1e30f, x1 = sil_count ? sil_x1 : -1e30f, z1 = sil_count ? sil_z1 : -1e30f;
     for (int i = 0; i < count; i++) {
         const V3 *p[2] = {&cap[i].a, &cap[i].b};
@@ -224,7 +227,11 @@ static int capsule_render(ShadowCapsule *cap, int count, float floor_y)
     float y = floor_y;
     V3 corners[4] = {{x0,y,z0},{x1,y,z0},{x0,y,z1},{x1,y,z1}};
     CapsuleQuadVertex receiver[16];
-    int receiver_count=capsule_receiver(receiver,corners,capsule_alpha);
+    /* b792 p4_shadow_ps2_alpha: the game's shadow is the model flattened and blended triangle by triangle, so a closed
+       body darkens the ground at least twice (its front and back faces): 1 - (1 - a)^2. The mask is one layer: it
+       takes that alpha (s789 battle shots: PS2 mode ~50% darker ground, the mask ~30%). 0: the game's alpha once. */
+    unsigned ra = p4_shadow_ps2_alpha ? capsule_alpha * (510 - capsule_alpha) / 255 : capsule_alpha;
+    int receiver_count=capsule_receiver(receiver,corners,ra > 255 ? 255 : ra);
     if(receiver_count<3)return 1; /* entirely outside the view, not a failed proxy */
     RttSlot *slot = capsule_mask_slot();
     if (!slot) return 0;
@@ -369,9 +376,6 @@ static int capsule_render(ShadowCapsule *cap, int count, float floor_y)
     sceGuSetMatrix(GU_MODEL,&identity);
     sceGuEnable(GU_TEXTURE_2D); sceGuEnable(GU_DEPTH_TEST); sceGuDepthFunc(GU_GEQUAL); sceGuDepthMask(GU_TRUE);
     sceGuEnable(GU_BLEND); sceGuBlendFunc(GU_ADD,GU_SRC_ALPHA,GU_ONE_MINUS_SRC_ALPHA,0,0);
-    if (p4_capsule_atest) { /* empty mask texels (alpha 0) end before the blend's read of the frame */
-        sceGuEnable(GU_ALPHA_TEST); sceGuAlphaFunc(GU_GREATER, 0, 0xff);
-    }
     sceGuPixelMask(0xff000000); /* preserve the game's destination-alpha/stencil */
     sceGuTexMode(GU_PSM_8888,0,0,0);
     sceGuTexImage(0,slot->w,slot->h,slot->w,(void *)(0x04000000u+slot->offset));
@@ -390,8 +394,6 @@ static int capsule_render(ShadowCapsule *cap, int count, float floor_y)
         sceGuPixelMask(0xff000000);
     }
     sceGuDepthMask(render_state[RS_ZWRITE]?GU_FALSE:GU_TRUE);
-    if (p4_capsule_atest)
-        sceGuAlphaFunc(GU_GREATER, 8, 0xff); /* the resting value outside mesh mode (gu_mesh_end) */
     for(int i=0;i<8;i++) {if(was[i])sceGuEnable(states[i]);else sceGuDisable(states[i]);}
     gu_dirty();
     cs_words += gu_list->current - list0;
@@ -698,44 +700,120 @@ static int sil_add(Geometry *g, const Skin *skin, const Hierarchy *h, const Matr
    each: the mask is a union, joints stay closed), positions in the bone's space as s16. Per frame a group costs one
    MODEL matrix (Q x pose x S) and a PRIM; the GE transforms s16 positions with no skinning (b563's silhouettes skinned
    the whole body with 8 weight slots a vertex). Rigid pieces keep their capsules. */
-enum { SM_BONES = 24, SM_MESHES = 16 };
-typedef struct { short bone, count; float q[4][4]; float c[3], r; short *v; } SmGroup;
-typedef struct { const Geometry *g; const V3 *verts; int n, ngroups; unsigned frame, bytes; SmGroup grp[SM_BONES]; void *mem; } ShadowMesh;
-static ShadowMesh *sm_table;
-static int sm_tri_add(int *cnt, int k, int a, int b, int c, short *out, const V3 *bv, const SmGroup *gr) /* counts, or writes when out */
+/* b787 p4_shadow_direct 1 (experiment): the battle shadow pass draws every piece from a mesh built once: skinned ones
+   as sil3's shadow mesh, rigid ones (weapons, accessories, a tank's parts) as one s16 group each (sr_add), all into the
+   one mask a character has; weapons join their owner's pass (census FIXES in mdlUpdateDrawState), drawn from their
+   model matrix instead of a sheared copy of their frame and a second full RenderWare draw. Group matrices on the VFPU.
+   0: as b786 (p4_shadow_silhouette chooses; weapons drawn the PS2 way). Declared with p4_shadow_silhouette. */
+int p4_shadow_direct_on(void) { return p4_shadow_direct && p4_shadow_capsule; }
+static void sd_mul(Matrix *out, const Matrix *a, const Matrix *b)
 {
-    if (out) {
-        const int id[3] = {a, b, c};
-        for (int t = 0; t < 3; t++) {
-            const V3 *p = &bv[id[t]]; /* bone-space position, filled per group by the caller */
-            float s[3] = {(p->x - gr->c[0]) / gr->q[0][0], (p->y - gr->c[1]) / gr->q[1][1], (p->z - gr->c[2]) / gr->q[2][2]};
-            for (int x = 0; x < 3; x++) {
-                float f = s[x] * 32767.0f;
-                out[(cnt[k] * 3 + t) * 3 + x] = (short)(f > 32767.0f ? 32767 : f < -32767.0f ? -32767 : (int)(f < 0 ? f - 0.5f : f + 0.5f));
-            }
-        }
+    if (!(p4_shadow_direct && multiply_vfpu(out, a, b)))
+        multiply(out, a, b);
+}
+static void sil_push(unsigned *block, float lx0, float lz0, float lx1, float lz1)
+{
+    if (!sil_count)
+        sil_x0 = lx0, sil_z0 = lz0, sil_x1 = lx1, sil_z1 = lz1;
+    else {
+        if (lx0 < sil_x0) sil_x0 = lx0;
+        if (lz0 < sil_z0) sil_z0 = lz0;
+        if (lx1 > sil_x1) sil_x1 = lx1;
+        if (lz1 > sil_z1) sil_z1 = lz1;
     }
-    cnt[k]++;
-    return 1;
+    sil_block[sil_count++] = block;
+    sil_atoms++;
+}
+enum { SM_BONES = 24, SM_MESHES = 32 };
+/* b788: a group is s8 positions (3 bytes a vertex, each shared vertex once) and u8 indices (u16 past 256 vertices);
+   b787 wrote every triangle's three s16 corners (18 bytes a triangle). Q maps the s8 range onto the group's box in its
+   bone (or geometry) space; the GE reads an s8 as v / 128, the build writes s x 127, Q is scaled by 128 / 127. */
+typedef struct { short bone; unsigned short count; unsigned char wide; float q[4][4]; float c[3], r; void *v, *ix; } SmGroup;
+typedef struct { const Geometry *g; const V3 *verts; int n, ngroups; unsigned hash, frame, bytes; SmGroup grp[SM_BONES]; void *mem; } ShadowMesh;
+static ShadowMesh *sm_table;
+static unsigned sm_vtype(const SmGroup *gr) { return GU_VERTEX_8BIT | (gr->wide ? GU_INDEX_16BIT : GU_INDEX_8BIT) | GU_TRANSFORM_3D; }
+/* bytes a group of nt triangles (corner ids tri[]) takes; remap[] (nv entries) is left at 0xffff */
+static unsigned sm_pack_size(const int *tri, int nt, unsigned short *remap, int nv)
+{
+    int nu = 0;
+    for (int t = 0; t < nt * 3; t++)
+        if (remap[tri[t]] == 0xffff)
+            remap[tri[t]] = (unsigned short)nu++;
+    for (int t = 0; t < nt * 3; t++)
+        remap[tri[t]] = 0xffff;
+    (void)nv;
+    return nu * 3 + 1 + (nu > 256 ? 2 : 1) * 3 * nt;
+}
+/* the group's box from its triangles' corners (positions p[]), its vertices and indices at at; returns the end */
+static unsigned char *sm_pack(SmGroup *gr, const int *tri, int nt, const V3 *p, unsigned short *remap, unsigned char *at)
+{
+    V3 lo = {1e30f, 1e30f, 1e30f}, hi = {-1e30f, -1e30f, -1e30f};
+    for (int t = 0; t < nt * 3; t++) {
+        const V3 *v = &p[tri[t]];
+        if (v->x < lo.x) lo.x = v->x; if (v->y < lo.y) lo.y = v->y; if (v->z < lo.z) lo.z = v->z;
+        if (v->x > hi.x) hi.x = v->x; if (v->y > hi.y) hi.y = v->y; if (v->z > hi.z) hi.z = v->z;
+    }
+    float half[3] = {(hi.x - lo.x) * .5f + 1e-3f, (hi.y - lo.y) * .5f + 1e-3f, (hi.z - lo.z) * .5f + 1e-3f};
+    gr->c[0] = (hi.x + lo.x) * .5f, gr->c[1] = (hi.y + lo.y) * .5f, gr->c[2] = (hi.z + lo.z) * .5f;
+    gr->r = sqrtf(half[0] * half[0] + half[1] * half[1] + half[2] * half[2]);
+    memset(gr->q, 0, sizeof gr->q); /* Q: s8 / 128 -> the group's space (scale, then the box centre) */
+    gr->q[0][0] = half[0] * (128.0f / 127), gr->q[1][1] = half[1] * (128.0f / 127), gr->q[2][2] = half[2] * (128.0f / 127);
+    gr->q[3][0] = gr->c[0], gr->q[3][1] = gr->c[1], gr->q[3][2] = gr->c[2], gr->q[3][3] = 1;
+    signed char *vo = (signed char *)at;
+    int nu = 0;
+    for (int t = 0; t < nt * 3; t++) {
+        int id = tri[t];
+        if (remap[id] != 0xffff)
+            continue;
+        remap[id] = (unsigned short)nu;
+        const V3 *v = &p[id];
+        float s3[3] = {(v->x - gr->c[0]) / half[0], (v->y - gr->c[1]) / half[1], (v->z - gr->c[2]) / half[2]};
+        for (int x = 0; x < 3; x++) {
+            float f = s3[x] * 127.0f;
+            vo[nu * 3 + x] = (signed char)(f > 127.0f ? 127 : f < -127.0f ? -127 : (int)(f < 0 ? f - 0.5f : f + 0.5f));
+        }
+        nu++;
+    }
+    at += nu * 3;
+    gr->v = vo, gr->wide = nu > 256, gr->count = (unsigned short)(nt * 3);
+    if (gr->wide) {
+        at += (unsigned)at & 1;
+        unsigned short *o = (unsigned short *)at;
+        for (int t = 0; t < nt * 3; t++)
+            o[t] = remap[tri[t]];
+        gr->ix = o, at += nt * 3 * 2;
+    } else {
+        for (int t = 0; t < nt * 3; t++)
+            at[t] = (unsigned char)remap[tri[t]];
+        gr->ix = at, at += nt * 3;
+    }
+    for (int t = 0; t < nt * 3; t++)
+        remap[tri[t]] = 0xffff;
+    return at;
 }
 static ShadowMesh *sm_get(Geometry *g, const Skin *skin, const Hierarchy *h)
 {
     if (!sm_table && !(sm_table = calloc(SM_MESHES, sizeof *sm_table)))
         return 0;
     ShadowMesh *spare = 0;
+    /* keyed by the geometry (shared by every instance); the key also holds its vertex pointer, count and sampled
+       contents, so a geometry freed and another built at its address (issue #24) is rebuilt. Stored pointers are
+       compared, never dereferenced. */
+    unsigned hash = hash_sample(2166136261u, g->morphTarget->verts, g->numVertices, sizeof(V3));
     for (int i = 0; i < SM_MESHES; i++) {
         ShadowMesh *m = &sm_table[i];
-        if (m->g == g && m->verts == g->morphTarget->verts && m->n == g->numVertices) {
+        if (m->g == g && m->verts == g->morphTarget->verts && m->n == g->numVertices && m->hash == hash) {
             m->frame = cache_frame;
             return m->ngroups ? m : 0;
         }
-        if (!spare || !m->g || (spare->g && m->frame < spare->frame))
+        if (!spare || !m->g || (spare->g && (int)(m->frame - spare->frame) < 0))
             spare = m;
     }
     ShadowMesh *m = spare;
-    free(m->mem);
+    if (m->mem)
+        ge_free_later(m->mem), sm_freed++;
     memset(m, 0, sizeof *m);
-    m->g = g, m->verts = g->morphTarget->verts, m->n = g->numVertices, m->frame = cache_frame;
+    m->g = g, m->verts = g->morphTarget->verts, m->n = g->numVertices, m->hash = hash, m->frame = cache_frame;
     int nb = skin->numBones < h->numNodes ? skin->numBones : h->numNodes, nv = g->numVertices;
     if (nb < 1 || nb > MAX_BONES || nv < 3 || !skin->skinToBone) {
         sm_failed++;
@@ -816,54 +894,48 @@ static ShadowMesh *sm_get(Geometry *g, const Skin *skin, const Hierarchy *h)
             BODY(ga) if (gb != ga) { BODY(gb) } if (gc != ga && gc != gb) { BODY(gc) } \
         } \
     }
-#define SM_COUNT(k) sm_tri_add(cnt, k, a, b, c, 0, 0, 0);
+#define SM_COUNT(k) cnt[k]++;
     SM_EACH_TRI(SM_COUNT)
-    unsigned total = 0;
+    int maxt = 0;
     for (int k = 0; k < nkept; k++)
-        total += cnt[k] * 9 * sizeof(short);
-    short *mem = malloc(total ? total : 2);
+        if (cnt[k] > maxt)
+            maxt = cnt[k];
+    int *tri = malloc((maxt ? maxt : 1) * 3 * sizeof *tri);
+    unsigned short *remap = malloc(nv * sizeof *remap);
+    if (!tri || !remap) {
+        free(tri), free(remap), free(bv), free(dom), sm_failed++;
+        return 0;
+    }
+    memset(remap, 0xff, nv * sizeof *remap);
+    int nt;
+#define SM_TRI(kk) if ((kk) == k) { tri[nt * 3] = a, tri[nt * 3 + 1] = b, tri[nt * 3 + 2] = c; nt++; }
+    unsigned total = 0;
+    for (int k = 0; k < nkept; k++) {
+        nt = 0;
+        SM_EACH_TRI(SM_TRI)
+        total += sm_pack_size(tri, nt, remap, nv);
+    }
+    unsigned char *mem = malloc(total ? total : 2), *at = mem;
     if (!mem) {
-        free(bv), free(dom), sm_failed++;
+        free(tri), free(remap), free(bv), free(dom), sm_failed++;
         return 0;
     }
     m->mem = mem, m->bytes = total;
-    short *at = mem;
     for (int k = 0; k < nkept; k++) {
         SmGroup *gr = &m->grp[k];
         const Matrix *stb = &skin->skinToBone[gr->bone];
-        V3 lo = {1e30f, 1e30f, 1e30f}, hi = {-1e30f, -1e30f, -1e30f};
-        for (int i = 0; i < nv; i++) {
+        for (int i = 0; i < nv; i++)
             bv[i] = transform(&g->morphTarget->verts[i], stb);
-            if (dom[i] == k) {
-                const V3 *p = &bv[i];
-                if (p->x < lo.x) lo.x = p->x; if (p->y < lo.y) lo.y = p->y; if (p->z < lo.z) lo.z = p->z;
-                if (p->x > hi.x) hi.x = p->x; if (p->y > hi.y) hi.y = p->y; if (p->z > hi.z) hi.z = p->z;
-            }
-        }
-        /* the group's triangles reach vertices of neighbouring groups: widen the box by them */
-#define SM_BOX(kk) if ((kk) == k) { const int id3[3] = {a, b, c}; for (int q = 0; q < 3; q++) { const V3 *p = &bv[id3[q]]; \
-            if (p->x < lo.x) lo.x = p->x; if (p->y < lo.y) lo.y = p->y; if (p->z < lo.z) lo.z = p->z; \
-            if (p->x > hi.x) hi.x = p->x; if (p->y > hi.y) hi.y = p->y; if (p->z > hi.z) hi.z = p->z; } }
-        SM_EACH_TRI(SM_BOX)
-        float half[3] = {(hi.x - lo.x) * .5f + 1e-3f, (hi.y - lo.y) * .5f + 1e-3f, (hi.z - lo.z) * .5f + 1e-3f};
-        gr->c[0] = (hi.x + lo.x) * .5f, gr->c[1] = (hi.y + lo.y) * .5f, gr->c[2] = (hi.z + lo.z) * .5f;
-        gr->r = sqrtf(half[0] * half[0] + half[1] * half[1] + half[2] * half[2]);
-        memset(gr->q, 0, sizeof gr->q); /* Q: s16 / 32768 -> bone space (scale, then the box centre) */
-        gr->q[0][0] = half[0], gr->q[1][1] = half[1], gr->q[2][2] = half[2];
-        gr->q[3][0] = gr->c[0], gr->q[3][1] = gr->c[1], gr->q[3][2] = gr->c[2], gr->q[3][3] = 1;
-        gr->v = at;
-        int written[SM_BONES] = {0};
-#define SM_WRITE(kk) if ((kk) == k) sm_tri_add(written, k, a, b, c, at, bv, gr);
-        SM_EACH_TRI(SM_WRITE)
-        gr->count = (short)(written[k] * 3);
-        at += written[k] * 9;
-        sm_tris += written[k];
+        nt = 0;
+        SM_EACH_TRI(SM_TRI)
+        at = sm_pack(gr, tri, nt, bv, remap, at);
+        sm_tris += nt;
     }
 #undef SM_EACH_TRI
 #undef SM_COUNT
-#undef SM_BOX
-#undef SM_WRITE
-    free(bv), free(dom);
+#undef SM_TRI
+    free(tri), free(remap), free(bv), free(dom);
+    sceKernelDcacheWritebackRange(mem, total); /* built by the CPU, read by the GE */
     m->ngroups = nkept;
     sm_built++, sm_bytes += total;
     p4_log("shadow mesh g %p vertices %d bones %d kept %d triangles %u bytes %u\n", (void *)g, nv, nb, nkept, sm_tris, total);
@@ -878,6 +950,8 @@ static int sm_add(Geometry *g, const Skin *skin, const Hierarchy *h, const Matri
     ShadowMesh *m = sm_get(g, skin, h);
     if (!m)
         return 0;
+    if (p4_shadow_direct && !list_room(LK_SHADOW)) /* b787: as sr_add */
+        return 1;
     int local = (h->flags & HIERARCHY_LOCAL_SPACE) != 0;
     static Matrix S __attribute__((aligned(16)));
     if (local)
@@ -885,7 +959,7 @@ static int sm_add(Geometry *g, const Skin *skin, const Hierarchy *h, const Matri
     else
         S = *shadow_shear_m;
     float spread = 1 + fabsf(shadow_shear_m->up.x) + fabsf(shadow_shear_m->up.z);
-    unsigned *block = sceGuGetMemory((m->ngroups * 20 + 2) * 4), *w = block;
+    unsigned *block = sceGuGetMemory((m->ngroups * 20 + 2) * 4), *w = block; /* 19 words a group */
     float lx0 = 1e30f, lz0 = 1e30f, lx1 = -1e30f, lz1 = -1e30f;
     int drawn = 0;
     for (int k = 0; k < m->ngroups; k++) {
@@ -893,11 +967,10 @@ static int sm_add(Geometry *g, const Skin *skin, const Hierarchy *h, const Matri
         const Matrix *pose = &h->matrices[gr->bone];
         if (!matrix_sane_bits(pose) || !gr->count)
             continue;
-        Matrix ps, qm;
-        multiply(&ps, pose, &S);
+        static Matrix ps __attribute__((aligned(16))), qm __attribute__((aligned(16))), full __attribute__((aligned(16)));
+        sd_mul(&ps, pose, &S);
         memcpy(&qm, gr->q, sizeof qm);
-        Matrix full;
-        multiply(&full, &qm, &ps);
+        sd_mul(&full, &qm, &ps);
         V3 c = {gr->c[0], gr->c[1], gr->c[2]};
         V3 p = transform(&c, &ps);
         float r = gr->r * capsule_scale(pose) * (local ? capsule_scale(model) : 1) * spread;
@@ -912,7 +985,7 @@ static int sm_add(Geometry *g, const Skin *skin, const Hierarchy *h, const Matri
         w = sil_words_of(w, &full);
         for (unsigned *q = m0; q < w; q++)
             *q |= 0x3Bu << 24;
-        w = draw_address(w, GU_TRIANGLES, GU_VERTEX_16BIT | GU_TRANSFORM_3D, gr->count, 0, gr->v);
+        w = draw_address(w, GU_TRIANGLES, sm_vtype(gr), gr->count, gr->ix, gr->v);
         drawn++;
     }
     if (!drawn)
@@ -920,16 +993,126 @@ static int sm_add(Geometry *g, const Skin *skin, const Hierarchy *h, const Matri
     *w++ = 0x0Bu << 24; /* RET */
     sil_words += w - block;
     sm_groups_drawn += drawn;
-    if (!sil_count)
-        sil_x0 = lx0, sil_z0 = lz0, sil_x1 = lx1, sil_z1 = lz1;
-    else {
-        if (lx0 < sil_x0) sil_x0 = lx0;
-        if (lz0 < sil_z0) sil_z0 = lz0;
-        if (lx1 > sil_x1) sil_x1 = lx1;
-        if (lz1 > sil_z1) sil_z1 = lz1;
+    sil_push(block, lx0, lz0, lx1, lz1);
+    return 1;
+}
+/* b787 p4_shadow_direct: a rigid atomic's shadow is its own triangles, built once as one s16 group in geometry space
+   (the weapon, a head piece, a tank part): one MODEL matrix (Q x model x shear) and a PRIM in the frame's list, in the
+   same mask as the body. Keyed by geometry; a geometry freed and another built at its address (issue #24) differs in
+   its vertex pointer, count or sampled contents and is rebuilt; the stored pointer is never dereferenced. A replaced mesh is freed by ge_free_later (the list in flight
+   may still draw it). */
+enum { SR_SLOTS = 128, SR_PROBES = 8, SR_MAX_VERTS = 4000 };
+typedef struct { const Geometry *g; const V3 *verts; int n; unsigned hash, frame, bytes; SmGroup grp; void *mem; } RigidShadow;
+static RigidShadow *sr_table;
+static unsigned sm_held_bytes(void)
+{
+    unsigned n = 0;
+    for (int i = 0; sm_table && i < SM_MESHES; i++)
+        n += sm_table[i].mem ? sm_table[i].bytes : 0;
+    for (int i = 0; sr_table && i < SR_SLOTS; i++)
+        n += sr_table[i].mem ? sr_table[i].bytes : 0;
+    return n;
+}
+static int sr_build(RigidShadow *e, Geometry *g, unsigned hash)
+{
+    if (e->mem)
+        ge_free_later(e->mem), sm_freed++;
+    memset(e, 0, sizeof *e);
+    const V3 *v = g->morphTarget->verts;
+    int nv = g->numVertices;
+    e->g = g, e->verts = v, e->n = nv, e->hash = hash, e->frame = cache_frame;
+    MeshHeader *header = g->mesh;
+    if (nv < 3 || nv > SR_MAX_VERTS || !header)
+        return sm_failed++, 0;
+    for (int i = 0; i < nv; i++)
+        if (!(fabsf(v[i].x) < 1e6f && fabsf(v[i].y) < 1e6f && fabsf(v[i].z) < 1e6f))
+            return sm_failed++, 0;
+    e->grp.bone = -1;
+    Mesh *mesh = (Mesh *)((char *)header + sizeof(MeshHeader) + header->firstMeshOffset);
+    int strip = (header->flags & MESH_PRIM_MASK) == MESH_TRISTRIP, nt = 0;
+    for (int mi = 0; mi < header->numMeshes; mi++)
+        nt += mesh[mi].numIndices;
+    int *tri = nt <= 30000 ? malloc(nt * 3 * sizeof *tri + 4) : 0;
+    unsigned short *remap = malloc(nv * sizeof *remap);
+    if (!tri || !remap)
+        return free(tri), free(remap), sm_failed++, 0;
+    memset(remap, 0xff, nv * sizeof *remap);
+    nt = 0;
+    for (int mi = 0; mi < header->numMeshes; mi++) {
+        const unsigned short *ix = mesh[mi].indices;
+        int ni = mesh[mi].numIndices;
+        for (int t = 0; t + 2 < ni; t += strip ? 1 : 3) {
+            int a = ix[t], b = ix[t + 1], c = ix[t + 2];
+            if (a == b || b == c || a == c || a >= nv || b >= nv || c >= nv)
+                continue;
+            tri[nt * 3] = a, tri[nt * 3 + 1] = b, tri[nt * 3 + 2] = c, nt++;
+        }
     }
-    sil_block[sil_count++] = block;
-    sil_atoms++;
+    unsigned bytes = nt ? sm_pack_size(tri, nt, remap, nv) : 0;
+    unsigned char *out = bytes && nt * 3 <= 30000 ? malloc(bytes) : 0;
+    if (!out)
+        return free(tri), free(remap), sm_failed++, 0;
+    sm_pack(&e->grp, tri, nt, v, remap, out);
+    free(tri), free(remap);
+    sceKernelDcacheWritebackRange(out, bytes);
+    e->mem = out, e->bytes = bytes;
+    sm_built++, sm_bytes += bytes;
+    return 1;
+}
+static RigidShadow *sr_get(Geometry *g)
+{
+    if (!sr_table && !(sr_table = calloc(SR_SLOTS, sizeof *sr_table)))
+        return 0;
+    const V3 *v = g->morphTarget->verts;
+    unsigned hash = hash_sample(2166136261u, v, g->numVertices, sizeof(V3)), home = ((unsigned)g >> 4) * 2654435761u >> 25;
+    RigidShadow *spare = 0;
+    for (int k = 0; k < SR_PROBES; k++) {
+        RigidShadow *e = &sr_table[(home + k) & (SR_SLOTS - 1)];
+        if (e->g == g) {
+            if (e->verts != v || e->n != g->numVertices || e->hash != hash) /* another geometry at a freed one's address */
+                sr_build(e, g, hash);
+            e->frame = cache_frame;
+            return e->grp.count ? e : 0;
+        }
+        if (!spare || !e->g || (spare->g && (int)(e->frame - spare->frame) < 0))
+            spare = e;
+    }
+    return sr_build(spare, g, hash) ? spare : 0;
+}
+static int sr_add(Geometry *g, char *frame)
+{
+    if (sil_count == SIL_MAX || !capsule_group_on)
+        return 0;
+    RigidShadow *e = sr_get(g);
+    if (!e)
+        return 0;
+    if (!list_room(LK_SHADOW)) /* the list nearly full: drop this piece's shadow, never draw it the full way */
+        return 1;
+    const Matrix *model = p4r_003e9700(frame);
+    if (!matrix_sane_bits(model))
+        return 0;
+    static Matrix ms __attribute__((aligned(16))), qm __attribute__((aligned(16))), full __attribute__((aligned(16)));
+    sd_mul(&ms, model, shadow_shear_m);
+    memcpy(&qm, e->grp.q, sizeof qm);
+    sd_mul(&full, &qm, &ms);
+    V3 c = {e->grp.c[0], e->grp.c[1], e->grp.c[2]}, p = transform(&c, &ms);
+    float r = e->grp.r * capsule_scale(model) * (1 + fabsf(shadow_shear_m->up.x) + fabsf(shadow_shear_m->up.z));
+    if (!(fabsf(p.x) < 1e6f && fabsf(p.z) < 1e6f && r < 1e6f))
+        return 0;
+    unsigned *block = sceGuGetMemory(20 * 4), *w = block;
+    *w++ = 0x3Au << 24; /* MODEL matrix from element 0 */
+    unsigned *m0 = w;
+    w = sil_words_of(w, &full);
+    for (unsigned *q = m0; q < w; q++)
+        *q |= 0x3Bu << 24;
+    w = draw_address(w, GU_TRIANGLES, sm_vtype(&e->grp), e->grp.count, e->grp.ix, e->grp.v);
+    *w++ = 0x0Bu << 24; /* RET */
+    sil_words += w - block;
+    sm_groups_drawn++;
+    sil_push(block, p.x - r, p.z - r, p.x + r, p.z + r);
+    float fl = model->pos.y * .01f;
+    if (fl < capsule_floor)
+        capsule_floor = fl;
     return 1;
 }
 
@@ -937,11 +1120,12 @@ static int capsule_shadow_body(void *atomic,Geometry *g,char *frame,const Hierar
 {
     if(!capsule_group_on || !h->matrices || (h->flags&HIERARCHY_NO_MATRICES))return 0;
     const Skin *skin=SKIN_OF_GEOMETRY(g);
-    if(p4_shadow_silhouette) { /* b562; 3: the shadow mesh (b567) */
+    int sil=p4_shadow_direct?3:p4_shadow_silhouette; /* b787: direct takes the shadow mesh */
+    if(sil) { /* b562; 3: the shadow mesh (b567) */
         const Matrix *model=p4r_003e9700(frame);
         static Matrix sheared __attribute__((aligned(16)));
         multiply(&sheared,model,shadow_shear_m);
-        if(p4_shadow_silhouette==3 ? sm_add(g,skin,h,model) : sil_add(g,skin,h,&sheared)) {
+        if(sil==3 ? sm_add(g,skin,h,model) : sil_add(g,skin,h,&sheared)) {
             float fl=model->pos.y*.01f;
             if(fl<capsule_floor)capsule_floor=fl;
             return 1;
@@ -1084,8 +1268,257 @@ static int capsule_shadow(void *atomic, Geometry *g, char *frame)
     if (!capsule_group_on) return 0;
     unsigned t0=cs_now();
     cs_atomics++;
-    int result=!skin || !h ? capsule_shadow_rigid(g, frame) : capsule_shadow_body(atomic,g,frame,h);
+    int result=!skin || !h ? (p4_shadow_direct && sr_add(g, frame)) || capsule_shadow_rigid(g, frame) : capsule_shadow_body(atomic,g,frame,h);
     if(skin && h && !result)capsule_fallbacks++;
     if(p4_capsule_stats)cs_work_us+=cs_now()-t0;
     return result;
+}
+
+/* b791 p4_shadow_field_direct: the field shadow camera (Junes, the entrance, the Living Room: FldShadow_CasterStep's
+   scene casters) without RenderWare's model setup. The game queues the caster into the camera's list with
+   mdlQueueModelForDraw (draw state over every atomic, the bucket walk, each atomic's skin matrices and instancing);
+   the camera texture only keeps the silhouette's stencil (date_emulated: the draw's alpha), its RGB is the fade
+   strips'. Here one queue node draws the shadow meshes built for battle (sm_get / sr_get: s8 groups by bone) with
+   the bone matrices the animation already left in the hierarchy, flat, in the model's colour, into the camera bound
+   by FldShadow_UpdateSceneShadow before it. Census FIXES in k_shadow.c call p4_fshadow_queue in place of
+   mdlQueueModelForDraw for scene casters (flag 4: no animation advance) and model casters (advanced here, b793),
+   with their weapon children (clone layer effects are still handed to the owner's queue); a caster with model
+   effects, a weapon with effects or its own weapon, a see-through colour, a ptank or morph atomic, or a geometry
+   without a mesh keeps the game's path.
+   Alpha-tested holes (hair cards) are filled, as in battle. Counted in the shadow silhouette line. 0: as the game. */
+extern void *PrimAllocQueueNode(void);
+extern void PrimAppendNode(void *queue, void *node);
+extern void mdlAdvanceModel(unsigned char *model, int tick);
+extern unsigned mdlMatColorUncoloredCallback(void *atomic, unsigned *uncolored);
+extern void mdlEffectListSetColor(void *list, void *colour);
+extern void mdlEffectListInvokeEach(int context, void *list);
+extern void mdlSetAttachmentColor(void *attachment, const void *colour);
+extern void mdlMarkSecondaryDirty(void *model, void *attachment);
+extern void *RpClumpForAllAtomics(void *clump, void *(*callback)(void *atomic, void *data), void *data);
+enum { MODEL_COLOUR = 0xd0, MODEL_FLAGS = 0xd8, MODEL_CLUMP = 0xdc, MODEL_LAYERS = 0x124, MODEL_LAYER_SIZE = 0xa4, MODEL_SLOTS = 0x28c,
+       MODEL_EFFECTS = 0x2cc, MODEL_QUEUE = 0x2f8, MODEL_OWNER = 0x2fc, MODEL_SCALE = 0x80 };
+typedef struct { int ok, draw; } FsdWalk;
+static void *fsd_atomic(void *atomic, void *data)
+{
+    FsdWalk *walk = data;
+    if (!(((unsigned char *)atomic)[2] & 4)) /* rpATOMICRENDER */
+        return atomic;
+    Geometry *g = *(Geometry **)((char *)atomic + ATOMIC_GEOMETRY);
+    char *frame = *(char **)((char *)atomic + ATOMIC_FRAME);
+    if (!g || !frame || PTANK_OF_ATOMIC(atomic) || g->numMorphTargets > 1 || (g->flags & GEOMETRY_NATIVE) || !g->mesh || !g->morphTarget ||
+        !g->morphTarget->verts) {
+        walk->ok = 0;
+        return 0;
+    }
+    const Skin *skin = SKIN_OF_GEOMETRY(g);
+    const Hierarchy *h = HIERARCHY_OF_ATOMIC(atomic);
+    if (skin && h) {
+        if ((h->flags & HIERARCHY_NO_MATRICES) || !h->matrices) {
+            walk->ok = 0;
+            return 0;
+        }
+        ShadowMesh *m = sm_get(g, skin, h);
+        if (!m) {
+            walk->ok = 0;
+            return 0;
+        }
+        if (!walk->draw)
+            return atomic;
+        int local = (h->flags & HIERARCHY_LOCAL_SPACE) != 0;
+        const Matrix *model = local ? p4r_003e9700(frame) : 0;
+        unsigned *w = gu_list->current;
+        for (int k = 0; k < m->ngroups; k++) {
+            const SmGroup *gr = &m->grp[k];
+            const Matrix *pose = &h->matrices[gr->bone];
+            if (!gr->count || !matrix_sane_bits(pose))
+                continue;
+            static Matrix ps __attribute__((aligned(16))), qm __attribute__((aligned(16))), full __attribute__((aligned(16)));
+            memcpy(&qm, gr->q, sizeof qm);
+            if (local) {
+                sd_mul(&ps, pose, model);
+                sd_mul(&full, &qm, &ps);
+            } else
+                sd_mul(&full, &qm, pose);
+            *w++ = 0x3Au << 24; /* MODEL matrix from element 0 */
+            unsigned *m0 = w;
+            w = sil_words_of(w, &full);
+            for (unsigned *q = m0; q < w; q++)
+                *q |= 0x3Bu << 24;
+            w = draw_address(w, GU_TRIANGLES, sm_vtype(gr), gr->count, gr->ix, gr->v);
+            sm_groups_drawn++;
+        }
+        sil_words += w - gu_list->current;
+        gu_list->current = w;
+        sil_atoms++;
+        return atomic;
+    }
+    if (!p4_shadow_props) /* b403: rigid pieces stay out of the camera texture */
+        return atomic;
+    RigidShadow *e = sr_get(g);
+    if (!e) {
+        walk->ok = 0;
+        return 0;
+    }
+    if (!walk->draw)
+        return atomic;
+    const Matrix *model = p4r_003e9700(frame);
+    if (!matrix_sane_bits(model))
+        return atomic;
+    static Matrix qm __attribute__((aligned(16))), full __attribute__((aligned(16)));
+    memcpy(&qm, e->grp.q, sizeof qm);
+    sd_mul(&full, &qm, model);
+    unsigned *w = gu_list->current;
+    *w++ = 0x3Au << 24;
+    unsigned *m0 = w;
+    w = sil_words_of(w, &full);
+    for (unsigned *q = m0; q < w; q++)
+        *q |= 0x3Bu << 24;
+    w = draw_address(w, GU_TRIANGLES, sm_vtype(&e->grp), e->grp.count, e->grp.ix, e->grp.v);
+    sil_words += w - gu_list->current;
+    gu_list->current = w;
+    sm_groups_drawn++, sil_atoms++;
+    return atomic;
+}
+/* the queue node: FldShadow_UpdateSceneShadow before it bound the camera texture and set the model's shadow colour */
+static void fsd_node(void *node, unsigned char *model)
+{
+    (void)node;
+    void *clump = *(void **)(model + MODEL_CLUMP);
+    if (SKIPPING || !rtt_target || !current_camera || !clump || !list_room(LK_SHADOW))
+        return;
+    unsigned colour = *(unsigned *)(model + MODEL_COLOUR); /* RwRGBA, R first: the GE's ABGR word */
+    begin_frame();
+    gu_dirty();
+    static const int states[] = {GU_DEPTH_TEST, GU_BLEND, GU_ALPHA_TEST, GU_FOG, GU_CULL_FACE, GU_LIGHTING, GU_TEXTURE_2D, GU_STENCIL_TEST};
+    int was[8];
+    for (int i = 0; i < 8; i++)
+        was[i] = sceGuGetStatus(states[i]), sceGuDisable(states[i]);
+    sceGuDepthMask(GU_TRUE);
+    set_camera();
+    /* the stencil takes the draw's alpha, as the game's atomics without DATE in this pass (date_emulated) */
+    st_pixel_mask(pixel_mask);
+    sceGuEnable(GU_STENCIL_TEST);
+    sceGuStencilFunc(GU_ALWAYS, colour >> 24, 0xff);
+    sceGuStencilOp(GU_KEEP, GU_KEEP, GU_REPLACE);
+    unsigned *w = gu_list->current;
+    *w++ = 0x55u << 24 | (colour & 0xffffff); /* AMC: the colour of vertices without one */
+    *w++ = 0x58u << 24 | colour >> 24;        /* AMA */
+    gu_list->current = w;
+    FsdWalk walk = {1, 1};
+    RpClumpForAllAtomics(clump, fsd_atomic, &walk);
+    for (int i = 0; i < 8; i++)
+        if (was[i])
+            sceGuEnable(states[i]);
+        else if (i == 7)
+            sceGuDisable(states[i]);
+    sceGuDepthMask(GU_FALSE);
+    gu_dirty();
+    gs.stencil_known = 0;
+}
+/* the checks of mdlQueueModelForDraw that keep a model (parent or weapon child) on the direct path; no side effects
+   but building meshes, so a 0 leaves the whole caster to the game's path */
+/* as mdlQueueModelForDraw before it queues a child: flag 0x20000 when no material has its own colour (its effects
+   and clone layers are not drawn) */
+static unsigned fsd_uncoloured(unsigned char *model, unsigned flags)
+{
+    unsigned uncoloured = 1;
+    RpClumpForAllAtomics(*(void **)(model + MODEL_CLUMP), (void *(*)(void *, void *))mdlMatColorUncoloredCallback, &uncoloured);
+    return uncoloured ? flags | 0x20000 : flags & ~0x20000u;
+}
+static int fsd_check(unsigned char *model, int child)
+{
+    unsigned flags = *(unsigned *)(model + MODEL_FLAGS);
+    if (child && *(void **)(model + MODEL_CLUMP))
+        flags = fsd_uncoloured(model, flags);
+    if (!(flags & 0x1000) || (child && !(flags & 4))) /* a child still loading, or one that would advance itself */
+        return 0;
+    if (!child && (flags & 0x20) && model[MODEL_COLOUR + 3] != 255) /* a child takes the parent's colour and flag 0x20 */
+        return 0;
+    if (*(void **)(model + MODEL_EFFECTS) && !(flags & 0x20000))
+        return 0;
+    for (int k = 0; k < 5; k++)
+        if ((model[MODEL_SLOTS + k * 12] & 1) && *(void **)(model + MODEL_SLOTS + 4 + k * 12) &&
+            (child || !fsd_check(*(unsigned char **)(model + MODEL_SLOTS + 4 + k * 12), 1)))
+            return 0;
+    void *clump = *(void **)(model + MODEL_CLUMP);
+    if (!clump)
+        return 0;
+    FsdWalk walk = {1, 0}; /* every atomic has its mesh (built here the first time), or the game's path */
+    RpClumpForAllAtomics(clump, fsd_atomic, &walk);
+    if (!walk.ok)
+        sil_fallbacks++;
+    return walk.ok;
+}
+static void fsd_append(void *queue, unsigned char *model)
+{
+    unsigned flags = *(unsigned *)(model + MODEL_FLAGS);
+    if ((flags & 2) || !model[MODEL_COLOUR + 3])
+        return;
+    if ((flags & 0x8001) == 1) { /* as mdlQueueModelForDraw: command 0x1C into the model's own queue */
+        unsigned char *c = PrimAllocQueueNode();
+        *(unsigned short *)(c + 24) = 0x1c;
+        *(void **)(c + 28) = model;
+        PrimAppendNode(*(void **)(model + MODEL_QUEUE), c);
+    }
+    unsigned char *node = PrimAllocQueueNode();
+    *(void **)(node + 8) = (void *)fsd_node;
+    *(void **)(node + 16) = model;
+    PrimAppendNode(queue, node);
+    if (flags & 0x20000)
+        return;
+    for (int l = 0; l < 2; l++) { /* the clone layers' effects, as mdlQueueModelForDraw (they go to the owner's queue) */
+        unsigned char *t = *(unsigned char **)(model + MODEL_LAYERS + l * MODEL_LAYER_SIZE);
+        if (!t)
+            continue;
+        memcpy(t + 8, model + MODEL_SCALE, 12);
+        if (!(flags & 0x80))
+            memcpy(t + 4, model + MODEL_COLOUR, 4);
+        int owner = *(int *)(model + MODEL_OWNER);
+        void *draw = *(void **)(t + 0x18);
+        if (draw) {
+            mdlEffectListSetColor(draw, t + 4);
+            mdlEffectListInvokeEach(owner, draw);
+        }
+        draw = *(void **)(t + 0x24);
+        if (draw) {
+            mdlSetAttachmentColor(draw, t + 4);
+            mdlMarkSecondaryDirty((void *)owner, draw);
+        }
+    }
+}
+/* census FIXES (k_shadow.c), a caster in FldShadow_CasterStep: 1 when its shadow is queued here (or the game would
+   draw nothing either), 0 for mdlQueueModelForDraw */
+int p4_fshadow_queue(void *queue, unsigned char *model)
+{
+    if (!p4_shadow_field_direct || !queue || !model)
+        return 0;
+    unsigned flags = *(unsigned *)(model + MODEL_FLAGS);
+    if (!(flags & 0x1000))
+        return 1; /* mdlQueueModelForDraw returns before drawing */
+    int advance = !(flags & 4); /* b793: a model caster (FldShadow_UpdateModelShadow sets flag 4 only when the pass
+                                   runs): its animation advances here, as in mdlQueueModelForDraw, once the checks
+                                   below have kept it on this path (a fallback must not advance it twice) */
+    if (!advance && ((flags & 2) || !model[MODEL_COLOUR + 3]))
+        return 1;
+    if (!fsd_check(model, 0))
+        return 0;
+    if (advance) {
+        mdlAdvanceModel(model, (flags & 1) == 0);
+        flags = *(unsigned *)(model + MODEL_FLAGS);
+        if ((flags & 2) || !model[MODEL_COLOUR + 3])
+            return 1;
+    }
+    fsd_append(queue, model);
+    /* b793: weapon children, queued now as the game does (FldShadow_UpdateModelShadow clears their slot flags at
+       flush): the parent's colour and see-through flag, then their own node; flag 4 set at attach, no advance */
+    for (int k = 0; k < 5; k++) {
+        unsigned char *c = *(unsigned char **)(model + MODEL_SLOTS + 4 + k * 12);
+        if (!(model[MODEL_SLOTS + k * 12] & 1) || !c)
+            continue;
+        memcpy(c + MODEL_COLOUR, model + MODEL_COLOUR, 4); /* mdlSetColor */
+        unsigned *cf = (unsigned *)(c + MODEL_FLAGS);
+        *cf = (fsd_uncoloured(c, *cf) & ~0x20u) | (flags & 0x20);
+        fsd_append(queue, c);
+    }
+    return 1;
 }

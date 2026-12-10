@@ -110,11 +110,11 @@ int p4_cloud_draw(const Vertex2D *mask, const Vertex2D *noise, Raster *raster, u
     if (corners != 15) return 0;
     CloudTexture *texture = cloud_texture((Raster *)render_state[1], raster);
     if (!texture) { cloud_fallbacks++; return 0; }
-    if (!list_room()) return 1;
+    if (!list_room(LK_FX)) return 1;
     prof_begin(PROF_2D);
     translucent_flush(); /* b1394: outside the timed piece */
     int timed = ge_time_begin();
-    gu_dirty(); begin_frame(); bind_depth();
+    gu_dirty(); begin_frame(); cull_atomic_flags = -1; bind_depth(); /* b636: not an atomic */
     /* shortcut: only DistortParticle mode 0 scratch alpha; audit later alpha readers before extending the hook. */
     sceGuPixelMask(0xff000000);
     sceGuDisable(GU_STENCIL_TEST); sceGuDisable(GU_ALPHA_TEST); sceGuDisable(GU_CLIP_PLANES);
