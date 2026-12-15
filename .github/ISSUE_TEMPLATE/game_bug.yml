@@ -1,0 +1,40 @@
+name: Game bug
+description: Crash, hang, wrong graphics, sound or gameplay on PSP or PPSSPP.
+title: "[bNNN] "
+labels: [bug]
+body:
+  - type: input
+    id: build
+    attributes:
+      label: Build
+      description: Release tag you are running, for example b829.
+      placeholder: b829
+    validations:
+      required: true
+  - type: input
+    id: device
+    attributes:
+      label: Device
+      description: PSP model and firmware, or PPSSPP and its version.
+      placeholder: PSP-3004, 6.61 PRO-C
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you saw, and what you expected (the PS2 behaviour).
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Where and how
+      description: Location, story day, and what you did just before. Does it happen every time?
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs and screenshots
+      description: Drag in `p4crash.txt` and `p4.log` from `PSP/GAME/P4/` after a crash or hang, and screenshots (PSP and PS2 if you can). Never attach game files or ISOs.

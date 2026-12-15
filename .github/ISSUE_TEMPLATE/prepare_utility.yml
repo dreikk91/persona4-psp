@@ -1,0 +1,40 @@
+name: Preparation utility
+description: Prepare P4.exe or the source build fails, hangs or produces a broken install.
+title: "[bNNN] Prepare: "
+labels: [bug]
+body:
+  - type: input
+    id: build
+    attributes:
+      label: Utility build
+      placeholder: b829
+    validations:
+      required: true
+  - type: dropdown
+    id: mode
+    attributes:
+      label: Mode
+      options:
+        - Full build
+        - Build EBOOT only
+        - CLI
+        - Building from source by hand (docs/building.md)
+    validations:
+      required: true
+  - type: input
+    id: iso
+    attributes:
+      label: ISO
+      description: USA retail or USA UNDUB. The utility prints the SHA-1 it found.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: The step where it stopped and the message shown.
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: prepare.log
+      description: Attach `prepare.log` from the output folder. Remove paths you do not want to share.
