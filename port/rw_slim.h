@@ -41,6 +41,7 @@ void *__real_memalign(size_t, size_t); void *__real_calloc(size_t, size_t);
 int p4_slim_exercise = 0;
 #endif
 static int matfx_geometry_env(const Geometry *g);
+static int matfx_geometry_uv(const Geometry *g);
 void p4_log_flush(void);
 typedef struct {
     Geometry *g;
@@ -183,7 +184,7 @@ static void gs_try(Geometry *g, StaticPackRef *r, const V3 *normals)
         return;
     int nv = g->numVertices, nt = g->numTriangles, sets = g->numTexCoordSets;
     if (g->locked || (short)g->refCount <= 0 || g->numMorphTargets != 1 || sets > 1 || (g->flags & GEOMETRY_NATIVE) ||
-        SKIN_OF_GEOMETRY(g) || matfx_geometry_env(g) || !g->triangles || nt <= 0 || (!g->preLit && !sets) || !g->mesh)
+        SKIN_OF_GEOMETRY(g) || matfx_geometry_env(g) || matfx_geometry_uv(g) || !g->triangles || nt <= 0 || (!g->preLit && !sets) || !g->mesh)
         return;
     if (!gs_rst_open())
         return;

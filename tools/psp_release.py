@@ -112,7 +112,7 @@ def main():
         'build': number, 'release': True, 'files': hashes, 'bytes': size,
         'movies': len(movies), 'audio_streams': audio['prepared'], 'update_root': 'UPDATE/PSP/GAME/P4',
         'required_existing': ['p4files.idx', 'DATA.0', 'DATA.1', 'DATA.2',
-                              'BTL.0', 'BGM.0', 'ENV.0', 'ZZZZZ.0']}, indent=2) + '\n', encoding='utf-8')
+                              'BTL.0', 'BGM.0', 'ENV.0']}, indent=2) + '\n', encoding='utf-8')
     (out / 'COPY_TO_CARD.txt').write_text(
         f'Persona 4 PSP b{number}\n\n'
         'SOUND/ contains the converted original music, voices and effect banks. Copy the whole directory.\n\n'
@@ -120,7 +120,7 @@ def main():
         'and replacing files with the same names. Destination: ms0:/PSP/GAME/P4/.\n\n'
         'This updates EBOOT.PBP, p4data.bin, p4str.bin, p4static.bin, SOUND/ and VIDEO/*.p4v, VIDEO/*.pcm.\n'
         'If present in UPDATE, copy p4strips.bin, p4clut.bin and p4sprite.bin too (offline packs).\n'
-        'Game archives DATA.*, BTL.0, BGM.0, ENV.0, ZZZZZ.0 and p4files.idx\n'
+        'Game archives DATA.*, BTL.0, BGM.0, ENV.0 and p4files.idx\n'
         'are required from an existing installation. Saves are not included in the update.\n\n'
         'For a clean installation, copy build/psp_dist/PSP/GAME/P4 to PSP/GAME/P4\n'
         'on the card. Start Persona 4 from XMB. Start or Circle skips a movie.\n', encoding='utf-8')

@@ -3095,7 +3095,22 @@ static int draw_skinned_ge(const Geometry *g, const Skin *skin, const Hierarchy 
         bind_raster(texture ? *texture : 0, GU_REPEAT);
         if (!cpu)
             bind_ge_light(material, modulate, &light);
-        bind_texscale(e->packed && !cpu ? batch->uvs : 0); /* the CPU path draws float UVs */
+        const Matrix *uvm = matfx_uv_matrix(material);
+        if (uvm && !matfx_uv_is_rot(uvm)) {
+            float uvs[4];
+            if (e->packed && !cpu) {
+                uvs[0] = batch->uvs[0] * uvm->right.x;
+                uvs[1] = batch->uvs[1] * uvm->up.y;
+                uvs[2] = batch->uvs[2] * uvm->right.x + uvm->pos.x;
+                uvs[3] = batch->uvs[3] * uvm->up.y + uvm->pos.y;
+            } else {
+                uvs[0] = uvm->right.x; uvs[1] = uvm->up.y;
+                uvs[2] = uvm->pos.x;   uvs[3] = uvm->pos.y;
+            }
+            bind_texscale(uvs);
+        } else {
+            bind_texscale(e->packed && !cpu ? batch->uvs : 0); /* the CPU path draws float UVs */
+        }
         prof_end(PROF_SBIND);
         prof_begin(PROF_STEST);
         if (cpu)

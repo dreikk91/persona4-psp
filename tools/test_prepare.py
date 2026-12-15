@@ -101,6 +101,26 @@ class PreparationTests(unittest.TestCase):
                 extract_containers(iso, [('DATA', 0, 20)], folder, {'files': {}}, folder / 'state.json')
             self.assertFalse((folder / 'DATA.0').exists())
 
+    def test_containers_omit_unused_zzzzz_and_match_runtime(self):
+        import re
+        from psp_disc import CONTAINERS
+        from psp_prepare import inspect_disc
+        self.assertEqual(CONTAINERS, ('DATA', 'BTL', 'ENV', 'BGM'))
+        files_c = (Path(__file__).resolve().parent.parent / 'port/files.c').read_text(encoding='utf-8')
+        self.assertIn(f'#define NUM_CONTAINERS {len(CONTAINERS)}', files_c)
+        names = re.findall(r'"([A-Z]+)"', re.search(r'containers\[NUM_CONTAINERS\]\s*=\s*\{([^}]+)\}', files_c)[1])
+        self.assertEqual(tuple(names), CONTAINERS)
+        top = [('SLUS_217.82', 0, 4), ('DATA.CVM', 1, 8), ('BTL.CVM', 2, 8),
+               ('ENV.CVM', 3, 8), ('BGM.CVM', 4, 8), ('ZZZZZ.BIN', 5, 8)]
+        with tempfile.TemporaryDirectory() as temporary:
+            iso = Path(temporary) / 'game.iso'
+            iso.write_bytes(b'ELF!')
+            with patch('psp_prepare.root', return_value=(0, 0)), \
+                 patch('psp_prepare.walk', return_value=iter(top)), \
+                 patch('psp_build.validate_elf'):
+                containers, _, _ = inspect_disc(iso)
+            self.assertEqual([name for name, _, _ in containers], list(CONTAINERS))
+
 
 if __name__ == '__main__':
     unittest.main()

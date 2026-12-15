@@ -137,12 +137,48 @@ static int ptank_submit_mode(Vertex3D *vertices, int count, int pooled, int mode
     return drawn;
 }
 int p4_ptank_matrix = 1; /* b269: particles placed by their own matrix (the field rain); 0: skipped, as b268 */
+int p4_ptank_vfpu = 1; /* VFPU vsin/vcos for particle billboard rotation (P3P FUN_00363fac/00363de4) */
+#ifdef P4_HW_PROFILE
+int p4_ptank_vfpu_check = 0;
+static unsigned ptank_trig_checks, ptank_trig_diffs;
+#endif
 static unsigned ptank_matrix_particles;
+static void particle_sincos(float angle, float *c, float *s)
+{
+#ifdef __mips__
+    if (p4_ptank_vfpu && fabsf(angle) <= 6.283185f) {
+        union { unsigned u; float f; } a, co, si;
+        a.f = angle;
+        __asm__ volatile("mtv %2, S700\n vcst.s S701, VFPU_2_PI\n vmul.s S700, S700, S701\n"
+                         "vcos.s S702, S700\n vsin.s S703, S700\n mfv %0, S702\n mfv %1, S703\n"
+                         : "=r"(co.u), "=r"(si.u) : "r"(a.u));
+        *c = co.f; *s = si.f;
+#ifdef P4_HW_PROFILE
+        if (p4_ptank_vfpu_check) {
+            float rc = cosf(angle), rs = sinf(angle);
+            ptank_trig_checks++;
+            if (!(fabsf(*c - rc) <= 1e-4f && fabsf(*s - rs) <= 1e-4f)) {
+                ptank_trig_diffs++;
+                p4_ptank_vfpu = 0;
+                *c = rc; *s = rs;
+            }
+        }
+#endif
+        return;
+    }
+#endif
+    *c = cosf(angle); *s = sinf(angle);
+}
 static void ptank_spill_report(void)
 {
     p4_log("ptank spill: batches %u refused %u live %u bytes budget %d per 256 frames; matrix particles %u\n",
            ptank_spill_batches, ptank_spill_refused, ptank_spill_bytes, p4_ptank_spill_budget, ptank_matrix_particles);
     ptank_spill_batches = ptank_spill_refused = ptank_matrix_particles = 0;
+#ifdef P4_HW_PROFILE
+    p4_log("ptank VFPU %d check %d: checks %u diffs %u per 256 frames\n",
+           p4_ptank_vfpu, p4_ptank_vfpu_check, ptank_trig_checks, ptank_trig_diffs);
+    ptank_trig_checks = ptank_trig_diffs = 0;
+#endif
 }
 
 /* RwTexture::filterAddressing (+0x50; U address at bit 8, V at bit 12), as _rpPTankSkySetupRenderStateAddress reads
@@ -285,7 +321,8 @@ static void draw_ptank_body(void *atomic, char *tank, Geometry *g, void *frame)
             V3 axis_x = fixed_right, axis_y = fixed_up;
             if (varying_angle) {
                 float angle = *(float *)(cluster[PC_ROTATE].data + i * cluster[PC_ROTATE].stride);
-                float c = cosf(angle), s = sinf(angle);
+                float c, s;
+                particle_sincos(angle, &c, &s);
                 axis_x = ptank_rotated_axis(right, up, c, s);
                 axis_y = ptank_rotated_axis(up, right, c, -s);
             }
@@ -309,7 +346,20 @@ static void draw_ptank_body(void *atomic, char *tank, Geometry *g, void *frame)
         /* Reserve the actual clipped quad, rather than nine vertices for every particle
            including invisible ones. Large Shuffle Time tanks used to be refused whole. */
         Vertex3D cut[CLIP_MAX_OUT];
-        int emitted = clip_quad_near(quad, depth, near, cut);
+        int unclipped = depth[0] >= near && depth[1] >= near && depth[2] >= near && depth[3] >= near;
+        int emitted;
+        if (unclipped) {
+            emitted = 6;
+        } else if (depth[0] < near && depth[1] < near && depth[2] < near && depth[3] < near) {
+            processed++;
+            continue;
+        } else {
+            emitted = clip_quad_near(quad, depth, near, cut);
+            if (!emitted) {
+                processed++;
+                continue;
+            }
+        }
         if (emitted > capacity - (out - vertices)) {
             submitted |= ptank_submit_mode(run, out - run, pooled, run_mode);
             capacity = (count-i > 256 ? 256 : count-i) * CLIP_MAX_OUT;
@@ -333,7 +383,12 @@ static void draw_ptank_body(void *atomic, char *tank, Geometry *g, void *frame)
             submitted |= ptank_submit_mode(run, out - run, pooled, run_mode);
             run = out;
         }
-        memcpy(out, cut, emitted * sizeof *out);
+        if (unclipped) {
+            out[0] = quad[0]; out[1] = quad[1]; out[2] = quad[2];
+            out[3] = quad[0]; out[4] = quad[2]; out[5] = quad[3];
+        } else {
+            memcpy(out, cut, emitted * sizeof *out);
+        }
         out += emitted;
         processed++;
     }

@@ -66,6 +66,11 @@ static void capture_feedback_vram(void)
     sceGuTexFlush();
 }
 static int feedback_half_now;
+/* Issue #56: hFadeTaskUpdate (mdlEffectDrawScreenTexture) samples the previous frame's displayed image
+   (front buffer) for both the radial zoom-blur feedback loop (case 2) and the expanding TV-shape reveal
+   into battle (case 1). Bind the front buffer directly without touching draw_buffer or feedback_captured. */
+static int display_front_mode;
+void p4_display_front(int on) { display_front_mode = on; }
 
 static void capture_feedback_half(void)
 {
@@ -209,6 +214,20 @@ static void bind_raster_body(Raster *r, int wrap)
     bound_alpha_min = 0, bound_alpha_max = 255;
     if (r == &display_raster) {
         gs.tex_known = 0;
+        if (display_front_mode) {
+            void *shown = (void *)(0x04000000 | (unsigned)(draw_buffer ? (void *)0 : (void *)(STRIDE * SCREEN_H * 4)));
+            int filter = render_state[RS_TEXTURE_FILTER] == RW_FILTER_NEAREST ? GU_NEAREST : GU_LINEAR;
+            sceGuEnable(GU_TEXTURE_2D);
+            sceGuTexMode(GU_PSM_8888, 0, 0, 0);
+            sceGuTexImage(0, 512, 512, STRIDE, shown);
+            sceGuTexFunc(GU_TFX_MODULATE, GU_TCC_RGB);
+            sceGuTexFilter(filter, filter);
+            tex_wrap(wrap);
+            texture_w = SCREEN_W;
+            texture_h = SCREEN_H;
+            sceGuTexFlush();
+            return;
+        }
         /* Sample this frame's scene before filtering; the front buffer would accumulate the previous frame's blur. */
         if (!feedback_captured) {
             feedback_half_now = p4_feedback_half;
@@ -667,6 +686,12 @@ static int gs_alpha_fb_only(void)
     return p4_gs_alpha_test && (at & 1) && (at >> 1 & 7) != 1 && (at >> 12 & 3) == 1 && render_state[RS_ZWRITE] &&
            !(p4_alpha_write_test && pixel_mask == 0x00ffffff);
 }
+static int gs_alpha_zb_only(void)
+{
+    unsigned at = sky_state[3];
+    return p4_gs_alpha_test && (at & 1) && (at >> 1 & 7) != 1 && (at >> 12 & 3) == 2 &&
+           !(p4_alpha_write_test && pixel_mask == 0x00ffffff);
+}
 
 /* b312 (from MeMeNT0xMoRii's fork): the TV-world entry rings drawn as the retail's two fans through the stencil
    (p4_tv_ring), and a silhouette tinted by its texture alpha (p4_texture_tint, shdMisc.c via census FIXES).
@@ -966,7 +991,7 @@ static int ui_draw_finish(int prim, int count, GuVertex *out)
         return 1;
     shadow_fade(out, count);
     P4FeedbackRect rect;
-    if (p4_clear_stripes && !render_state[1] && prim == GU_TRIANGLES && !gs_alpha_fb_only() &&
+    if (p4_clear_stripes && !render_state[1] && prim == GU_TRIANGLES && !gs_alpha_fb_only() && !gs_alpha_zb_only() &&
         !sceGuGetStatus(GU_CULL_FACE) && p4_feedback_rect(out, count, &rect) &&
         rect.corner[0].x == 0 && rect.corner[0].y == 0 && rect.corner[3].x == target_w && rect.corner[3].y == target_h &&
         out[0].z == (unsigned short)out[0].z) {
@@ -1007,6 +1032,45 @@ static int ui_draw_finish(int prim, int count, GuVertex *out)
             ui_cache_ok = !rtt_target && (Raster *)render_state[1] != &display_raster;
         } else
             sceGuDepthMask(GU_FALSE);
+    } else if (gs_alpha_zb_only()) {
+        /* GS ATEST with AFAIL = ZB_ONLY (issue #59): pixels that fail write depth only, never colour.
+           btlPanelDrawBackdrop (TEST_1 0x32801: ATST=NEVER, AFAIL=ZB_ONLY) draws a green full-screen quad
+           and a white TV-shaped circle as a Z-mask for the TV static noise; without colour masking, that
+           green quad tinted the entire battle scene on the player's turn. */
+        unsigned at = sky_state[3], atst = at >> 1 & 7;
+        static const unsigned char gu_atst[8] = { GU_NEVER, GU_ALWAYS, GU_LESS, GU_LEQUAL, GU_EQUAL, GU_GEQUAL, GU_GREATER, GU_NOTEQUAL };
+        static const unsigned char gu_fail[8] = { GU_ALWAYS, GU_NEVER, GU_GEQUAL, GU_GREATER, GU_NOTEQUAL, GU_LESS, GU_LEQUAL, GU_EQUAL };
+        int ref = (at >> 4 & 0xff) * 2;
+        if (ref > 255)
+            ref = 255;
+        if (atst != 0) {
+            sceGuEnable(GU_ALPHA_TEST);
+            sceGuAlphaFunc(gu_atst[atst], ref, 0xff);
+            sceGuDrawArray(prim, GU_TEXTURE_32BITF | GU_COLOR_8888 | GU_VERTEX_32BITF | GU_TRANSFORM_2D, count, 0, out);
+        }
+        if (render_state[RS_ZWRITE]) {
+            int was_blend = sceGuGetStatus(GU_BLEND);
+            sceGuDisable(GU_BLEND);
+            sceGuPixelMask(0xffffffff);
+            if (atst != 0) {
+                sceGuAlphaFunc(gu_fail[atst], ref, 0xff);
+                sceGuDrawArray(prim, 0, count, 0, out);
+            } else {
+                sceGuDisable(GU_ALPHA_TEST);
+                if (p4_clear_stripes && !render_state[1] && prim == GU_TRIANGLES && !sceGuGetStatus(GU_CULL_FACE) &&
+                    p4_feedback_rect(out, count, &rect) && rect.corner[0].x == 0 && rect.corner[0].y == 0 &&
+                    rect.corner[3].x == target_w && rect.corner[3].y == target_h && out[0].z == (unsigned short)out[0].z)
+                    fill_target(out[0].colour, out[0].z);
+                else
+                    sceGuDrawArray(prim, GU_TEXTURE_32BITF | GU_COLOR_8888 | GU_VERTEX_32BITF | GU_TRANSFORM_2D, count, 0, out);
+            }
+            sceGuPixelMask(pixel_mask);
+            if (was_blend)
+                sceGuEnable(GU_BLEND);
+        }
+        if (atst != 0)
+            sceGuDisable(GU_ALPHA_TEST);
+        gs_alpha_splits++;
     } else {
         sceGuDrawArray(prim, GU_TEXTURE_32BITF | GU_COLOR_8888 | GU_VERTEX_32BITF | GU_TRANSFORM_2D, count, 0, out);
         ui_cache_ok = !rtt_target && (Raster *)render_state[1] != &display_raster;
@@ -1223,7 +1287,7 @@ static int p4_ui_quad_body(const P4UiVertex *vertices)
     prof_end(PROF_2VERT);
     prof_begin(PROF_2FIN);
     int result;
-    if (p4_ui_native && !rtt_target && pixel_mask != 0x00ffffff && !gs_alpha_fb_only()) {
+    if (p4_ui_native && !rtt_target && pixel_mask != 0x00ffffff && !gs_alpha_fb_only() && !gs_alpha_zb_only()) {
         sceGuDrawArray(GU_TRIANGLE_STRIP, GU_TEXTURE_32BITF | GU_COLOR_8888 | GU_VERTEX_32BITF | GU_TRANSFORM_2D, 4, 0, out);
         ui_cache_ok = 1;
         result = 1;

@@ -8,7 +8,7 @@
 
 #include "paths.h"
 #define SECTOR 0x800
-#define NUM_CONTAINERS 5
+#define NUM_CONTAINERS 4
 #define NUM_HANDLES 16
 #define PART (1 << 30) /* containers are cut into parts: PPSSPP cannot seek past 2 GB */
 #define MAX_PARTS 4
@@ -20,7 +20,7 @@ typedef struct { unsigned hash, where, size; } Row;
 typedef struct { int used, container; long long offset; unsigned size; int stat; } Handle;
 
 extern volatile unsigned p4_io_epoch;
-static const char *const containers[NUM_CONTAINERS] = { "DATA", "BTL", "ENV", "BGM", "ZZZZZ" };
+static const char *const containers[NUM_CONTAINERS] = { "DATA", "BTL", "ENV", "BGM" };
 static SceUID fds[NUM_CONTAINERS][MAX_PARTS]; /* fd + 1, opened on first read; 0 = not open yet */
 static unsigned fd_epoch[NUM_CONTAINERS][MAX_PARTS];
 static Row *rows;

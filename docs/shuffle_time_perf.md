@@ -47,3 +47,30 @@ Census FIXES in mdlEffectCommitTreeFrame / mdlEffectFlushTreeFrame book each chi
 table (needs `profmode t`): key = callback | 1 (advance, +0x08) or | 2 (draw, +0x0C), SKIP bit for undrawn ticks,
 inclusive (nested effect trees count again). `p4_fx_skip_draw` (default 0) leaves the draw callback out in undrawn
 ticks, for a live A/B with a screenshot.
+
+## Issue #49 fix (b829+): Arcana Chance / Shuffle Time CPU bottlenecks
+
+Addresses the dominant CPU costs measured in `btlShuffleEffStep` (~89% of frame cycles in b265):
+
+1. **Skipped-tick PTank bypass (`port/particle_skip.h`, `p4_skip_visual_bits` bit 4, default `7`)**: skips PTank
+   cluster locking, projection, and stream writes for plain particles (kinds 1/4) in `ParticleProjectVertices` on
+   skipped ticks, preserving `entry->angle` normalization. Cuts ~2/3 of `ParticleProjectVertices` work under
+   frameskip.
+2. **Whole-loop emitter-local particle projection (`port/particle_psp.h`, `p4_particle_psp=1`)**: replaces the
+   per-particle `p4_particle_matrix` call in `ParticleProjectVertices` (kinds 1/4, `flags & 1`) with a single-pass
+   native loop that validates the matrix once, holds the 3x4 basis in registers, writes all four PTank streams
+   directly, and materializes final `p4vu` state once for the last active particle. Diagnostic check:
+   `p4_particle_psp_check` (profiling build only).
+3. **Native effect math, Catmull-Rom spline, and trail color pack (`port/effect_math.h`, `p4_effect_math=1`)**:
+   replaces interpreted VU0 blocks in `effMiscQuatMultiplyVU`, `effMiscNormalizeVU`, `effMiscBuildRotationVU`,
+   `effMiscEulerToQuatVU`, `mdlEffectCatmullRomVU` (VU0 #2/#3 in Shuffle Time: 111k ops/frame), and the trail
+   color step/pack in `mdlEffect_inferred_0048a980.c` (VU0 #5: 17k ops/frame). Diagnostic check:
+   `p4_effect_math_check` (profiling build only).
+4. **PTank billboard rotation and near-plane fast path (`port/ptank.h`, `p4_ptank_vfpu=1`)**: uses VFPU
+   `vcos.s`/`vsin.s` for varying particle angles instead of libm `cosf`/`sinf`, and bypasses `clip_quad_near` +
+   temporary copy for quads completely in front of or behind the near plane while keeping `GU_TRIANGLES` (4 list
+   words per batch). Diagnostic check: `p4_ptank_vfpu_check` (profiling build only).
+
+Host verification: `python -m unittest discover -s tools -p test_shuffle_perf.py -v` and `test_particle_vfpu.py`
+pass; both profiling (`build/psplink_issue49`) and release (`build/release_issue49`) PSP EBOOTs link cleanly.
+Real-hardware A/B measurement on PSP at 333 MHz in Arcana Chance is still required to confirm the FPS gain.

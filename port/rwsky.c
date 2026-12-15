@@ -221,13 +221,14 @@ int p4_root_lite(void *frame, const void *matrix)
 }
 /* b198: avoid audited render-only preparation in undrawn ticks. OT callbacks, animation,
  * blend tracks, child/effect progression and queue construction still execute. */
-int p4_skip_visual_bits = 3; /* bit 1: material draw-pass walks, bit 2: model material tint */
-static unsigned skip_visual_passes, skip_visual_colors;
+int p4_skip_visual_bits = 7; /* bit 1: material draw-pass walks, bit 2: model material tint, bit 4: plain PTank prep */
+static unsigned skip_visual_passes, skip_visual_colors, skip_visual_particles;
 int p4_skip_visual_prep(int kind)
 {
     if (!skip_frame || !(p4_skip_visual_bits & kind)) return 0;
     if (kind == 1) skip_visual_passes++;
     if (kind == 2) skip_visual_colors++;
+    if (kind == 4) skip_visual_particles++;
     return 1;
 }
 /* b287 (census FIXES in mdlEffectFlushTreeFrame): an effect child's draw callback (kind table +0x0C) left out in an
@@ -248,9 +249,9 @@ static void skip_visual_report(unsigned frames)
                p4_font_skip, font_glyphs_skipped, p4_calendar_skip, calendar_ticks_skipped, frames);
     font_glyphs_skipped = calendar_ticks_skipped = 0;
 
-    p4_log("skip visual bits %d: passes %u colors %u per %u frames; fx skip draw %d: %u\n",
-           p4_skip_visual_bits, skip_visual_passes, skip_visual_colors, frames, p4_fx_skip_draw, fx_draws_skipped);
-    skip_visual_passes = skip_visual_colors = fx_draws_skipped = 0;
+    p4_log("skip visual bits %d: passes %u colors %u particles %u per %u frames; fx skip draw %d: %u\n",
+           p4_skip_visual_bits, skip_visual_passes, skip_visual_colors, skip_visual_particles, frames, p4_fx_skip_draw, fx_draws_skipped);
+    skip_visual_passes = skip_visual_colors = skip_visual_particles = fx_draws_skipped = 0;
 }
 
 /* b183: mdlUpdateDrawState (census FIXES) takes its no-shadow path in a frame frameskip leaves undrawn; 0: as b182 */
@@ -2482,6 +2483,11 @@ int func_003f79b0(void *raster, void *device, int flags)
 
 /* The game's raw GS words: 1 dither, 2 ALPHA_1, 3 ATEST_1, 4 fog far, 5 mip levels. */
 static unsigned sky_state[8];
+/* Issue #57: retail RwRenderStateSet(1, NULL) (SLUS_217.82 0x3f526c) clears TEST_1.ATE (bit 0) when
+   unbinding a texture, and re-enables it when binding a texture. FldSkyApplyDefaultPreset sets
+   TEST_1=0x717FB (GEQUAL 0x7F, FB_ONLY) then RwRenderStateSet(1, 0) before FldPanel2dUpdate draws
+   its alpha=0 Z-mask quads; without clearing ATE, gs_alpha_fb_only() suppressed their depth writes. */
+static int ate_cleared_by_untex;
 /* Prepared-list state key: invalidate at every writer, including saved passes. */
 static int sl_state_dirty = 1;
 static unsigned sl_state_seq; /* b621: changes of the render / Sky state so far (world_direct.h, clump direct) */
@@ -2493,6 +2499,8 @@ void RpSkyRenderStateSet(int state, uintptr_t value)
 {
     if (state == SKY_FAR_FOG_PLANE && value)
         memcpy(&value, (const void *)value, sizeof sky_state[state]);
+    if (state == 3)
+        ate_cleared_by_untex = 0;
     if (state >= 0 && state < 8 && sky_state[state] != value) {
         sky_state[state] = value;
         sl_state_dirty = 1, sl_state_seq++;
@@ -3155,6 +3163,19 @@ static void bind_mask(unsigned alpha) { bind_mask_mode(alpha, p4_alpha_pixel); }
 
 static inline void ui_set_state(int state, int value)
 {
+    if (state == 1) {
+        if (!value) {
+            if (sky_state[3] & 1u) {
+                sky_state[3] &= ~1u;
+                ate_cleared_by_untex = 1;
+                sl_state_dirty = 1, sl_state_seq++;
+            }
+        } else if (ate_cleared_by_untex) {
+            sky_state[3] |= 1u;
+            ate_cleared_by_untex = 0;
+            sl_state_dirty = 1, sl_state_seq++;
+        }
+    }
     if (render_state[state] != value) {
         render_state[state] = value;
         sl_state_dirty = 1, sl_state_seq++;
@@ -3184,6 +3205,7 @@ void p4_ui_sprite_state(void *raster, unsigned flags, int set_states)
         ui_set_state(14, 0);
         unsigned blend = flags & 2 ? 0x42 : flags & 1 ? 0x48 : 0x44;
         unsigned test = flags & 3 ? 0x71801 : 0x717fb;
+        ate_cleared_by_untex = 0;
         if (sky_state[2] != blend || sky_state[3] != test) {
             sky_state[2] = blend;
             sky_state[3] = test;
@@ -3868,6 +3890,8 @@ static void drawn_note(void *atomic)
    texture, colour, ka, kd and MatFX env coefficient), and the lights each time they change (docs/lighting.md). */
 int p4_probe_light = 0;
 static int matfx_geometry_env(const Geometry *g);
+static const Matrix *matfx_uv_matrix(const Material *material);
+static int matfx_geometry_uv(const Geometry *g);
 static void probe_light(const Geometry *g, const V3 *normals)
 {
     static const Geometry **seen; /* heap: .bss is full */
@@ -3999,6 +4023,45 @@ P4_HOT static int matfx_geometry_env(const Geometry *g)
     const Mesh *m = (const Mesh *)((const char *)g->mesh + sizeof(MeshHeader) + g->mesh->firstMeshOffset);
     for (unsigned i = 0; i < g->mesh->numMeshes; i++)
         if (matfx_env_entry(m[i].material))
+            return 1;
+    return 0;
+}
+/* Issue #50: RpMatFX UV transform (effects 5/6) or RpUVAnim material extension (D_0072483C, slot 0).
+   Returns the live RwMatrix * when the material has UV animation/transform, else 0. */
+static const Matrix *matfx_uv_matrix(const Material *material)
+{
+    if (!material || fp_owns_material(material))
+        return 0;
+    extern int iGpffffb5e0; /* RpMatFX plugin offset in RpMaterial */
+    const unsigned char *p = *(const unsigned char *const *)((const char *)material + iGpffffb5e0);
+    if (p) {
+        unsigned effects = *(const unsigned *)(p + 0x80);
+        if (effects == 5 || effects == 6) { /* rpMATFXEFFECTUVTRANSFORM, rpMATFXEFFECTDUALUVTRANSFORM */
+            for (int i = 0; i < 2; i++) {
+                const unsigned char *e = p + i * 0x40;
+                if (*(const int *)(e + 0x20) == 5) {
+                    const Matrix *m = *(const Matrix *const *)(e + 0);
+                    if (m)
+                        return m;
+                }
+            }
+        }
+    }
+    extern int D_0072483C; /* _rpUVAnimMaterialExtOffset */
+    if (D_0072483C > 0) {
+        const Matrix *m = *(const Matrix *const *)((const char *)material + D_0072483C);
+        if (m)
+            return m;
+    }
+    return 0;
+}
+P4_HOT static int matfx_geometry_uv(const Geometry *g)
+{
+    if (!g || !g->mesh)
+        return 0;
+    const Mesh *m = (const Mesh *)((const char *)g->mesh + sizeof(MeshHeader) + g->mesh->firstMeshOffset);
+    for (unsigned i = 0; i < g->mesh->numMeshes; i++)
+        if (matfx_uv_matrix(m[i].material))
             return 1;
     return 0;
 }
@@ -4645,6 +4708,7 @@ static void *atomic_render_inner(void *atomic)
     prof_begin(PROF_AENV); /* b280: sections for the static atomic's way to its list (aenv aib afp asl) */
     unsigned p4s3 = P4_SUB_BEGIN(); /* b829: 0x114 the env test and light */
     int env = !shadow_shear_m && matfx_geometry_env(g);
+    int uv_anim = !shadow_shear_m && matfx_geometry_uv(g);
     static SceneLight env_light_now;
     env_light = 0;
     if (env && normals && !g->preLit && p4_light_char) /* b633: its env pass takes the lit colour */
@@ -4654,7 +4718,7 @@ static void *atomic_render_inner(void *atomic)
     sp_why = env ? 30 : 98; /* b554 p4_world_prof: where the body went (98: past the env test, no list path taken) */
     matfx_env_atomics += env;
     if (slim) { /* b816: the pack, or the arrays back */
-        if (!env) {
+        if (!env && !uv_anim) {
             if (ib.count)
                 ib_flush();
             prof_begin(PROF_ASL);
@@ -4666,7 +4730,7 @@ static void *atomic_render_inner(void *atomic)
         if (!gs_restore(slim, 0))
             return atomic;
     }
-    if (!env) { /* b254 far_lod.h: repeated small scenery in one draw; far static scenery as one untextured mesh */
+    if (!env && !uv_anim) { /* b254 far_lod.h: repeated small scenery in one draw; far static scenery as one untextured mesh */
         int skinned = SKIN_OF_GEOMETRY(g) != 0;
         prof_begin(PROF_AIB);
         p4s3 = P4_SUB_BEGIN(); /* b829: 0x112 instance batch, memo and far proxy tries */
@@ -4703,7 +4767,7 @@ static void *atomic_render_inner(void *atomic)
         if (taken)
             return CC_PATH(sp_why >= 40 && sp_why <= 63 ? CP_PACK : CP_LIST), atomic;
     }
-    if (env && p4_env_list & 1 && !SKIN_OF_GEOMETRY(g)) { /* b616 env_list.h: the base draw from a list, the env pass right after it */
+    if (env && !uv_anim && p4_env_list & 1 && !SKIN_OF_GEOMETRY(g)) { /* b616 env_list.h: the base draw from a list, the env pass right after it */
         if (ib.count)
             ib_flush();
         int locked = g->locked;

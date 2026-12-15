@@ -257,7 +257,69 @@ def translate(inner, parameters=()):
         for line in lines:
             if line.endswith(":"):
                 raise Unknown("label")
-            body.append(block.line(line))
+        # Fused native helpers for hot battle-effect VU0 idioms (3D normalize, RGBA unpack/pack).
+        def norm_ins(s):
+            return re.sub(r"\s+", " ", s.replace("$", "").strip())
+        nlines = [norm_ins(l) for l in lines]
+        i = 0
+        while i < len(lines):
+            if nlines[i:i + 7] == [
+                "vmul.xyz vf2, vf10, vf10",
+                "vmulax.w ACC, vf0, vf2x",
+                "vmadday.w ACC, vf0, vf2y",
+                "vmaddz.w vf2, vf0, vf2z",
+                "vrsqrt Q, vf0w, vf2w",
+                "vwaitq",
+                "vmulq.xyz vf10, vf10, Q",
+            ]:
+                body.append("p4_vu_norm3(&p4vu.vf[10], &p4vu.vf[2]);")
+                i += 7
+                continue
+            if i + 4 <= len(nlines) and nlines[i] in ("pextlb 2, 0, 2", "pextlb 2, zero, 2") and nlines[i + 1] in ("pextlh 2, 0, 2", "pextlh 2, zero, 2"):
+                m1 = re.fullmatch(r"qmtc2\.ni 2, vf(\d+)", nlines[i + 2])
+                if m1 and nlines[i + 3] == f"vitof0.xyzw vf{m1[1]}, vf{m1[1]}":
+                    body.append(f"p4_vu_unpack_rgba(&p4vu.vf[{m1[1]}], &p4vu.r[2]);")
+                    i += 4
+                    continue
+            if i + 5 <= len(nlines) and nlines[i:i + 3] == [
+                "vmulx.xyzw vf10, vf10, vf2x",
+                "vftoi0.xyzw vf10, vf10",
+                "qmfc2.ni 2, vf10",
+            ] and nlines[i + 3] in ("ppach 2, 0, 2", "ppach 2, zero, 2") and nlines[i + 4] in ("ppacb 2, 0, 2", "ppacb 2, zero, 2"):
+                body.append("p4_vu_pack_rgba(&p4vu.vf[10], &p4vu.vf[2], &p4vu.r[2]);")
+                i += 5
+                continue
+            if i + 3 <= len(nlines) and nlines[i:i + 3] == [
+                "vsubx.w vf3, vf0, vf2x",
+                "vmulax.xyzw ACC, vf11, vf2x",
+                "vmaddw.xyzw vf10, vf10, vf3w",
+            ]:
+                body.append("p4_vu_lerp(&p4vu.vf[10], &p4vu.vf[11], &p4vu.vf[2], &p4vu.vf[3]);")
+                i += 3
+                continue
+            if i + 2 <= len(nlines):
+                mc1 = re.fullmatch(r"vopmula\.xyz ACC, vf(\d+), vf(\d+)", nlines[i])
+                if mc1:
+                    mc2 = re.fullmatch(rf"vopmsub\.xyz vf(\d+), vf{mc1[2]}, vf{mc1[1]}", nlines[i + 1])
+                    if mc2:
+                        body.append(f"p4_vu_cross(&p4vu.vf[{mc2[1]}], &p4vu.vf[{mc1[1]}], &p4vu.vf[{mc1[2]}]);")
+                        i += 2
+                        continue
+            if i + 3 <= len(nlines):
+                mm1 = re.fullmatch(r"vmulax\.(xyz|xyzw) ACC, vf(\d+), vf(\d+)x", nlines[i])
+                if mm1:
+                    mm2 = re.fullmatch(rf"vmadday\.{mm1[1]} ACC, vf(\d+), vf{mm1[3]}y", nlines[i + 1])
+                    mm3 = re.fullmatch(rf"vmaddz\.{mm1[1]} vf(\d+), vf(\d+), vf{mm1[3]}z", nlines[i + 2])
+                    if mm2 and mm3:
+                        mask = 15 if mm1[1] == "xyzw" else 7
+                        body.append(
+                            f"p4_vu_mul3({mask}, &p4vu.vf[{mm3[1]}], &p4vu.vf[{mm1[2]}], "
+                            f"&p4vu.vf[{mm2[1]}], &p4vu.vf[{mm3[2]}], &p4vu.vf[{mm1[3]}]);"
+                        )
+                        i += 3
+                        continue
+            body.append(block.line(lines[i]))
+            i += 1
         for k, (constraint, expr) in enumerate(ops):
             if "m" in constraint:
                 decls.append(f"char *m{k} = (char *)&({expr});")

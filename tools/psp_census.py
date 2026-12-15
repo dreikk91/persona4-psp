@@ -100,9 +100,18 @@ FIXES = {
         ("256.0f * scale[0],  512.0f * scale[1]", "192.0f * scale[0],  512.0f * scale[1]"),
     ],
     # The CRI splash: a 640x448 active picture in a 1024x512 atlas, drawn 4:3 and centred (persona4-portable, home25).
+    # Issue #55: title screen state crossfade samples RpSkyGetDisplayBufferRaster() with PS2 1024x512 UVs
+    # (0.625 x 0.875) and without p4_display_front(1), causing a zoomed-in ghost of the new frame instead of
+    # fading out the previous frame. Sample the front buffer with full 0..1 UVs (NULL -> defaultUv).
     "src/promoted/code1_0012.c": [
         ("        sflDataDrawTexturedQuad(0, 0, 0.0f, 0x400, 0x200, 0xFFFFFF, 0xFF, 1, 0, 0, 0, fullImage, 0);",
          "        { extern void p4_draw_cri_logo(s32 texture); p4_draw_cri_logo(fullImage); }"),
+        ("        sflDataDrawTexturedQuad(0, 0, 0.0f, 0x280, 0x1C0, 0xFFFFFF, fadeAlpha,\n"
+         "                      1, 0, 0, NULL, RpSkyGetDisplayBufferRaster(), fadeUv.pairs);",
+         "        { extern void p4_display_front(int); p4_display_front(1);\n"
+         "        sflDataDrawTexturedQuad(0, 0, 0.0f, 0x280, 0x1C0, 0xFFFFFF, fadeAlpha,\n"
+         "                      1, 0, 0, NULL, RpSkyGetDisplayBufferRaster(), NULL);\n"
+         "        p4_display_front(0); }"),
     ],
     # The fusion list's 16x16 indicators keep their 4:3 shape around the original column centres (home25).
     "src/Event/y_fclCmbBall.c": [
@@ -194,7 +203,17 @@ FIXES = {
         ("rightX = 256.0f + middleX;", "rightX = 192.0f + middleX;"),
         ("MEMBER(f32, work, ShdPersonaModelWork, current.x), ((ShdPersonaModelWork *)work)->current.y,",
          "MEMBER(f32, work, ShdPersonaModelWork, current.x) / 0.5078125f, ((ShdPersonaModelWork *)work)->current.y,"),
-        ("shdPersonaDrawSmoothBar(work->model);", "/* Widescreen persona art uses the textured strip only. */"),
+        # Issues #53, #60: keep the Persona drop shadow and level-up/reveal flash aligned with the 384-wide widescreen portrait.
+        ("shdDrawColourQuad(0.0f, packed, sx, sy, sx, sy, 512.0f, 512.0f, shdPersonaDispCtlGetLoadedValue(model), 0, 1);",
+         "shdDrawColourQuad(0.0f, packed, sx / 0.5078125f, sy, sx / 0.5078125f, sy, 384.0f, 512.0f, shdPersonaDispCtlGetLoadedValue(model), 0, 1);"),
+        ("MEMBER(f32, work, ShdPersonaModelWork, committed.x) + ((ShdPersonaModelWork *)work)->offset.x,\n"
+         "                      MEMBER(f32, work, ShdPersonaModelWork, committed.y) + ((ShdPersonaModelWork *)work)->offset.y,\n"
+         "                      ((ShdPersonaModelWork *)work)->current.x, ((ShdPersonaModelWork *)work)->current.y,\n"
+         "                      512.0f, 512.0f, ((ShdPersonaModelWork *)work)->loaded, 1, 0);",
+         "MEMBER(f32, work, ShdPersonaModelWork, committed.x) / 0.5078125f + ((ShdPersonaModelWork *)work)->offset.x * 0.75f,\n"
+         "                      MEMBER(f32, work, ShdPersonaModelWork, committed.y) + ((ShdPersonaModelWork *)work)->offset.y,\n"
+         "                      ((ShdPersonaModelWork *)work)->current.x / 0.5078125f, ((ShdPersonaModelWork *)work)->current.y,\n"
+         "                      384.0f, 512.0f, ((ShdPersonaModelWork *)work)->loaded, 1, 0);"),
         # The reveal's phase and scroll values were read unset before their flag / frame thresholds (persona4-portable fork, b651).
         ("    f32 f25;\n    f32 f24;\n    f32 f23;\n    f32 f22;\n"
          "    /* Retail leaves f21 unwritten when frame < 7 and f20 unwritten when frame < 9. */\n"
@@ -204,7 +223,9 @@ FIXES = {
          "    f32 f21 = 0.0f;\n    f32 f20 = 0.0f;"),
     ],
     "src/Camp/cmpPersona.c": [
-        ("shdPersonaDrawSmoothBar(portraitTask);", "/* Widescreen persona art uses the textured strip only. */"),
+        # Issue #60: align the Persona select highlight pulse with the 384-wide widescreen portrait.
+        ("shdDrawColourQuad(0.0f, pulseColor, position.x, position.y, position.x, position.y, 512.0f, 512.0f,",
+         "shdDrawColourQuad(0.0f, pulseColor, position.x / 0.5078125f, position.y, position.x / 0.5078125f, position.y, 384.0f, 512.0f,"),
     ],
     "src/Kosaka/Field/k_fldFrame_inferred_0016b8a0.c": [
         # At a path endpoint both selected keys can be the same; keep that key's rotation.
@@ -212,6 +233,31 @@ FIXES = {
     ],
     # Battle effects share the retail battle state; a private zero pointer becomes a GCC null trap.
     "src/Battle/btlEPL.c": [("static u8 *D_0072449C;", "extern u8 *D_0072449C;")],
+    # Issue #63: unprototyped externs let callers pass s64/u64 locals in aligned EABI32 register pairs, shifting
+    # later arguments (in btlEffectScriptPick{Hansya,Kyusyu,Mukou,Taisei}Unit and btlEffect_inferred_001e6d20.c,
+    # s64 flags took a2:a3 so selectionFlags 0x2E landed in t1 and jalr jumped to 0x2C, bus error on fetch).
+    "src/Battle/btlEffect.c": [
+        ("extern s32 btlAICommandSelectCandidates();",
+         "extern s32 btlAICommandSelectCandidates(void *, s32, s32, s32, s32, void *);"),
+        ("extern s32 btlAICommandCollectSkillCandidates();",
+         "extern s32 btlAICommandCollectSkillCandidates(u8 *, u8 *, s32, s32);"),
+        ("extern s32 btlAICommandCollectCommandsOfType();",
+         "extern s32 btlAICommandCollectCommandsOfType(u8 *, u8 *, s16, s32);"),
+    ],
+    "src/Battle/btlEffect_inferred_001e6d20.c": [
+        ("extern s32 btlAICommandSelectCandidates();",
+         "extern s32 btlAICommandSelectCandidates(void *, s32, s32, s32, s32, void *);"),
+    ],
+    "src/Battle/btlEffect_inferred_001e7400.c": [
+        ("extern s32 btlAICommandSelectCandidates();",
+         "extern s32 btlAICommandSelectCandidates(void *, s32, s32, s32, s32, void *);"),
+    ],
+    "src/Battle/btlEffect_inferred_001e8d80.c": [
+        ("extern s32 btlAICommandSelectCandidates();",
+         "extern s32 btlAICommandSelectCandidates(void *, s32, s32, s32, s32, void *);"),
+        ("extern s32 btlAICommandCollectSkillCandidates();",
+         "extern s32 btlAICommandCollectSkillCandidates(u8 *, u8 *, s32, s32);"),
+    ],
     # cmmArcanaCandidateAt reads the runtime-loaded persona table (gp - 0x4C2C); a private static pointer becomes a GCC null deref (issue #43).
     "src/cmmMisc.c": [("static u8 *iGpffffb3d4;", "extern u8 *iGpffffb3d4;")],
     # Fishing effects (issue #34): pos was declared s64 (8 bytes), so writing value[2] (Z = -1068.0) at +8 overlapped
@@ -524,6 +570,32 @@ FIXES["src/Graphics/Model/mdlEffect_inferred_0048d8c0.c"] += [
     ('    state[5] = state[5] + ((MdlEffectOrbitState *)state)->radiusStep;\n    effMiscRotateXVU(((MdlEffectOrbitState *)state)->tiltX);\n    effMiscRotateYVU(((MdlEffectOrbitState *)state)->tiltY);\n    effMiscCombineRotationVU();\n',
      '    state[5] = state[5] + ((MdlEffectOrbitState *)state)->radiusStep;\n    { extern void p4_fx_tilt_apply(const f32 *, f32, f32); p4_fx_tilt_apply(state, ((MdlEffectOrbitState *)state)->tiltX, ((MdlEffectOrbitState *)state)->tiltY); }\n'),
 ]
+# Issue #49 (Arcana Chance / Shuffle Time slowdown):
+# - Skip plain PTank buffer preparation (kinds 1/4) on skipped ticks (p4_skip_visual_bits bit 4), keeping angle wrap.
+# - Replace the per-particle VU0 matrix loop in ParticleProjectVertices (kinds 1/4, flags & 1) with a whole-loop native
+#   builder (port/particle_psp.h, p4_particle_psp) that checks matrix regularity once and materializes final VU0 state once.
+FIXES.setdefault("src/Graphics/Effect/effParticle.c", [])
+FIXES["src/Graphics/Effect/effParticle.c"] += [
+    ('void ParticleProjectVertices(u8* particle, f32 scale)\n{',
+     '#include "particle_skip.h"\nvoid ParticleProjectVertices(u8* particle, f32 scale)\n{'),
+    ('    emitterOrObjects = instance->emitter.bytes;\n',
+     '    if (p4_particle_skip_prepare(particle)) return;\n    emitterOrObjects = instance->emitter.bytes;\n'),
+    ('            transformedPosition = (f32*)transformedPoint;\n'
+     '            while (transformedIndex < particleCount)\n',
+     '            transformedPosition = (f32*)transformedPoint;\n'
+     '            { extern int p4_particle_psp_streams(void *, int, const void *, void *, void *, void *, void *, float, float, float, float, float);\n'
+     '              int p4_fast = p4_particle_psp_streams(record, particleCount, transformMatrix,\n'
+     '                  &positionLock, &colorLock, &sizeLock, &rotationLock, scaleX, scaleY, upperAngle, angleStep, lowerAngle);\n'
+     '              if (p4_fast >= 0) { activeCount = p4_fast; transformedIndex = particleCount; } }\n'
+     '            while (transformedIndex < particleCount)\n'),
+]
+# Issue #49: native Catmull-Rom spline in mdlEffect.c (port/effect_math.h, p4_effect_math).
+FIXES.setdefault("src/Graphics/Model/mdlEffect.c", [])
+FIXES["src/Graphics/Model/mdlEffect.c"] += [
+    ('  square = progress * progress;\n  cube = square * progress;\n',
+     '  { extern int p4_effect_catmull_rom(float, const void *); if (p4_effect_catmull_rom(progress, points)) return; }\n'
+     '  square = progress * progress;\n  cube = square * progress;\n'),
+]
 
 # b826 p4_sprite_stack (port/im2d.h): the draw-once sprite's temporary node on the stack instead of chkmem's heap.
 FIXES.setdefault("src/unplaced/unplaced_inferred_0034edc0.c", [])
@@ -691,6 +763,84 @@ FIXES["src/Graphics/Effect/effGeometry.c"] = [
 FIXES["src/Battle/btlShuffleResult.c"] = [
     ('    if ((u8)chance < (u8)thresh) {\n',
      '    if ((u8)chance < (u8)thresh || ({ extern int p4_shuffle_force_bonus; p4_shuffle_force_bonus; })) {\n'),
+]
+# Issue #58: btlShuffleDrawWave enables GS PRIM.AA1 (shdEnableBlendFlag) and pre-subtracts (0x42) a polyline along the
+# triangle strip's shared diagonals to cancel PS2 GS AA1 double-blending on interior edges. PSP GE has no AA1 double-add,
+# so the subtractive polyline carves a zig-zag wireframe and leaves green pixels outside the strip. Keep the additive
+# polyline only when the ribbon is edge-on (found == 0).
+FIXES["src/unplaced/unplaced_inferred_00383c00.c"] = [
+    ('        if (outer < 2) {\n'
+     '            if (found != 0) {\n'
+     '                RpSkyRenderStateSet(3, (void *)0x71801);\n'
+     '                RpSkyRenderStateSet(2, (void *)0x42);\n'
+     '            }\n'
+     '            D_00887310[0](2, work.vertices, 62);\n'
+     '            if (found != 0) {\n'
+     '                RpSkyRenderStateSet(3, (void *)0x71801);\n'
+     '                RpSkyRenderStateSet(2, (void *)0x48);\n'
+     '            }\n'
+     '        }\n',
+     '        if (outer < 2 && found == 0) {\n'
+     '            D_00887310[0](2, work.vertices, 62);\n'
+     '        }\n'),
+]
+# Issue #56: mdlEffectDrawScreenTexture (used by hFadeTaskUpdate for the battle transition zoom-blur and
+# TV-shape reveal) expects the previous frame's front buffer, not the current draw_buffer. Also clip
+# zoomed quads (> 1.0x) to [0, 640] x [0, 448] with adjusted UVs so real PSP GE never sees negative 2D coords.
+FIXES["src/Graphics/Model/mdlEffect_inferred_001fb480.c"] = [
+    ('    ((MdlEffectScreenVertex *)work.packet)[0].x = x0;\n',
+     '    { f32 p4_u0 = 0.0f, p4_v0 = 0.0f, p4_u1 = sx, p4_v1 = sy;\n'
+     '      if (x1 > x0) {\n'
+     '          if (x0 < 0.0f) p4_u0 = sx * (-x0) / (x1 - x0);\n'
+     '          if (x1 > 640.0f) p4_u1 = sx * (640.0f - x0) / (x1 - x0);\n'
+     '          if (x0 < 0.0f) x0 = 0.0f;\n'
+     '          if (x1 > 640.0f) x1 = 640.0f;\n'
+     '      }\n'
+     '      if (y1 > y0) {\n'
+     '          if (y0 < 0.0f) p4_v0 = sy * (-y0) / (y1 - y0);\n'
+     '          if (y1 > 448.0f) p4_v1 = sy * (448.0f - y0) / (y1 - y0);\n'
+     '          if (y0 < 0.0f) y0 = 0.0f;\n'
+     '          if (y1 > 448.0f) y1 = 448.0f;\n'
+     '      }\n'
+     '    ((MdlEffectScreenVertex *)work.packet)[0].x = x0;\n'),
+    ('    ((MdlEffectScreenVertex *)work.packet)[0].u.bits = 0;\n'
+     '    ((MdlEffectScreenVertex *)work.packet)[0].v.bits = 0;\n',
+     '    ((MdlEffectScreenVertex *)work.packet)[0].u.value = p4_u0;\n'
+     '    ((MdlEffectScreenVertex *)work.packet)[0].v.value = p4_v0;\n'),
+    ('    ((MdlEffectScreenVertex *)work.packet)[1].u.bits = 0;\n'
+     '    ((MdlEffectScreenVertex *)work.packet)[1].v.value = sy;\n',
+     '    ((MdlEffectScreenVertex *)work.packet)[1].u.value = p4_u0;\n'
+     '    ((MdlEffectScreenVertex *)work.packet)[1].v.value = p4_v1;\n'),
+    ('    ((MdlEffectScreenVertex *)work.packet)[2].u.value = sx;\n'
+     '    ((MdlEffectScreenVertex *)work.packet)[2].v.bits = 0;\n',
+     '    ((MdlEffectScreenVertex *)work.packet)[2].u.value = p4_u1;\n'
+     '    ((MdlEffectScreenVertex *)work.packet)[2].v.value = p4_v0;\n'),
+    ('    ((MdlEffectScreenVertex *)work.packet)[3].u.value = sx;\n'
+     '    ((MdlEffectScreenVertex *)work.packet)[3].v.value = sy;\n'
+     '    D_00887310[0](4, work.packet, 4);\n',
+     '    ((MdlEffectScreenVertex *)work.packet)[3].u.value = p4_u1;\n'
+     '    ((MdlEffectScreenVertex *)work.packet)[3].v.value = p4_v1;\n'
+     '    { extern void p4_display_front(int); p4_display_front(1);\n'
+     '      D_00887310[0](4, work.packet, 4);\n'
+     '      p4_display_front(0); } }\n'),
+]
+# Issue #62: effCrossfadeCaptureDisplay runs in CrossfadeUpdate before the new frame's scene is drawn (when
+# draw_buffer holds only the clear colour), so sampling display_raster through the draw_buffer feedback path
+# captured a solid background colour flash instead of the previous frame's displayed image.
+FIXES["src/promoted/code1_004b.c"] = [
+    ('    D_00887310_abs[0](rwPRIMTYPETRISTRIP, vertices, 4);\n',
+     '    { extern void p4_display_front(int); p4_display_front(1);\n'
+     '      D_00887310_abs[0](rwPRIMTYPETRISTRIP, vertices, 4);\n'
+     '      p4_display_front(0); }\n'),
+]
+# Issue #52: camera-attached EPL 3D models (All-Out Attack cut-in) scaled uniformly by viewWindow.x / 640,
+# which grew 4/3x under the 16:9 widescreen patch and cropped the top and bottom of the cut-in. Derive the
+# virtual 4:3 width from viewWindow.y so vertical framing and piece alignment match 4:3 PS2.
+FIXES["src/Graphics/Model/mdlEffect_inferred_004acb50.c"] = [
+    ('        width = 2.0f * (((f32 *)node)[0] * depth);\n'
+     '        near_height = 2.0f * (((f32 *)node)[1] * depth);\n',
+     '        near_height = 2.0f * (((f32 *)node)[1] * depth);\n'
+     '        width = near_height * (4.0f / 3.0f);\n'),
 ]
 FIXES["src/promoted/code1_003c.c"] = [
     ('    self = arg0;\n    func_003e3c20(D_0070AF70, self);\n',
@@ -941,6 +1091,113 @@ ASM_FIXES = {
         ("0x0($a1)", "0x50(%0)"),
         ("($a0)", "(%1)"),
         ("$sp", "%0"),
+    ],
+    # Issue #49 / P3P 002c89a8 kind 2: native animated particle colour preparation (port/particle_animated.h).
+    "src/Graphics/Effect/effParticle.c": [
+        ('                            u32 particleColor = entry->color;\n'
+         '                            u32 animationColor;\n'
+         '                            f32 colorScale = fGpffff8044;\n',
+         '                            extern int p4_particle_animated_color(u32, u32, f32, f32, u32 *);\n'
+         '                            if (!p4_particle_animated_color(entry->color, animation.color, fGpffff8044, 255.0f, (u32 *)colorLock.data)) {\n'
+         '                            u32 particleColor = entry->color;\n'
+         '                            u32 animationColor;\n'
+         '                            f32 colorScale = fGpffff8044;\n'),
+        ('                            u32 particleColor = entry->color;\n'
+         '                            u32 animationColor;\n'
+         '                            __asm__ volatile',
+         '                            extern int p4_particle_animated_color(u32, u32, f32, f32, u32 *);\n'
+         '                            if (!p4_particle_animated_color(entry->color, animation.color, colorScale, colorByteScale, (u32 *)colorLock.data)) {\n'
+         '                            u32 particleColor = entry->color;\n'
+         '                            u32 animationColor;\n'
+         '                            __asm__ volatile'),
+        ('                            *(s32*)colorLock.data = (s32)particlePackAnimatedColor();\n',
+         '                            *(s32*)colorLock.data = (s32)particlePackAnimatedColor();\n                            }\n'),
+        ('                            *(s32*)colorLock.data = (s32)particlePackAnimatedColorTransformed(colorByteScale);\n',
+         '                            *(s32*)colorLock.data = (s32)particlePackAnimatedColorTransformed(colorByteScale);\n                            }\n'),
+    ],
+    # Issue #49: native effect quaternion math (effMisc.c) and trail color step+pack (mdlEffect_inferred_0048a980.c)
+    # placed in ASM_FIXES so trap_ee_asm still translates the retained fallback __asm__ bodies.
+    "src/Graphics/Effect/effMisc.c": [
+        ('void effMiscQuatMultiplyVU(void)\n{\n    __asm__ volatile (',
+         'void effMiscQuatMultiplyVU(void)\n{\n    extern int p4_effect_math_begin(int, float, float, float, int *);\n'
+         '    extern void p4_effect_math_finish(int, int);\n'
+         '    int p4chk = 0; if (p4_effect_math_begin(0, 0.0f, 0.0f, 0.0f, &p4chk)) return;\n    __asm__ volatile ('),
+        ('        : "vf2", "ACC", "memory"\n    );\n}',
+         '        : "vf2", "ACC", "memory"\n    );\n    p4_effect_math_finish(0, p4chk);\n}'),
+        ('void effMiscNormalizeVU(void)\n{\n    __asm__ volatile (',
+         'void effMiscNormalizeVU(void)\n{\n    extern int p4_effect_math_begin(int, float, float, float, int *);\n'
+         '    extern void p4_effect_math_finish(int, int);\n'
+         '    int p4chk = 0; if (p4_effect_math_begin(1, 0.0f, 0.0f, 0.0f, &p4chk)) return;\n    __asm__ volatile ('),
+        ('        : "vf2", "vf3", "ACC", "Q", "memory"\n    );\n}',
+         '        : "vf2", "vf3", "ACC", "Q", "memory"\n    );\n    p4_effect_math_finish(1, p4chk);\n}'),
+        ('void effMiscBuildRotationVU(void)\n{\n    __asm__ volatile (',
+         'void effMiscBuildRotationVU(void)\n{\n    extern int p4_effect_math_begin(int, float, float, float, int *);\n'
+         '    extern void p4_effect_math_finish(int, int);\n'
+         '    int p4chk = 0; if (p4_effect_math_begin(2, 0.0f, 0.0f, 0.0f, &p4chk)) return;\n    __asm__ volatile ('),
+        ('        : "vf1", "vf2", "vf3", "vf4", "vf5", "vf6", "vf28", "vf29", "vf30", "vf31", "ACC", "memory"\n    );\n}',
+         '        : "vf1", "vf2", "vf3", "vf4", "vf5", "vf6", "vf28", "vf29", "vf30", "vf31", "ACC", "memory"\n    );\n    p4_effect_math_finish(2, p4chk);\n}'),
+        ('    halfAngle = -angleX * 0.5f;\n',
+         '    extern int p4_effect_math_begin(int, float, float, float, int *);\n'
+         '    extern void p4_effect_math_finish(int, int);\n'
+         '    int p4chk = 0; if (p4_effect_math_begin(3, angleX, angleY, angleZ, &p4chk)) return;\n    halfAngle = -angleX * 0.5f;\n'),
+        ('        : "r" (&quaternion)\n        : "vf10", "memory"\n    );\n}',
+         '        : "r" (&quaternion)\n        : "vf10", "memory"\n    );\n    p4_effect_math_finish(3, p4chk);\n}'),
+        ('void effMiscRotateXVU(f32 angle)\n{\n    RwMatrix matrix;',
+         'void effMiscRotateXVU(f32 angle)\n{\n    extern int p4_effect_math_begin(int, float, float, float, int *);\n'
+         '    extern void p4_effect_math_finish(int, int);\n'
+         '    int p4chk = 0; if (p4_effect_math_begin(4, angle, 0.0f, 0.0f, &p4chk)) return;\n    RwMatrix matrix;'),
+        ('    matrix.at.z = cosine;\n\n    __asm__ volatile (\n        ".set noreorder          \\n"\n        "lqc2 vf28, 0(%0)        \\n"\n        "lqc2 vf29, 16(%0)       \\n"\n        "lqc2 vf30, 32(%0)       \\n"\n        "lqc2 vf31, 48(%0)       \\n"\n        ".set reorder"\n        :\n        : "r" (&matrix)\n        : "vf28", "vf29", "vf30", "vf31", "memory"\n    );\n}',
+         '    matrix.at.z = cosine;\n\n    __asm__ volatile (\n        ".set noreorder          \\n"\n        "lqc2 vf28, 0(%0)        \\n"\n        "lqc2 vf29, 16(%0)       \\n"\n        "lqc2 vf30, 32(%0)       \\n"\n        "lqc2 vf31, 48(%0)       \\n"\n        ".set reorder"\n        :\n        : "r" (&matrix)\n        : "vf28", "vf29", "vf30", "vf31", "memory"\n    );\n    p4_effect_math_finish(4, p4chk);\n}'),
+        ('    angle_p = angle;\n    axis_p = axis;\n    matrix_p = matrix;\n',
+         '    { extern int p4_effect_axis_angle_matrix(f32, const void *, void *); if (p4_effect_axis_angle_matrix(angle, axis, matrix)) return; }\n'
+         '    angle_p = angle;\n    axis_p = axis;\n    matrix_p = matrix;\n'),
+        ('void effMiscRotateYVU(f32 angle)\n{\n    RwMatrix matrix;',
+         'void effMiscRotateYVU(f32 angle)\n{\n    extern int p4_effect_math_begin(int, float, float, float, int *);\n'
+         '    extern void p4_effect_math_finish(int, int);\n'
+         '    int p4chk = 0; if (p4_effect_math_begin(5, angle, 0.0f, 0.0f, &p4chk)) return;\n    RwMatrix matrix;'),
+        ('        : "vf24", "vf25", "vf26", "vf27", "memory"\n    );\n}',
+         '        : "vf24", "vf25", "vf26", "vf27", "memory"\n    );\n    p4_effect_math_finish(5, p4chk);\n}'),
+        ('void effMiscCombineRotationVU(void)\n{\n    __asm__ volatile (',
+         'void effMiscCombineRotationVU(void)\n{\n    extern int p4_effect_math_begin(int, float, float, float, int *);\n'
+         '    extern void p4_effect_math_finish(int, int);\n'
+         '    int p4chk = 0; if (p4_effect_math_begin(6, 0.0f, 0.0f, 0.0f, &p4chk)) return;\n    __asm__ volatile ('),
+        ('        : "vf28", "vf29", "vf30", "vf31", "ACC", "memory"\n    );\n}',
+         '        : "vf28", "vf29", "vf30", "vf31", "ACC", "memory"\n    );\n    p4_effect_math_finish(6, p4chk);\n}'),
+    ],
+    "src/Graphics/Model/mdlEffect_inferred_0048a980.c": [
+        ('            effectVuLoad10((EffectVuVector *)&colorVector);\n'
+         '            effectVuLoad11((EffectVuVector *)&colorStep);\n'
+         '            __asm__ volatile("vadd.xyzw $vf10, $vf10, $vf11" : : : "$vf10");\n'
+         '            effectVuStore10((EffectVuVector *)&colorVector);\n'
+         '            __asm__ volatile(\n'
+         '                "qmtc2.ni %2, $vf2\\n"\n'
+         '                "vmulx.xyzw $vf10, $vf10, $vf2x\\n"\n'
+         '                "vftoi0.xyzw $vf10, $vf10\\n"\n'
+         '                "qmfc2.ni %0, $vf10\\n"\n'
+         '                "ppach %0, $0, %0\\n"\n'
+         '                "ppacb %0, $0, %0\\n"\n'
+         '                "sw %0, packedTmp\\n"\n'
+         '                : "=r"(colorTransfer), "=m"(packedTmp)\n'
+         '                : "r"(255.0f)\n'
+         '                : "$vf2", "$vf10");\n',
+         '            { extern int p4_trail_color_step_pack(void *, const void *, u32 *);\n'
+         '              if (!p4_trail_color_step_pack(&colorVector, &colorStep, &packedTmp)) {\n'
+         '                effectVuLoad10((EffectVuVector *)&colorVector);\n'
+         '                effectVuLoad11((EffectVuVector *)&colorStep);\n'
+         '                __asm__ volatile("vadd.xyzw $vf10, $vf10, $vf11" : : : "$vf10");\n'
+         '                effectVuStore10((EffectVuVector *)&colorVector);\n'
+         '                __asm__ volatile(\n'
+         '                    "qmtc2.ni %2, $vf2\\n"\n'
+         '                    "vmulx.xyzw $vf10, $vf10, $vf2x\\n"\n'
+         '                    "vftoi0.xyzw $vf10, $vf10\\n"\n'
+         '                    "qmfc2.ni %0, $vf10\\n"\n'
+         '                    "ppach %0, $0, %0\\n"\n'
+         '                    "ppacb %0, $0, %0\\n"\n'
+         '                    "sw %0, packedTmp\\n"\n'
+         '                    : "=r"(colorTransfer), "=m"(packedTmp)\n'
+         '                    : "r"(255.0f)\n'
+         '                    : "$vf2", "$vf10");\n'
+         '              } }\n'),
     ],
 }
 

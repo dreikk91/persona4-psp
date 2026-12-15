@@ -129,7 +129,7 @@ def inspect_disc(iso, recipe=None):
             data, strings = apply_recipe(elf, recipe)
         containers = []
         for name in CONTAINERS:
-            entry = top.get(name + '.CVM') or top.get(name + '.BIN')
+            entry = top.get(name + '.CVM')
             if entry is None:
                 raise ValueError(f'The ISO is missing {name}.')
             containers.append((name, entry[0] * SECTOR, entry[1]))

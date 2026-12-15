@@ -74,6 +74,20 @@ class WindowPointers(unittest.TestCase):
                 self.assertNotIn(address + 4, proven)
                 self.assertNotIn(address + 4, candidates)
 
+    def test_level_hp_sp_table_is_never_rebased(self):
+        from pathlib import Path
+        image, _, _ = load()
+        proven, candidates = collect(image, set(), [])
+        # D_005DD844: 100 levels x 11 units x (u16 hp, u16 sp); Lv 13 Chie (200, 94) = 0x005E00C8 ("Power Tasuki").
+        self.assertEqual(word(image, 0x5DDA8C), 0x005E00C8)
+        self.assertNotIn(0x5DDA8C, proven)
+        self.assertNotIn(0x5DDA8C, candidates)
+        rebased = {int(line.split('\t')[0], 16)
+                   for line in (Path(__file__).resolve().parent.parent / 'build/rebase_table.tsv').read_text().splitlines()}
+        for address in range(0x5DD844, 0x5DD844 + 100 * 44, 4):
+            self.assertNotIn(address, proven)
+            self.assertNotIn(address, rebased)
+
 
 if __name__ == "__main__":
     unittest.main()

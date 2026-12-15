@@ -17,7 +17,7 @@ SECTOR = 0x800
 CVM_BASE = 0x1800
 PART = 1 << 30  # keep equal to PART in port/files.c
 WHOLE = ROOT / "build" / "psp_disc"
-CONTAINERS = ("DATA", "BTL", "ENV", "BGM", "ZZZZZ")  # keep the order of port/files.c
+CONTAINERS = ("DATA", "BTL", "ENV", "BGM")  # keep the order of port/files.c (ZZZZZ.BIN is unused P3 padding)
 
 
 def walk(f, base, lba, size, prefix=""):
@@ -65,7 +65,7 @@ def main():
     with ISO.open("rb") as iso:
         top = {p: (lba, size) for p, lba, size in walk(iso, 0, *root(iso, 0))}
         for name in sys.argv[1:]:
-            lba, size = top[name + ".CVM"] if name + ".CVM" in top else top[name + ".BIN"]  # ZZZZZ is a .BIN on the disc
+            lba, size = top[name + ".CVM"]
             target = WHOLE / (name + ".CVM")
             if target.exists() and target.stat().st_size == size:
                 continue

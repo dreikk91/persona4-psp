@@ -46,6 +46,8 @@ static __inline__ void p4_vop(int kind, int mask, P4Reg *d, const P4Reg *s, cons
     float out[4];
     int i;
     for (i = 0; i < 4; i++) {
+        if (!(mask >> i & 1))
+            continue;
         float a = s->f[i], b = lane == -2 ? p4vu.q : t->f[lane < 0 ? i : lane];
         out[i] = kind == 0 ? a + b : kind == 1 ? a - b : kind == 2 ? a * b : kind == 3 ? p4vu.acc.f[i] + a * b : p4vu.acc.f[i] - a * b;
     }
@@ -227,5 +229,90 @@ static __inline__ void p4_and(P4Reg *d, const P4Reg *s, const P4Reg *t) { d->d[0
 static __inline__ void p4_daddu(P4Reg *d, const P4Reg *s, const P4Reg *t) { d->d[0] = s->d[0] + t->d[0]; }
 static __inline__ void p4_dsll32(P4Reg *d, const P4Reg *t) { d->d[0] = t->d[0] << 32; }
 static __inline__ void p4_dsrl32(P4Reg *d, const P4Reg *t) { d->d[0] = t->d[0] >> 32; }
+
+/* Native fused helpers for the most frequent VU0 idioms in battle polygon effects (P3P sdfVu0Macro.h equivalents):
+   3D normalize, RGBA byte unpack to float, and float RGBA scale+pack to bytes. Preserve exact VU0 register state. */
+static __inline__ void p4_vu_norm3(P4Reg *v, P4Reg *tmp)
+{
+    float x = v->f[0], y = v->f[1], z = v->f[2];
+    float x2 = p4_vu_finite(x * x), y2 = p4_vu_finite(y * y), z2 = p4_vu_finite(z * z);
+    float w0 = p4vu.vf[0].f[3];
+    float acc = p4_vu_finite(p4_vu_finite(w0 * x2) + w0 * y2);
+    float len2 = p4_vu_finite(acc + w0 * z2);
+    float q = p4_divide(w0, __builtin_sqrtf(len2 < 0 ? -len2 : len2));
+    tmp->f[0] = x2; tmp->f[1] = y2; tmp->f[2] = z2; tmp->f[3] = len2;
+    p4vu.acc.f[3] = acc;
+    p4vu.q = q;
+    v->f[0] = p4_vu_finite(x * q);
+    v->f[1] = p4_vu_finite(y * q);
+    v->f[2] = p4_vu_finite(z * q);
+}
+
+static __inline__ void p4_vu_unpack_rgba(P4Reg *dst, P4Reg *gpr)
+{
+    unsigned w = gpr->w[0];
+    unsigned b0 = w & 0xffu, b1 = (w >> 8) & 0xffu, b2 = (w >> 16) & 0xffu, b3 = w >> 24;
+    gpr->w[0] = b0; gpr->w[1] = b1; gpr->w[2] = b2; gpr->w[3] = b3;
+    dst->f[0] = (float)(int)b0;
+    dst->f[1] = (float)(int)b1;
+    dst->f[2] = (float)(int)b2;
+    dst->f[3] = (float)(int)b3;
+}
+
+static __inline__ void p4_vu_pack_rgba(P4Reg *src, const P4Reg *scale, P4Reg *gpr)
+{
+    float sc = scale->f[0];
+    unsigned packed = 0;
+    int i;
+    for (i = 0; i < 4; i++) {
+        float f = p4_vu_finite(src->f[i] * sc);
+        int iv = f >= 2147483520.0f ? 0x7FFFFFFF : f <= -2147483648.0f ? (int)0x80000000 : (int)f;
+        src->s[i] = iv;
+        packed |= ((unsigned)iv & 0xffu) << (i * 8);
+    }
+    gpr->w[0] = packed;
+    gpr->w[1] = 0;
+    gpr->w[2] = 0;
+    gpr->w[3] = 0;
+}
+
+static __inline__ void p4_vu_mul3(int mask, P4Reg *d, const P4Reg *m0, const P4Reg *m1, const P4Reg *m2, const P4Reg *v)
+{
+    float vx = v->f[0], vy = v->f[1], vz = v->f[2];
+    int i;
+    for (i = 0; i < 4; i++) {
+        if (!(mask >> i & 1))
+            continue;
+        float acc = p4_vu_finite(p4_vu_finite(m0->f[i] * vx) + m1->f[i] * vy);
+        p4vu.acc.f[i] = acc;
+        d->f[i] = p4_vu_finite(acc + m2->f[i] * vz);
+    }
+}
+
+static __inline__ void p4_vu_cross(P4Reg *d, const P4Reg *a, const P4Reg *b)
+{
+    float ax = a->f[0], ay = a->f[1], az = a->f[2];
+    float bx = b->f[0], by = b->f[1], bz = b->f[2];
+    float a0 = ay * bz, a1 = az * bx, a2 = ax * by;
+    p4vu.acc.f[0] = a0;
+    p4vu.acc.f[1] = a1;
+    p4vu.acc.f[2] = a2;
+    d->f[0] = p4_vu_finite(a0 - by * az);
+    d->f[1] = p4_vu_finite(a1 - bz * ax);
+    d->f[2] = p4_vu_finite(a2 - bx * ay);
+}
+
+static __inline__ void p4_vu_lerp(P4Reg *v10, const P4Reg *v11, const P4Reg *v2, P4Reg *v3)
+{
+    float t = v2->f[0];
+    float omt = p4_vu_finite(p4vu.vf[0].f[3] - t);
+    int i;
+    v3->f[3] = omt;
+    for (i = 0; i < 4; i++) {
+        float acc = p4_vu_finite(v11->f[i] * t);
+        p4vu.acc.f[i] = acc;
+        v10->f[i] = p4_vu_finite(acc + v10->f[i] * omt);
+    }
+}
 
 #endif

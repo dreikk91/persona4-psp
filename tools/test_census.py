@@ -39,6 +39,40 @@ class AddressCasts(unittest.TestCase):
         self.assertEqual(shim('static u8 *D_0072449C;', 'src/Battle/btlEPL.c'),
                          'extern u8 *D_0072449C;')
 
+    def test_battle_ai_candidate_prototypes_narrow_wide_locals(self):
+        from pathlib import Path
+        root = Path(__file__).resolve().parents[1]
+        for rel in (
+            'src/Battle/btlEffect.c',
+            'src/Battle/btlEffect_inferred_001e6d20.c',
+            'src/Battle/btlEffect_inferred_001e7400.c',
+            'src/Battle/btlEffect_inferred_001e8d80.c',
+        ):
+            with self.subTest(rel=rel):
+                source = (root / 'ext/Persona4-Decompilation' / rel).read_text(encoding='utf-8')
+                converted = shim(source, rel)
+                self.assertNotIn('btlAICommandSelectCandidates();', converted)
+                self.assertIn('btlAICommandSelectCandidates(void *, s32, s32, s32, s32, void *);', converted)
+                self.assertNotIn('btlAICommandCollectSkillCandidates();', converted)
+                self.assertNotIn('btlAICommandCollectCommandsOfType();', converted)
+
+    def test_crossfade_capture_samples_front_buffer(self):
+        from pathlib import Path
+        root = Path(__file__).resolve().parents[1]
+        rel = 'src/promoted/code1_004b.c'
+        source = (root / 'ext/Persona4-Decompilation' / rel).read_text(encoding='utf-8')
+        converted = shim(source, rel)
+        self.assertIn('p4_display_front(1);', converted)
+        self.assertIn('p4_display_front(0);', converted)
+
+    def test_all_out_attack_cutin_scales_from_height(self):
+        from pathlib import Path
+        root = Path(__file__).resolve().parents[1]
+        rel = 'src/Graphics/Model/mdlEffect_inferred_004acb50.c'
+        source = (root / 'ext/Persona4-Decompilation' / rel).read_text(encoding='utf-8')
+        converted = shim(source, rel)
+        self.assertIn('width = near_height * (4.0f / 3.0f);', converted)
+
     def test_named_stack_colour_output(self):
         asm = r'''void f(void) { __asm__ volatile("qmfc2.ni $2, $vf10\n" "ppach $2, $0, $2\n" "ppacb $2, $0, $2\n" "sw $2, 0x64($sp)\n" : : : "$2", "memory");'''
         reload = '\n/* Output slot in the retail stack. */\nresult = *(volatile s32 *)&combinedColor;'
@@ -55,6 +89,15 @@ class AddressCasts(unittest.TestCase):
                 with self.subTest(cast=cast, literal=literal):
                     source = f"*{cast}{literal}"
                     self.assertEqual(shim(source), f"*{cast}{0x887310 + K:#x}")
+
+    def test_title_crossfade_uses_front_buffer_and_unit_uvs(self):
+        from pathlib import Path
+        rel = "src/promoted/code1_0012.c"
+        path = Path(__file__).resolve().parents[1] / "ext/Persona4-Decompilation" / rel
+        text = shim(path.read_text(encoding="utf-8"), rel)
+        self.assertIn("p4_display_front(1);", text)
+        self.assertIn("RpSkyGetDisplayBufferRaster(), NULL);", text)
+        self.assertIn("p4_display_front(0);", text)
 
     def test_non_address_values(self):
         for source in ("mask = 0x00887310;", "(void *)0x10000000", "(void *)0x08873100"):

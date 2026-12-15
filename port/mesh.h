@@ -224,10 +224,18 @@ static int census3d_skip(const Material *material, int vtype, int count, int mod
 }
 
 static const unsigned char *matfx_env_entry(const Material *material);
+static const Matrix *matfx_uv_matrix(const Material *material);
+static inline int matfx_uv_is_rot(const Matrix *m) { return m && (m->right.y != 0.0f || m->up.x != 0.0f); }
+static inline void matfx_uv_apply(float *u, float *v, const Matrix *m)
+{
+    float u0 = *u, v0 = *v;
+    *u = u0 * m->right.x + v0 * m->up.x + m->pos.x;
+    *v = u0 * m->right.y + v0 * m->up.y + m->pos.y;
+}
 static int translucent_material(const Material *material, int modulate)
 {
     /* b268: a MatFX env-map material is followed by its env pass, which writes the depth (PS2 GS dump): keep its order */
-    return p4_translucent_late && p4_gs_test && !rtt_target && modulate && !matfx_env_entry(material) &&
+    return p4_translucent_late && p4_gs_test && !rtt_target && modulate && !matfx_env_entry(material) && !matfx_uv_matrix(material) &&
         p4_late_rgb_material(sky_state[3],sky_state[2]?sky_state[2]:BLEND_NORMAL,pixel_mask,material->colour>>24);
 }
 static int translucent_defer(int prim,int vtype,int count,const void *indices,const void *vertices,const Material *material,int modulate);
@@ -245,9 +253,19 @@ static void draw_mesh_vertices(int prim, int vtype, int count, const void *indic
     draw_material_alpha = modulate ? material->colour >> 24 : 255;
     if (!ge && translucent_defer(prim,vtype,count,indices,vertices,material,modulate))
         return;
+    const Matrix *uvm = matfx_uv_matrix(material);
+    int uv_texscale = 0;
+    if (uvm && !matfx_uv_is_rot(uvm) &&
+        (uvm->right.x != 1.0f || uvm->up.y != 1.0f || uvm->pos.x != 0.0f || uvm->pos.y != 0.0f)) {
+        float uvs[4] = { uvm->right.x, uvm->up.y, uvm->pos.x, uvm->pos.y };
+        bind_texscale(uvs);
+        uv_texscale = 1;
+    }
     prof_begin(PROF_DDRAW);
     draw_tested(prim, vtype, count, indices, vertices);
     prof_end(PROF_DDRAW);
+    if (uv_texscale)
+        bind_texscale(0);
     if (ge)
         st_enable(GU_LIGHTING, 0);
 }
@@ -867,7 +885,7 @@ static int draw_static_uv(MeshCache *slot, int prim, const Material *material, i
     /* vertices left with float UVs, by reason: 0 under 16 or over 65536 vertices, 1 deferred translucent, 2 MatFX env,
        3 vertex format, 4 UV range (span over 8 or non-finite), 5 temporary memory */
     int why = slot->vertices < 16 || slot->vertices > 65536 ? 0 : translucent_material(material, modulate) ? 1 :
-              matfx_env_entry(material) ? 2 :
+              matfx_env_entry(material) || matfx_uv_matrix(material) ? 2 :
               (slot->vtype & GU_TEXTURE_BITS) != GU_TEXTURE_32BITF ||
               (slot->vtype & GU_VERTEX_BITS) != GU_VERTEX_32BITF || (slot->vtype & GU_WEIGHT_BITS) ||
               (slot->vtype & GU_COLOR_BITS) != GU_COLOR_8888 ||
@@ -909,7 +927,7 @@ static void draw_mesh_hit(MeshCache *slot, int prim, const Material *material, i
     GeCall *call = 0, *rec = 0;
     if (sl_recording)
         sl_note(slot);
-    int n = !sl_recording && p4_mesh_call && !translucent_material(material,modulate) && (mesh_calls || (mesh_calls = calloc(CACHE_SLOTS, sizeof *mesh_calls))) ? call_inputs(w, material, modulate, light) : -1;
+    int n = !sl_recording && p4_mesh_call && !translucent_material(material,modulate) && !matfx_uv_matrix(material) && (mesh_calls || (mesh_calls = calloc(CACHE_SLOTS, sizeof *mesh_calls))) ? call_inputs(w, material, modulate, light) : -1;
     if (n >= 0) {
         w[n++] = (unsigned)slot, w[n++] = (unsigned)slot->v, w[n++] = (unsigned)slot->idx, w[n++] = slot->vtype, w[n++] = slot->indices;
         w[n++] = slot->key, w[n++] = slot->built, w[n++] = prim, w[n++] = slot->alpha_lo, w[n++] = slot->alpha_hi;
@@ -984,6 +1002,8 @@ static int replay_inputs(MeshHeader *header, const Matrix *model, unsigned mater
     Mesh *mesh = (Mesh *)((char *)header + sizeof(MeshHeader) + header->firstMeshOffset);
     memset(material, 0, REPLAY_MESHES * 3 * 4);
     for (int i = 0; i < header->numMeshes; i++, mesh++) {
+        if (matfx_uv_matrix(mesh->material))
+            return 0;
         material[i][0] = mesh->material->colour;
         memcpy(&material[i][1], &mesh->material->ambient, 4);
         memcpy(&material[i][2], &mesh->material->diffuse, 4);
@@ -1371,8 +1391,13 @@ static void draw_meshes_body(MeshHeader *header, const V3 *position, float (*uv)
                  lm->nrm == normals && lm->count == count;
         lock_memo_hits += lm_hit;
     }
+    int has_uv_anim = 0;
+    for (int i = 0; i < header->numMeshes; i++)
+        if (matfx_uv_matrix(mesh[i].material)) { has_uv_anim = 1; break; }
     prof_begin(PROF_UVSCAN);
-    if (lm_hit)
+    if (has_uv_anim)
+        du = dv = 0;
+    else if (lm_hit)
         du = lm->du, dv = lm->dv;
     else if (uv && p4_uv_rebase && count > 0) {
         /* b137: the shift only has to be whole (textures repeat), not the exact minimum, so it is kept per UV array
@@ -1500,6 +1525,8 @@ static void draw_meshes_body(MeshHeader *header, const V3 *position, float (*uv)
             if (frustum_reject(mesh, count, frustum_ready))
                 continue;
             const Material *material = mesh->material;
+            const Matrix *uvm = matfx_uv_matrix(material);
+            int uv_rot = matfx_uv_is_rot(uvm);
             MeshCache *slot = 0;
             unsigned key = 0;
             int clip_this = 0;
@@ -1512,7 +1539,7 @@ static void draw_meshes_body(MeshHeader *header, const V3 *position, float (*uv)
                     any |= guard_code[ix[k]];
                 clip_this = (any & GUARD_MASK) != 0;
             }
-            if (geometry_key && (!clip_this || compact_guard)) {
+            if (!uv_rot && geometry_key && (!clip_this || compact_guard)) {
                 /* b177: GE-lit vertices do not hold the material (bind_ge_light sends it): a fading or recoloured
                    material keeps its entry */
                 unsigned mk[3] = { material->colour, *(unsigned *)&material->ambient, *(unsigned *)&material->diffuse };
@@ -1595,7 +1622,7 @@ static void draw_meshes_body(MeshHeader *header, const V3 *position, float (*uv)
                         full_slot = e;
                     }
                 }
-                if (!full || (!ge_lit && (full_generation != shade_generation || full_colour != colour))) { /* GE-lit: one copy for every material */
+                if (!full || uv_rot || (!ge_lit && (full_generation != shade_generation || full_colour != colour))) { /* GE-lit: one copy for every material */
                     int units = (count * stride + sizeof(Vertex3D) - 1) / sizeof(Vertex3D);
                     if (vertex_used + units > MAX_VERTICES) {
                         p4_log("TRACE vertex pool full\n");
@@ -1606,11 +1633,14 @@ static void draw_meshes_body(MeshHeader *header, const V3 *position, float (*uv)
                     vertex_used += units;
                     for (int j = 0; j < count; j++) {
                         if (ge_lit) {
-                            put_lit_vertex((Vertex3DN *)full + j, position, uv, du, dv, preLit, normals, j);
+                            Vertex3DN *vn = (Vertex3DN *)full + j;
+                            put_lit_vertex(vn, position, uv, du, dv, preLit, normals, j);
+                            if (uv_rot && uv) matfx_uv_apply(&vn->u, &vn->v, uvm);
                             continue;
                         }
                         full[j].u = uv ? uv[j][0] - du : 0;
                         full[j].v = uv ? uv[j][1] - dv : 0;
+                        if (uv_rot && uv) matfx_uv_apply(&full[j].u, &full[j].v, uvm);
                         full[j].colour = modulate_colour(mesh_lit[j], colour);
                         full[j].x = position[j].x;
                         full[j].y = position[j].y;
@@ -1687,11 +1717,14 @@ static void draw_meshes_body(MeshHeader *header, const V3 *position, float (*uv)
                         mesh_remap[j] = used;
                     }
                     if (ge_lit) {
-                        put_lit_vertex((Vertex3DN *)out + used, position, uv, du, dv, preLit, normals, j);
+                        Vertex3DN *vn = (Vertex3DN *)out + used;
+                        put_lit_vertex(vn, position, uv, du, dv, preLit, normals, j);
+                        if (uv_rot && uv) matfx_uv_apply(&vn->u, &vn->v, uvm);
                     } else {
                         Vertex3D *v = (Vertex3D *)out + used;
                         v->u = uv ? uv[j][0] - du : 0;
                         v->v = uv ? uv[j][1] - dv : 0;
+                        if (uv_rot && uv) matfx_uv_apply(&v->u, &v->v, uvm);
                         v->colour = modulate_colour(mesh_lit[j], colour);
                         v->x = position[j].x;
                         v->y = position[j].y;
@@ -1783,7 +1816,9 @@ static void draw_meshes_body(MeshHeader *header, const V3 *position, float (*uv)
         if (frustum_reject(mesh, count, frustum_ready))
             continue;
         unsigned colour = modulate ? mesh->material->colour : 0xffffffff;
-        if (!vertices || colour != previous_colour || (normals && mesh->material != previous_material)) {
+        const Matrix *uvm = matfx_uv_matrix(mesh->material);
+        int uv_rot = matfx_uv_is_rot(uvm);
+        if (!vertices || uv_rot || colour != previous_colour || (normals && mesh->material != previous_material)) {
             if (vertex_used + count > MAX_VERTICES) {
                 p4_log("TRACE vertex pool full\n");
                 return;
@@ -1793,6 +1828,7 @@ static void draw_meshes_body(MeshHeader *header, const V3 *position, float (*uv)
             for (int j = 0; j < count; j++) {
                 vertices[j].u = uv ? uv[j][0] - du : 0;
                 vertices[j].v = uv ? uv[j][1] - dv : 0;
+                if (uv_rot && uv) matfx_uv_apply(&vertices[j].u, &vertices[j].v, uvm);
                 /* lit without prelight: RenderWare starts from black and adds the lights */
                 unsigned base = preLit ? double_colour(preLit[j]) : normals ? 0xff000000 : 0xffffffff;
                 if (normals) base = shade_colour(base, &normals[j], model, mesh->material, &light);
@@ -1816,7 +1852,15 @@ static void draw_meshes_body(MeshHeader *header, const V3 *position, float (*uv)
         }
         sceKernelDcacheWritebackRange(mesh->indices, mesh->numIndices * 2);
         draw_material_alpha = colour >> 24;
+        int uv_texscale = 0;
+        if (uvm && !uv_rot && (uvm->right.x != 1.0f || uvm->up.y != 1.0f || uvm->pos.x != 0.0f || uvm->pos.y != 0.0f)) {
+            float uvs[4] = { uvm->right.x, uvm->up.y, uvm->pos.x, uvm->pos.y };
+            bind_texscale(uvs);
+            uv_texscale = 1;
+        }
         draw_tested(prim, GU_TEXTURE_32BITF | GU_COLOR_8888 | GU_VERTEX_32BITF | GU_INDEX_16BIT | GU_TRANSFORM_3D, mesh->numIndices, mesh->indices, vertices);
+        if (uv_texscale)
+            bind_texscale(0);
     }
 }
 

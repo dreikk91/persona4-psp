@@ -34,6 +34,7 @@ TEST_MENU_NAMES = range(0x5F55B0, 0x5F56F0, 0x20)
 # Aligned, evidence-free and not text, yet not pointers: rebasing them corrupts the value.
 NOT_POINTERS = {
     0x5BC4D8, 0x5BF388, 0x5BF3B8, 0x5BFC58, 0x5BFE38, 0x5C0BE8, 0x5C55C8,  # file table: size, sector, name
+    0x5DDA8C,  # D_005DD844 HP/SP level table: Lv 13 Chie (200, 94) = 0x005E00C8 hits "Power Tasuki" (issue #65)
     0x641C64,  # D_00641C40 s16[][19] fusion inheritance weights: row 1 starts with 144
     0x714BF4,  # descending s16 pair table 01cc01ec ... 00200028
     0x72A9E4, 0x72AB40,  # packed s16 keyframe-like records

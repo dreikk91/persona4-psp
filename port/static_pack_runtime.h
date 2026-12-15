@@ -1624,7 +1624,7 @@ static int static_pack_try_inner(StaticList *e, const Geometry *g, const Matrix 
     for (unsigned i = 0; i < g->mesh->numMeshes; i++) {
         int no = (!m[i].indices && !slim) || m[i].numIndices < 3 || m[i].numIndices > 65535 || !m[i].material ? 7 :
                  !world && m[i].material->colour >> 24 != 255 ? 8 : !normals && modulate && m[i].material->colour != 0xffffffff ? 9 :
-                 matfx_env_entry(m[i].material) ? 10 : (!world || !normals) && translucent_material(m[i].material, modulate) ? 11 : 0;
+                 matfx_env_entry(m[i].material) || matfx_uv_matrix(m[i].material) ? 10 : (!world || !normals) && translucent_material(m[i].material, modulate) ? 11 : 0;
         if (no) { sp_why = no; return 0; }
     }
     if (!r->h) { /* drawable from a packet: make it, if this frame's budget allows */

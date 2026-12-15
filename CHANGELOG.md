@@ -1,5 +1,25 @@
 # Changelog
 
+## b830 pre-release (2026-12-15)
+
+Issue fixes reported against b829. Host validation: [docs/build_validation_b830.md](docs/build_validation_b830.md).
+
+- Battle: shadows keep the arena's rainbow parallax inside them (#51), the battle transition plays again (#56), the
+  camera fade between battle shots fades instead of flashing the background colour (#62), the All-Out Attack and
+  other cut-in screens are no longer cropped at 16:9 (#52), the Persona level-up effect sits in place (#53), no green
+  tint on the main character's turn (#59), the Persona select highlight and its yellow shadow are back (#60).
+- Crash in Yukiko's Castle during a random encounter after floor 5 (#63): battle AI prototypes fixed.
+- Chie's HP/SP at level 13 read as a pointer, so her MP bar showed empty (#65).
+- Title screen crossfade (#55), the previous area name masked during field changes (#57), the TV World's red and
+  black pattern animates again (#50, animated texture UVs), Shuffle Time background detail (#58).
+- Arcana Chance slowdown (#49): particle preparation, skipped-tick particle tanks and effect math moved to native
+  code and the VFPU. VU0 translation: masked lanes and fused vector idioms.
+- `p4_shadow_direct` on by default for battle shadow meshes.
+- **Prepare P4**: the unused 742 MiB `ZZZZZ.BIN` container is no longer copied (#66); an existing installation can
+  delete its `ZZZZZ.BIN*` files. The packs did not change since b829: use **Build EBOOT only** to update a b829
+  installation.
+- Not yet established: the XMB EBOOT was not run on a PSP; the fixes wait for the reporters to confirm them.
+
 ## b829 pre-release (2026-12-10)
 
 Everything since the b632 pre-release (b633-b829, sections below). Host validation:

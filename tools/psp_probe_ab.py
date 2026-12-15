@@ -51,7 +51,7 @@ DEFAULTS.update(p4_hitch_ms=0, p4_mem_audit=0)  # b513 hitch log threshold, 0 = 
 DEFAULTS.update(p4_pose_lazy=1)  # b786 pose bone frames lazy (default since b823)
 DEFAULTS.update(p4_fx_keys=1, p4_fx_tilt=1, p4_sprite_stack=0)  # b823 particle key memo, b824 orbit tilt memo, b826 sprite node on the stack
 DEFAULTS.update(p4_pose_cache=0, p4_prim_merge=1, p4_2d_fb_keep=1)  # b827 pose input cache (2: compute and compare), queued 2D quad runs as one draw, 2D state kept after the GS alpha-test split
-DEFAULTS.update(p4_shadow_direct=0)  # b787 battle shadows from built meshes, weapons in the owner pass
+DEFAULTS.update(p4_shadow_direct=1)  # b787 battle shadows from built meshes, weapons in the owner pass
 DEFAULTS.update(p4_shadow_field_direct=1)  # b791 field shadow camera from the shadow meshes
 DEFAULTS.update(p4_shadow_ps2_alpha=1)  # b792 battle shadow mask alpha 1 - (1 - a)^2 (two layers, as the game)
 DEFAULTS.update(p4_shot_rtt=0)  # b792 diagnostic: camera textures in a p4_shot

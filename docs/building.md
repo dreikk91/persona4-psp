@@ -111,7 +111,7 @@ Shin Megami Tensei - Persona 4 (USA).iso
 Place a copy there (it is ignored by Git), or use a local filesystem link if appropriate. Keep the original disc image unchanged. Then run:
 
 ```powershell
-python tools/psp_disc.py DATA BTL ENV BGM ZZZZZ
+python tools/psp_disc.py DATA BTL ENV BGM
 python tools/psp_video.py --all
 python tools/psp_audio.py --all --vgmstream './helpers/vgmstream/vgmstream-cli.exe' --pack build/audio_pack/SOUND
 python tools/psp_release.py --no-build

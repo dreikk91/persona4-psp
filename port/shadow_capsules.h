@@ -74,7 +74,7 @@ static unsigned capsule_arc_mask(float ex, float ez, const float circle[16][2])
    in the same mask. The projection onto the floor, its alpha and the untouched scene stencil/depth are as before.
    0: capsules for skinned atomics too (b546-b561). */
 int p4_shadow_silhouette = 0; /* 2 (diagnostic): blocks built, not drawn (the CPU side alone) */
-int p4_shadow_direct = 0; /* b787, below at sd_mul */
+int p4_shadow_direct = 1; /* b787, below at sd_mul; s790 PSP tank battle 29.41 vs 29.47 ms capsules */
 int p4_shadow_field_direct = 1; /* b791, at the end; b794 on by default (s793 PSP Junes CPU 28.4 -> 21.8 ms, shots match) */
 int p4_shadow_ps2_alpha = 1; /* b792, at capsule_receiver's call */
 /* 2026-11-30 p4_capsule_ellipse 1 (experiment, after Dissidia 012's 7 ellipsoids a character): each piece in the mask
@@ -95,6 +95,7 @@ int p4_capsule_show_mask = 0; /* b563 diagnostic: the last mask of the frame dra
 enum { SIL_MAX = 160 }; /* b787: rigid shadow meshes take a block each (tank battle: 55 pieces) */
 static unsigned *sil_block[SIL_MAX];
 static int sil_count;
+static unsigned capsule_test;
 static float sil_x0, sil_z0, sil_x1, sil_z1;
 static unsigned sil_atoms, sil_bone_words, sil_words, sil_fallbacks;
 static unsigned cs_pass_us, cs_work_us, cs_rig_us, cs_render_us, cs_fill_us, cs_atomics, cs_rigs_built, cs_rigid_built, cs_pass_t0, cs_words, cs_vbytes;
@@ -384,6 +385,24 @@ static int capsule_render(ShadowCapsule *cap, int count, float floor_y)
     CapsuleQuadVertex *v=sceGuGetMemory(receiver_count*sizeof *v);
     memcpy(v,receiver,receiver_count*sizeof *v);
     sceGuDrawArray(GU_TRIANGLE_FAN,GU_TEXTURE_32BITF|GU_COLOR_8888|GU_VERTEX_32BITF|GU_TRANSFORM_3D,receiver_count,0,v);
+    /* Issue #51: battle shadows (TEST_1 0x7F06B: DATE=1, DATM=1) lower framebuffer alpha on PS2 so
+       the arena's rainbow parallax layer (f244_001_bg_01, DATE=1, DATM=0, blend 0x54) shows inside
+       the shadow silhouette. Write capsule_alpha (< 0xfe) into the stencil where the mask is opaque. */
+    if (p4_screen_date && (capsule_test & 0xC000u) == 0xC000u) {
+        unsigned sa = alpha < 0xfe ? alpha : 0xfc;
+        unsigned ath = ra > 4 ? ra >> 2 : 1;
+        sceGuDisable(GU_BLEND);
+        sceGuPixelMask(0x00ffffff);
+        sceGuEnable(GU_ALPHA_TEST);
+        sceGuAlphaFunc(GU_GREATER, (int)ath, 0xff);
+        sceGuEnable(GU_STENCIL_TEST);
+        sceGuStencilFunc(GU_ALWAYS, (int)sa, 0xff);
+        sceGuStencilOp(GU_KEEP, GU_KEEP, GU_REPLACE);
+        sceGuDrawArray(GU_TRIANGLE_FAN, 0, receiver_count, 0, v);
+        sceGuDisable(GU_ALPHA_TEST);
+        sceGuDisable(GU_STENCIL_TEST);
+        sceGuPixelMask(0xff000000);
+    }
     if (p4_capsule_show_mask) { /* b563: the mask itself, top left, opaque */
         sceGuDisable(GU_DEPTH_TEST); sceGuDisable(GU_BLEND); sceGuPixelMask(0);
         sceGuTexFunc(GU_TFX_REPLACE, GU_TCC_RGB); sceGuTexFilter(GU_NEAREST, GU_NEAREST);
@@ -426,6 +445,7 @@ static void capsule_begin(void)
     capsule_group_count = 0;
     sil_count = 0;
     capsule_floor = 1e30f;
+    capsule_test = sky_state[3];
     capsule_group_on = 0;
     if (!p4_shadow_capsule || rtt_target) return;
     if (!capsule_group) capsule_group = malloc(CAPSULE_GROUP_MAX * sizeof *capsule_group);

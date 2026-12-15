@@ -151,9 +151,161 @@ int func_0044e168(int x, int y) { return wrap(unwrap(x) * unwrap(y)); }    /* mu
 int func_0044e3b8(int x, int y) { return wrap(unwrap(x) / unwrap(y)); }    /* divdf3 */
 
 #include "particle_vfpu.h"
+#include "particle_psp.h"
+#include "particle_animated.h"
+#include "effect_math.h"
 int p4_particle_vfpu = 1, p4_particle_vfpu_check = 0;
+int p4_particle_psp = 1;
+int p4_particle_animated = 1;
+int p4_effect_math = 1;
+#ifdef P4_HW_PROFILE
+int p4_particle_psp_check = 0;
+int p4_particle_animated_check = 0;
+int p4_effect_math_check = 0;
+static unsigned p4_particle_psp_particles, p4_particle_psp_checks, p4_particle_psp_diffs;
+static unsigned animated_native, animated_fallback, animated_checks, animated_diffs;
+static unsigned effect_math_native_n[9], effect_math_fallback_n[9], effect_math_checks[9], effect_math_diffs[9];
+static struct P4Vu *effect_math_fast_vu; /* heap: .bss must end below .p4image */
+#endif
 static unsigned particle_native, particle_reference, particle_checks, particle_diffs;
 void p4_log(const char *fmt, ...);
+
+int p4_particle_psp_streams(void *records, int count, const void *matrix,
+    void *positions, void *colors, void *sizes, void *rotations,
+    float sx, float sy, float upper, float step, float lower)
+{
+#ifdef P4_HW_PROFILE
+    return p4_particle_psp_streams_impl((P4SpawnParticle *)records, count, (const float *)matrix,
+        (P4PTankLock *)positions, (P4PTankLock *)colors, (P4PTankLock *)sizes, (P4PTankLock *)rotations,
+        sx, sy, upper, step, lower,
+        &p4_particle_psp, p4_particle_psp_check,
+        &p4_particle_psp_particles, &p4_particle_psp_checks, &p4_particle_psp_diffs);
+#else
+    return p4_particle_psp_streams_impl((P4SpawnParticle *)records, count, (const float *)matrix,
+        (P4PTankLock *)positions, (P4PTankLock *)colors, (P4PTankLock *)sizes, (P4PTankLock *)rotations,
+        sx, sy, upper, step, lower,
+        &p4_particle_psp, 0, 0, 0, 0);
+#endif
+}
+
+int p4_particle_animated_color(unsigned particle, unsigned animation, float scale, float bytes, unsigned *out)
+{
+    if (!p4_particle_animated || !animated_color_regular(scale, bytes)) {
+#ifdef P4_HW_PROFILE
+        animated_fallback++;
+#endif
+        return 0;
+    }
+#ifdef P4_HW_PROFILE
+    if (p4_particle_animated_check) {
+        AnimatedColorState saved = animated_color_state();
+        unsigned fast = animated_color_native(particle, animation, scale, bytes);
+        AnimatedColorState fast_state = animated_color_state();
+        animated_color_restore(&saved);
+        unsigned ref = animated_color_reference(particle, animation, scale, bytes);
+        AnimatedColorState ref_state = animated_color_state();
+        animated_checks++;
+        if (fast != ref || __builtin_memcmp(&fast_state, &ref_state, sizeof fast_state) != 0) {
+            if (animated_diffs++ < 8)
+                p4_log("TRACE particle animated differs: p=%08x a=%08x fast=%08x ref=%08x\n", particle, animation, fast, ref);
+            p4_particle_animated = 0;
+            *out = ref;
+            return 1;
+        }
+        animated_color_restore(&fast_state);
+        *out = fast;
+        animated_native++;
+        return 1;
+    }
+    animated_native++;
+#endif
+    *out = animated_color_native(particle, animation, scale, bytes);
+    return 1;
+}
+
+int p4_effect_math_begin(int kind, float x, float y, float z, int *check_out)
+{
+    *check_out = 0;
+    if (!p4_effect_math || !effect_math_regular(kind, x, y, z)) {
+#ifdef P4_HW_PROFILE
+        effect_math_fallback_n[kind]++;
+#endif
+        return 0;
+    }
+#ifdef P4_HW_PROFILE
+    if (p4_effect_math_check) {
+        if (!effect_math_fast_vu) {
+            void *calloc(unsigned long, unsigned long);
+            effect_math_fast_vu = calloc(7, sizeof *effect_math_fast_vu);
+        }
+        if (effect_math_fast_vu) {
+            struct P4Vu saved = p4vu;
+            effect_math_native(kind, x, y, z);
+            effect_math_fast_vu[kind] = p4vu;
+            p4vu = saved;
+            *check_out = 1;
+            return 0;
+        }
+    }
+    effect_math_native_n[kind]++;
+#endif
+    effect_math_native(kind, x, y, z);
+    return 1;
+}
+
+void p4_effect_math_finish(int kind, int checked)
+{
+#ifdef P4_HW_PROFILE
+    if (!checked) return;
+    effect_math_checks[kind]++;
+    if (effect_math_same(&effect_math_fast_vu[kind], &p4vu)) {
+        p4vu = effect_math_fast_vu[kind];
+        effect_math_native_n[kind]++;
+    } else {
+        if (effect_math_diffs[kind]++ < 8)
+            p4_log("TRACE effect math differs: kind %d\n", kind);
+        p4_effect_math = 0;
+    }
+#else
+    (void)kind; (void)checked;
+#endif
+}
+
+int p4_effect_catmull_rom(float progress, const void *points)
+{
+    if (!p4_effect_math || !effect_catmull_rom_regular(progress, (const float *)points)) {
+#ifdef P4_HW_PROFILE
+        effect_math_fallback_n[7]++;
+#endif
+        return 0;
+    }
+    effect_catmull_rom(progress, (const float *)points);
+#ifdef P4_HW_PROFILE
+    effect_math_native_n[7]++;
+#endif
+    return 1;
+}
+
+int p4_trail_color_step_pack(void *color, const void *step, unsigned *out_packed)
+{
+    if (!p4_effect_math || !effect_trail_color_step_pack((float *)color, (const float *)step, out_packed)) {
+#ifdef P4_HW_PROFILE
+        effect_math_fallback_n[8]++;
+#endif
+        return 0;
+    }
+#ifdef P4_HW_PROFILE
+    effect_math_native_n[8]++;
+#endif
+    return 1;
+}
+
+int p4_effect_axis_angle_matrix(float angle, const void *axis, void *matrix)
+{
+    if (!p4_effect_math || !effect_axis_angle_matrix(angle, (const float *)axis, (float *)matrix))
+        return 0;
+    return 1;
+}
 void p4_particle_matrix(const void *matrix, const void *point)
 {
     if (!p4_particle_vfpu || (((unsigned long)matrix | (unsigned long)point) & 15) || !particle_matrix_regular(matrix, point)) {
@@ -251,6 +403,29 @@ void p4_vu0_report(unsigned frames)
     p4_log("particle VFPU %d check %d: native %u reference %u checks %u diffs %u per %u frames\n",
            p4_particle_vfpu, p4_particle_vfpu_check, particle_native, particle_reference, particle_checks, particle_diffs, frames);
     particle_native = particle_reference = particle_checks = particle_diffs = 0;
+#ifdef P4_HW_PROFILE
+    p4_log("particle PSP %d check %d: particles %u checks %u diffs %u per %u frames\n",
+           p4_particle_psp, p4_particle_psp_check, p4_particle_psp_particles, p4_particle_psp_checks, p4_particle_psp_diffs, frames);
+    p4_particle_psp_particles = p4_particle_psp_checks = p4_particle_psp_diffs = 0;
+    p4_log("particle animated %d check %d: native %u fallback %u checks %u diffs %u per %u frames\n",
+           p4_particle_animated, p4_particle_animated_check, animated_native, animated_fallback, animated_checks, animated_diffs, frames);
+    animated_native = animated_fallback = animated_checks = animated_diffs = 0;
+    p4_log("effect math %d check %d: quat %u/%u norm %u/%u basis %u/%u euler %u/%u rotx %u/%u roty %u/%u comb %u/%u catmull %u/%u trailcol %u/%u diffs %u\n",
+           p4_effect_math, p4_effect_math_check,
+           effect_math_native_n[0], effect_math_fallback_n[0],
+           effect_math_native_n[1], effect_math_fallback_n[1],
+           effect_math_native_n[2], effect_math_fallback_n[2],
+           effect_math_native_n[3], effect_math_fallback_n[3],
+           effect_math_native_n[4], effect_math_fallback_n[4],
+           effect_math_native_n[5], effect_math_fallback_n[5],
+           effect_math_native_n[6], effect_math_fallback_n[6],
+           effect_math_native_n[7], effect_math_fallback_n[7],
+           effect_math_native_n[8], effect_math_fallback_n[8],
+           effect_math_diffs[0] + effect_math_diffs[1] + effect_math_diffs[2] + effect_math_diffs[3] +
+           effect_math_diffs[4] + effect_math_diffs[5] + effect_math_diffs[6]);
+    for (int i = 0; i < 9; i++)
+        effect_math_native_n[i] = effect_math_fallback_n[i] = effect_math_checks[i] = effect_math_diffs[i] = 0;
+#endif
     if (!vu0_site)
         return;
     p4_log("vu0 per frame: instructions %u blocks %u sites %d\n", vu0_ops / frames, vu0_blocks / frames, vu0_sites);
