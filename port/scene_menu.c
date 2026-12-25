@@ -62,6 +62,8 @@ void datSetPendingDateIndex(short date);
 void datSetPendingTimeSlot(unsigned char slot);
 void datSetPendingFlag(unsigned flags);
 int fadeBeginTransition(int mode, int duration);
+void calendarSetMode(int mode);
+void kwlnSetColorRgba(int r, int g, int b, int a);
 /* quick save: the save points' own screen (K_Cmd_ICON_START_FLAGGED_WAIT) under the field's own input hold */
 int mcIconTaskCreate(void *parent, int mode);
 int mcIconTaskPoll(void);
@@ -94,8 +96,8 @@ enum { TASK_WORK = 0x38, TASK_NEXT = 0x3C };
 #define PLAYER_MODEL R32(0x007EFA00)        /* the player's model (FldEvent_TriggerUpdate) */
 static const int task_lists[3] = { 0xb9ec - 0x10000, 0xb9f8 - 0x10000, 0xba04 - 0x10000 };
 
-enum { K_NONE, K_FIELD, K_FLOOR, K_EVENT, K_BATTLE, K_MENU, K_DAY, K_SAVE };
-static const char *const kind_names[] = { "none", "field", "floor", "event", "battle", "menu", "day", "save" };
+enum { K_NONE, K_FIELD, K_FLOOR, K_EVENT, K_BATTLE, K_MENU, K_DAY, K_SAVE, K_SCREEN };
+static const char *const kind_names[] = { "none", "field", "floor", "event", "battle", "menu", "day", "save", "screen" };
 static const char *const slot_names[6] = { "AM_A", "AM_B", "PM_A", "PM_B", "PM_C", "PM_D" };
 
 /* from April: the game's date index 0 is April 1 (calSplitDayOfYear, month lengths at 0x5E45E0) */
@@ -120,7 +122,8 @@ static void date_split(int index, int *month, int *day)
 }
 
 /* PSPLink: write [1..4] first, then [0] = kind (K_FIELD f r entry direction, K_FLOOR step entry, K_EVENT id sub
-   value, K_BATTLE encounter, K_MENU opens the menu, K_DAY date index (0 = April 1) and time slot 0..5). The PSP clears [0] when it takes the request. */
+   value, K_BATTLE encounter, K_MENU opens the menu, K_DAY date index (0 = April 1) and time slot 0..5,
+   K_SCREEN one of the game's other sequences and its parameter: 12 town map, 13 food court, 22 Daidara, 23 Shiroku, 24 Velvet Room). The PSP clears [0] when it takes the request. */
 volatile int p4_scene_req[5];
 /* result of the last request, readable with peekw: 0 idle, 1 busy, 2 done, 3 refused */
 volatile int p4_scene_result;
@@ -476,6 +479,13 @@ static void run_request(void)
             parameters[3] = rq.a, parameters[4] = rq.b, parameters[5] = rq.c;
             sequenceRequest(SEQ_EVENT, parameters, 0x1C, 2);
             rq.state = R_AWAY;
+        } else if (rq.kind == K_SCREEN) {
+            calendarSetMode(rq.a < 22); /* a shop shows no date (fclShopRunSystemScreen) */
+            if (rq.a >= 22)
+                kwlnSetColorRgba(0, 0, 0, 0xFF);
+            sdlSchedulerEnable();
+            sequenceRequest(rq.a, &rq.b, 4, 2);
+            rq.state = R_AWAY;
         } else {
             start_battle(rq.a);
             rq.state = R_AWAY;
@@ -506,7 +516,7 @@ static void run_request(void)
         }
         return;
     case R_AWAY: {
-        int expected = rq.kind == K_EVENT ? SEQ_EVENT : rq.kind == K_DAY ? SEQ_DAY : SEQ_BATTLE;
+        int expected = rq.kind == K_EVENT ? SEQ_EVENT : rq.kind == K_DAY ? SEQ_DAY : rq.kind == K_SCREEN ? rq.a : SEQ_BATTLE;
         if (w.sequence == expected) {
             rq.seen = 1;
             return;
@@ -530,6 +540,8 @@ static void run_request(void)
         }
         if (rq.kind == K_BATTLE)
             revive_party();
+        if (rq.kind == K_SCREEN)
+            calendarSetMode(1);
         rq.state = R_RETURN;
         rq.timer = 0;
         return;
@@ -1169,7 +1181,7 @@ unsigned p4_scene_frame(unsigned buttons)
         p4_scene_req[0] = 0;
         if (kind == K_MENU)
             buttons |= combo, last = 0;
-        else if (kind > K_NONE && kind <= K_SAVE)
+        else if (kind > K_NONE && kind <= K_SCREEN)
             submit(kind, a, b, c, d);
     }
     observe();

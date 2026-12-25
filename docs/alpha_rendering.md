@@ -198,3 +198,12 @@ layer is transparent. The bit passes now run only over 16-pixel tiles whose texe
 - A depth pass that no fragment can pass is not drawn.
 - Tried and removed in b958 (`p4_title_fast`): point sampling in the passes, and no light drawn where the mask is 0. PSP: 37.3 ms
   of GE a frame without, 36.4 with both. The next step in frame rate needs under 33.3 ms.
+
+## Blend factors write ALPHA_1 (b959, issue #78)
+
+`RwRenderStateSet(SRCBLEND = 10)` and `(DESTBLEND = 11)` write the same ALPHA_1 word as `RpSkyRenderStateSet(2)` (SLUS_217.82
+`0x3f5734`, `0x3f5850`, table `0x70c0b0`), also when the factor did not change; a pair the GS has no mode for keeps the word.
+`func_003f5070` does the same through `blend_factors_to_alpha`. Before b959 the port only remembered the factors, so a draw that
+sets them without an ALPHA_1 word used the one the previous pass left. The Shiroku Store's black cover (`fclFadeRectSetRenderStates`)
+came after the sky's additive `0x48` and covered nothing. `ONE/ONE` (`0x68`) needs the FIX byte, which the port's 32-bit word does
+not hold: that pair still keeps the word. PPSSPP: the store stays black until its entering animation. Not run on a PSP.

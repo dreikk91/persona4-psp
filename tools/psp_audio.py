@@ -104,9 +104,38 @@ UNUSED_BGM = frozenset(
 )
 
 
+def embedded_adx(data):
+    """(offset, size) of the ADX streams inside a pack file. The game passes them to the player from memory with the
+    size its own table gives, and the PSP finds a stream by that exact size: a big-endian ACX table (0, count, then
+    offset and length from the table's start), or, for a single PAK member, the little-endian word before the data."""
+    sizes, position = {}, 0
+    while (position := data.find(b'(c)CRI', position)) >= 0:
+        position += 6
+        for start in range(position - 7, max(-1, position - 0x146), -1):
+            if data[start:start + 2] == b'\x80\0' and start + 4 + int.from_bytes(data[start + 2:start + 4], 'big') == position:
+                break
+        else:
+            continue
+        if start in sizes:
+            continue
+        for table in range(start - 16, max(-1, start - 0x4000), -1):
+            zero, count, first = struct.unpack_from('>3I', data, table)
+            if not zero and 0 < count <= 1000 and first == start - table >= 8 + count * 8:
+                for index in range(count):
+                    offset, length = struct.unpack_from('>II', data, table + 8 + index * 8)
+                    if length and table + offset + length <= len(data):
+                        sizes[table + offset] = length
+                break
+        else:
+            length = int.from_bytes(data[max(0, start - 4):start], 'little')
+            if 24 < length <= len(data) - start:
+                sizes[start] = length
+    return sorted(sizes.items())
+
+
 def catalogue(iso):
     """Absolute byte ranges; AFS indices and ACX indices preserve game numbering."""
-    rows = []
+    rows, packed = [], set()
     # Voice archives contain thousands of small adjacent streams. Read ahead
     # rather than turn every header into a separate network/disk operation.
     with iso.open('rb', buffering=1 << 20) as f:
@@ -136,6 +165,14 @@ def catalogue(iso):
                         if start < 8 + count * 8 or start + length > size:
                             raise ValueError(f'Invalid member {path}#{index}')
                         rows.append(dict(path=f'{path}#{index}', offset=offset + start, size=length))
+                elif path == 'TITLE/TITLE.BIN' or path.startswith('MODEL/PACK/BC') and path.endswith('.PAC'):
+                    # The title logo's sound (issue #74) and the party members' battle sounds.
+                    f.seek(offset); data = f.read(size)
+                    for start, length in embedded_adx(data):
+                        digest = hashlib.sha256(data[start:start + length]).digest()
+                        if digest not in packed:
+                            packed.add(digest)
+                            rows.append(dict(path=f'{path}@{start}', offset=offset + start, size=length))
         for row in rows:
             f.seek(row['offset']); data = f.read(min(1024, row['size']))
             if data[:2] != b'\x80\0':

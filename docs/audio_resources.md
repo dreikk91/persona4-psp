@@ -12,9 +12,14 @@ python tools/psp_audio.py --all --vgmstream <vgmstream-cli.exe> --pack build/aud
 ```
 
 Inputs come from the user's own USA ISO. Do not distribute generated assets.
-The catalogue has 17,322 streams: 17,310 ADX and 12 AHX entries (53 leftover
+The catalogue has 17,495 streams: 17,483 ADX and 12 AHX entries (53 leftover
 unused Persona 3 FES tracks in `BGM.CVM` are skipped; issue #70), including AFS
-and ACX members with their original ordinal numbers. AHX decoding uses the
+and ACX members with their original ordinal numbers. 173 of them (b959) lie inside
+pack files and are played from memory: the title logo's sound in `TITLE/TITLE.BIN`
+(issue #74) and the party members' battle sounds in `MODEL/PACK/BC*.PAC`, 1365 streams
+of which 172 differ. The player finds a memory stream by fingerprint and exact
+size, so a stream missing from the pack is silent and counts in `p4_audio_errors`.
+AHX decoding uses the
 upstream vgmstream CLI; the tested Windows x64 tool was release r2168 from
 https://github.com/vgmstream/vgmstream/releases/tag/r2168.
 

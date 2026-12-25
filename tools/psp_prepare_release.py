@@ -49,7 +49,7 @@ def make_recipe(elf, data, strings, eboot, build):
                   elf_sha256=hashlib.sha256(elf).hexdigest(), data_offset=offset, data_size=len(data),
                   zero_ranges=zeros, words=words, string_offsets=list(struct.unpack(f'<{len(strings)//4}I', strings)),
                   data_sha256=hashlib.sha256(data).hexdigest(), strings_sha256=hashlib.sha256(strings).hexdigest(),
-                  eboot_sha256=hashlib.sha256(eboot).hexdigest(), audio_streams=17322, movies=21)
+                  eboot_sha256=hashlib.sha256(eboot).hexdigest(), audio_streams=17495, movies=21)
     assert apply_recipe(elf, recipe) == (data, strings)
     return recipe
 
@@ -92,7 +92,7 @@ def source_package(root, out):
         source_hashes[relative.as_posix()] = sha256(target)
     number = int(re.search(r'^#define BUILD (\d+)$', (root / 'port/main.c').read_text(), re.M)[1])
     return dict(version=2, mode='source-build', build=number,
-                edition='Persona 4 USA / supported USA UNDUB / SLUS-21782', audio_streams=17322, movies=21,
+                edition='Persona 4 USA / supported USA UNDUB / SLUS-21782', audio_streams=17495, movies=21,
                 upstream=dict(commit=UPSTREAM_COMMIT, url=UPSTREAM_URL, tree_sha256=UPSTREAM_TREE_SHA256,
                               hash_format='persona4-upstream-tree-v1'),
                 reference=json.loads((root / 'tools/build_reference.json').read_text(encoding='utf-8')),

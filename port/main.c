@@ -17,7 +17,7 @@ PSP_HEAP_SIZE_KB(-1); /* the heap is claimed before main */
    at every movie (MPEG library in the low hole, SAS and AVCODEC loaded), PPSSPP's lowest 4128 KB; no utility dialogs */
 PSP_HEAP_THRESHOLD_SIZE_KB(2048);
 
-#define BUILD 958
+#define BUILD 959
 #define P4_IMAGE_SIZE 0x40B000 /* retail 0x52da00..0x938a00: data and bss */
 #include "paths.h"
 #define GAME_DIR "ms0:/PSP/GAME/P4/" /* only until p4_paths_init: the log before it */

@@ -3314,10 +3314,29 @@ static inline void ui_set_state(int state, int value)
     }
 }
 
+/* Issue #78: retail RwRenderStateSet(SRCBLEND = 10 / DESTBLEND = 11) writes the ALPHA_1 word that
+   RpSkyRenderStateSet(2) writes (SLUS_217.82 0x3f5734 and 0x3f5850, table 0x70c0b0). The shops' black cover sets
+   only the factors: without this it kept the sky's additive 0x48, and additive black covers nothing.
+   0xff: no such mode, the register keeps its value. ONE/ONE (0x68) needs FIX, which the 32-bit word has not. */
+static void blend_factors_to_alpha(void)
+{
+    static const unsigned char row[9] = { 0, 1, 2, 0, 0, 3, 4, 5, 6 }; /* rwBLEND value -> table row + 1 */
+    static const unsigned char alpha[6][6] = { /* [destination][source] */
+        { 0x8a, 0x0a, 0x88, 0x02, 0x98, 0x12 }, { 0x4a, 0xff, 0x48, 0xff, 0x58, 0xff },
+        { 0x89, 0x09, 0xff, 0x01, 0xff, 0xff }, { 0x46, 0xff, 0x44, 0xff, 0xff, 0xff },
+        { 0x99, 0x19, 0xff, 0xff, 0xff, 0x11 }, { 0x56, 0xff, 0xff, 0xff, 0x54, 0xff },
+    };
+    unsigned src = render_state[10], dst = render_state[11];
+    if (src < 9 && dst < 9 && row[src] && row[dst] && alpha[row[dst] - 1][row[src] - 1] != 0xff)
+        RpSkyRenderStateSet(2, alpha[row[dst] - 1][row[src] - 1]);
+}
+
 int func_003f5070(int state, int value)
 {
     if (state >= 0 && state < MAX_STATE)
         ui_set_state(state, value);
+    if (state == 10 || state == 11)
+        blend_factors_to_alpha();
     return 1;
 }
 

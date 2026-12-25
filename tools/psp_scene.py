@@ -9,6 +9,7 @@
   python tools/psp_scene.py --base 0x08804000 preset "Heaven"    # a line of tools/scenes.txt, by name
   python tools/psp_scene.py --base 0x08804000 menu               # open the L+R+START menu on the PSP
   python tools/psp_scene.py --base 0x08804000 save               # quick save: the game's save screen, here
+  python tools/psp_scene.py --base 0x08804000 screen 22          # another sequence: 12 town map, 13 food court, 22 Daidara, 23 Shiroku, 24 Velvet Room
   python tools/psp_scene.py --list                               # the presets
   python tools/psp_scene.py days 5/3                             # what May 3's script starts (tools/psp_days.py)
   python tools/psp_scene.py history                              # the PSP's last 30 requests and results
@@ -35,7 +36,7 @@ from psp_data_census import ROOT
 from psp_link import BIN
 
 KINDS = {'field': (1, 2, 4), 'floor': (2, 1, 2), 'event': (3, 2, 3), 'battle': (4, 1, 1), 'menu': (5, 0, 0),
-         'day': (6, 2, 3), 'save': (7, 0, 0)}
+         'day': (6, 2, 3), 'save': (7, 0, 0), 'screen': (8, 1, 2)}
 SLOTS = ('AM_A', 'AM_B', 'PM_A', 'PM_B', 'PM_C', 'PM_D')
 MONTH_DAYS = (30, 31, 30, 31, 31, 30, 31, 30, 31, 31, 28, 31)  # from April: the game's date index 0 is April 1
 

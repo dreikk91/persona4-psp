@@ -51,6 +51,33 @@ int main(void) {
             subprocess.run([gcc, '-O2', str(path / 'check.c'), '-o', str(path / 'check.exe')], check=True, capture_output=True)
             subprocess.run([str(path / 'check.exe')], check=True)
 
+    def test_blend_factors_write_the_alpha_register(self):
+        """Issue #78: the shops' black cover sets only SRCALPHA / INVSRCALPHA, after the sky's additive 0x48."""
+        gcc = shutil.which('gcc')
+        if not gcc:
+            self.skipTest('host gcc is unavailable')
+        root = Path(__file__).resolve().parent.parent
+        source = (root / 'port/rwsky.c').read_text(encoding='utf-8')
+        body = ''.join(re.search(r'^' + re.escape(name) + r'\([^\n]*\)\n\{.*?^\}\n', source, re.M | re.S)[0]
+                       for name in ('static void blend_factors_to_alpha', 'int func_003f5070'))
+        code = ('#include <assert.h>\nenum { MAX_STATE = 64 };\nstatic int render_state[64]; static unsigned alpha_1;\n'
+                'static void ui_set_state(int s, int v) { render_state[s] = v; }\n'
+                'static void RpSkyRenderStateSet(int s, unsigned v) { assert(s == 2); alpha_1 = v; }\n' + body + r'''
+int main(void) {
+    alpha_1 = 0x48; func_003f5070(10, 5); assert(alpha_1 == 0x48); /* the other factor was never set */
+    func_003f5070(11, 6); assert(alpha_1 == 0x44);
+    alpha_1 = 0x48; func_003f5070(10, 5); assert(alpha_1 == 0x44); /* written even when the factor is the same */
+    func_003f5070(11, 2); assert(alpha_1 == 0x48);
+    func_003f5070(11, 7); assert(alpha_1 == 0x48); /* no such GS mode (nLineSetRenderStateBase): kept */
+    func_003f5070(12, 1); assert(alpha_1 == 0x48);
+}
+''')
+        with tempfile.TemporaryDirectory(dir=root / 'build') as temporary:
+            path = Path(temporary)
+            (path / 'check.c').write_text(code)
+            subprocess.run([gcc, '-O2', str(path / 'check.c'), '-o', str(path / 'check.exe')], check=True, capture_output=True)
+            subprocess.run([str(path / 'check.exe')], check=True)
+
     def test_render_state_and_frame_feedback(self):
         gcc = shutil.which("gcc")
         if not gcc:

@@ -1,5 +1,17 @@
 # Changelog
 
+## b959 pre-release (2026-12-25)
+
+Two issue fixes on top of b958. Host validation: [docs/build_validation_b959.md](docs/build_validation_b959.md).
+
+- Shiroku Store: the screen stays black until the entering animation, instead of showing the sky and the bare shop first (#78).
+  The shop's black cover sets only the two blend factors; on the PS2 they also set the blend mode, here it kept the sky's
+  additive one, and additive black covers nothing. Every draw that sets only the factors now follows the PS2.
+- Sound of the title logo (#74), and 172 short battle sounds that come with the party members' models: they lie inside
+  other game files and were never put into the sound pack. **Needs a full preparation in a new output folder**; for an older
+  installation it is enough to copy the new `SOUND` folder over the old one. **Build EBOOT only** does not add them.
+- `tools/psp_scene.py ... screen N` opens the town map, the food court, Daidara, Shiroku or the Velvet Room.
+
 ## b958 pre-release (2026-12-25)
 
 Issue fixes reported against b829 and b830, and faster battles, fields and title screen. Host validation:
@@ -27,8 +39,9 @@ strips and other resource packs** on. `p4static.bin` grows from about 105 to 145
   the second copy of the converted audio and video inside the game archives are left out (`DATA` 2862 -> 1151 MB). After an
   update of an older installation the files `ENV.0`, `BGM.0` and `ZZZZZ.BIN*` can be deleted; `DATA.*` shrinks only with a
   full preparation in a new output folder.
-- Still open: missing sound effects on the title logo (#74), the Shiroku Store's delayed entering animation (#78),
-  weather effects (#10). Teddie's missing portrait and late spell textures from #63 were not looked into separately.
+- Still open in b958, fixed in b959: missing sound effects on the title logo (#74), the Shiroku Store's delayed entering
+  animation (#78). The b958 notes also named weather effects (#10) by mistake: rain, cloudy sky and fog are drawn, but were not
+  compared with a PS2. Teddie's missing portrait and late spell textures from #63 were not looked into separately.
 
 ### Speed and details
 

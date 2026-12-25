@@ -38,7 +38,7 @@ class SourceBuildTests(unittest.TestCase):
         self.archive = self.folder / 'upstream.zip'
         with zipfile.ZipFile(self.archive, 'w') as archive:
             archive.writestr(f'Persona4-Decompilation-{builder.UPSTREAM_COMMIT}/src/test.c', 'source')
-        self.config = dict(version=2, mode='source-build', build=164, audio_streams=17322, movies=21,
+        self.config = dict(version=2, mode='source-build', build=164, audio_streams=17495, movies=21,
                            source_sha256={'port/main.c': builder.digest(source)},
                            upstream=dict(commit=builder.UPSTREAM_COMMIT, url=builder.UPSTREAM_URL,
                                          tree_sha256=builder.tree_digest(self.archive)))

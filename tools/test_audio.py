@@ -11,7 +11,7 @@ import subprocess
 import tempfile
 import unittest
 
-from psp_audio import audit_signatures, build_encoder, fingerprint, pack_audio
+from psp_audio import audit_signatures, build_encoder, embedded_adx, fingerprint, pack_audio
 from psp_disc import path_hash
 from psp_video import ffmpeg_path
 
@@ -29,6 +29,16 @@ class AudioTests(unittest.TestCase):
             self.assertEqual(rows[0]['signature2'], rows[3]['signature2'])
             self.assertEqual(len({r['signature2'] for r in rows}), 3)
             self.assertEqual(set(rows[0]['signature_offsets']), {2307, 2341})
+
+    def test_streams_inside_pack_files(self):
+        def adx(size):
+            return b'\x80\0' + struct.pack('>H', 32) + bytes(26) + b'(c)CRI' + bytes(size - 36)
+        table = struct.pack('>2I', 0, 3) + struct.pack('>6I', 32, 100, 0, 0, 160, 80)
+        pack = b'MODEL' * 9 + table + adx(100) + bytes(28) + adx(80)  # an ACX table; its second entry is empty
+        member = b'TITLE_S.ADX'.ljust(252, b'\0') + struct.pack('<I', 64) + adx(64) + bytes(64)  # a PAK member
+        self.assertEqual(embedded_adx(pack), [(45 + 32, 100), (45 + 160, 80)])
+        self.assertEqual(embedded_adx(member), [(256, 64)])
+        self.assertEqual(embedded_adx(b'(c)CRI' * 3), [])
 
     def test_pack_preserves_ids_and_deduplicates_payloads(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -60,9 +70,7 @@ class AudioTests(unittest.TestCase):
         samples = array.array('h', [int(17000*math.sin(i*0.07)+3000*math.sin(i*0.23)) for i in range(10080)])
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp)
-            (p / 'input.pcm').write_bytes(samples.tobytes())
-            subprocess.run([str(build_encoder()), str(p / 'input.pcm'), str(p / 'encoded.bin'), '1'], check=True)
-            blocks = (p / 'encoded.bin').read_bytes()
+            blocks = build_encoder()(samples.tobytes(), 1, -1)
             self.assertEqual(len(blocks), len(samples)//28*16)
             for i in range(0, len(blocks)//16, 256):
                 self.assertEqual(blocks[i*16] >> 4, 0)
