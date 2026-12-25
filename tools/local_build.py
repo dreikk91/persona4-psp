@@ -45,6 +45,7 @@ def main() -> None:
     parser.add_argument("--ext", action="store_true", help="mirror ext/Persona4-Decompilation too")
     parser.add_argument("--init", action="store_true", help="first time: copy the build inputs as well")
     parser.add_argument("--release", action="store_true", help="pass --release to psp_hw_debug.py")
+    parser.add_argument("--light", action="store_true", help="pass --light to psp_hw_debug.py (release code, light counters)")
     args = parser.parse_args()
     if "PSPDEV" not in os.environ:
         sys.exit("PSPDEV is not set")
@@ -80,7 +81,7 @@ def main() -> None:
 
     build = int(re.search(r"^#define BUILD (\d+)$", (local / "port" / "main.c").read_text(), re.M)[1])
     name = f"psplink_b{build}" + ("_release" if args.release else "")
-    run("psp_hw_debug.py", "--out", str(local / "build" / name), *(["--release"] if args.release else []), cwd=local)
+    run("psp_hw_debug.py", "--out", str(local / "build" / name), *(["--release"] if args.release else []), *(["--light"] if args.light else []), cwd=local)
     robocopy(local / "build" / name, SHARE / "build" / name, "/MIR")
     print(f"result: {SHARE / 'build' / name}")
 

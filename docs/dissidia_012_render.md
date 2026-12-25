@@ -25,6 +25,10 @@ models and textures; effects are game code. Addresses below are EBOOT addresses.
 - **Draw** (`089b2de8`): dirty-bit state machine; emits only categories whose bits changed, then CALLs the mesh
   list. Material colour as GE state (0x55-0x58), texgen matrix (0x40/0x41, TMAP 0xC0), morph weights (0x2C),
   hardware skinning.
+- **Fog and light are frame state** (`0886598c`, the scene's begin): `guFog` once, fog enabled, lights 0-3 off, the ambient
+  light once. A map model with its own fog keeps the three words in one shared block that its lists CALL, and
+  `0886bd70` (fog) and `0886c050` (ambient, only when it differs from the last one) write the new values into that
+  block in place. No list is copied or built again for a changed value.
 - **Bones written once, CALLed per palette**: in the shared mode each bone matrix is emitted as a 13-word block
   (BONENUM + 12 BONEDATA + RET) behind a JUMP; each submesh then loads its palette as `BONENUM slot; BASE; CALL
   block` = 3 words per slot instead of 13, and the matrix is multiplied once per bone, not once per slot.

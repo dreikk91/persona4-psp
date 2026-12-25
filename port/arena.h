@@ -12,6 +12,11 @@
 enum { ARENA_FL = 26, ARENA_SL = 8, ARENA_SL_SHIFT = 3, ARENA_MIN_BLOCK = 32, ARENA_SMALL = 128 };
 enum { AB_FREE = 1, AB_PREV_FREE = 2 };
 #include <pspsdk.h>
+#ifdef P4_HW_PROFILE
+extern int p4_memstat; /* main.c */
+#else
+#define p4_memstat 0
+#endif
 typedef struct ArenaBlock { unsigned prev_size, size; struct ArenaBlock *next, *prev; } ArenaBlock;
 /* read once at boot (p4_arena_init); 0: no arena, the caches stay on the heap as before b376. b378: 0 by default.
    b376 on the PSP, field 20 room 1: 12 MB was full (10.8 MB used, largest free 4 KB, 7400 refusals a window), the
@@ -154,10 +159,13 @@ enum { ARENA_SITES = 256 };
 static struct { unsigned ra, live, peak; } arena_site[ARENA_SITES];
 /* b577 p4_arena_sites 1 (poke it live): the per-caller table without p4_memstat's boot-time heap table; blocks taken
    before the poke are not counted. 0: as b576. */
+#ifdef P4_HW_PROFILE
 int p4_arena_sites = 0;
+#else
+#define p4_arena_sites 0
+#endif
 static void arena_site_add(ArenaBlock *b, unsigned ra)
 {
-    extern int p4_memstat;
     unsigned s = (ra >> 2) * 2654435761u >> 24, k = 0;
     while (k < ARENA_SITES && arena_site[s].ra && arena_site[s].ra != ra)
         s = (s + 1) & (ARENA_SITES - 1), k++;
@@ -324,7 +332,6 @@ static void arena_report(void)
            arena_used >> 10, arena_peak >> 10, arena_largest() >> 10, arena_allocs, arena_fails);
     arena_allocs = arena_fails = 0;
     arena_peak = arena_used;
-    extern int p4_memstat;
     if (!p4_memstat && !p4_arena_sites)
         return;
     unsigned shown[16] = { 0 };

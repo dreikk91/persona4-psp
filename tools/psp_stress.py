@@ -11,7 +11,6 @@ PSP. Look for CRASH in the log and "Invalid address" / "Jump to invalid address"
 """
 import argparse
 import os
-import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -56,8 +55,6 @@ def main():
                          "35 + warps x every + 30)")
     args = ap.parse_args()
     elf = args.build / "p4.elf"
-    for name in ("EBOOT.PBP", "p4data.hwdbg.bin", "p4str.bin"):
-        shutil.copy2(args.build / name, ROOT / "build" / "psp_dist" / "PSP" / "GAME" / "P4" / name)
     seq, end = presses(symbol(elf, "p4_scene_req"), symbol(elf, "p4_poison_check"), args.warps, args.every)
     if args.battle is not None:  # battles start from a field (port/scene_menu.c); kind 4 = battle
         req = symbol(elf, "p4_scene_req")
@@ -68,7 +65,7 @@ def main():
         name, value = kv.split("=", 1)
         seq.insert(1, f"25:{symbol(elf, name):x}={int(value, 0)}")
     seq += [f"{t:g}:shot" for t in args.shot]
-    env = dict(os.environ, P4_ROUTE=str(ROOT / "tools" / "routes" / "f63.txt"), P4_PRESS=" ".join(seq))
+    env = dict(os.environ, P4_DIST=str(args.build), P4_ROUTE=str(ROOT / "tools" / "routes" / "f63.txt"), P4_PRESS=" ".join(seq))
     print(f"{args.warps} warps, {end + 15:g} s", flush=True)
     sys.exit(subprocess.run([sys.executable, str(ROOT / "tools" / "psp_run.py"), f"{end + 15:g}"], env=env).returncode)
 

@@ -117,7 +117,7 @@ python tools/psp_audio.py --all --vgmstream './helpers/vgmstream/vgmstream-cli.e
 python tools/psp_release.py --no-build
 ```
 
-The release packager uses `BUILD` from `port/main.c` (currently 249). It checks source/artifact hashes, all 23 complete movie conversions and the complete audio catalogue. If you change a source after step 3, rebuild before packaging. Partial `--seconds` movie probes do not qualify for release packaging.
+The release packager uses `BUILD` from `port/main.c` (currently 249). It checks source/artifact hashes, all 21 complete movie conversions and the complete audio catalogue. If you change a source after step 3, rebuild before packaging. Partial `--seconds` movie probes do not qualify for release packaging.
 
 The complete installation is in **`build/psp_dist/PSP/GAME/P4`**. `build/release_b493/UPDATE/PSP/GAME/P4` contains only an update and requires the archives/index from an existing installation. For a first install, copy the complete installation folder.
 

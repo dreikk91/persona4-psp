@@ -395,3 +395,189 @@ attacks was not read back.
 45.57 / 45.55, on 41.67 / 41.68 / 41.71. So the new path is 2.4 ms faster than b593, and b600's *off* path 1.4 ms slower.
 Moving b561's classification out of the active function (b598) did not remove that: the off path was already ~0.8 ms slower
 in b596, and the cause is unknown (the code layout changed around it). b594 and b597 were not rerun.
+
+## b896-b897: the guard's cost sits in the pack: tight boxes, a rule for short edges, compact groups
+
+`tools/guard_compare.py` replays recorded cameras (`p4_camlog`, b896: a moving model no longer fills its table) over ways to
+spare the CPU cut and checks every triangle sent uncut in float64. Recorded in PPSSPP: RUSH 578 (1,000 frames), battle 518
+(1,000), Heaven running (700). Junes standing has no guarded packet. **Counts are offline, "est." is those counts times the
+PSP's phases of b597** (1.8 us a box, 4 us a run looked at, 0.42 us a vertex, 30 us a cut triangle), not a measurement.
+
+| RUSH 578, a frame | runs | looked at | vertices | cut | list words | GE vertices | est. ms |
+|---|---|---|---|---|---|---|---|
+| runs of 8, as b895 | 854 | 138 | 3,413 | 2.0 | 1,321 | 4,609 | 3.58 |
+| + short edges, near plane only (`p4_guard_safe`'s bound) | 854 | 138 | 3,413 | 2.0 | 1,321 | 4,609 | 3.58 |
+| + short edges with the run's own depth | 854 | 83 | 1,985 | 2.0 | 1,165 | 4,685 | 2.76 |
+| runs of 16 | 429 | 107 | 4,956 | 2.4 | 1,306 | 5,987 | 3.35 |
+| tight boxes | 854 | 86 | 2,150 | 1.8 | 1,118 | 3,768 | 2.84 |
+| **tight boxes + short edges (b897)** | 854 | 53 | 1,315 | 1.8 | 1,023 | 3,797 | **2.36** |
+| compact groups of 8 (every mesh) | 855 | 6.4 | 117 | 1.3 | 159 | 2,089 | 1.65 |
+| compact groups of 16 | 466 | 22 | 923 | 1.6 | 246 | 3,609 | 1.36 |
+
+| est. ms (looked at, cut) | b895 | b897 | compact groups of 8 | floor halved to 2,000, groups of 8 |
+|---|---|---|---|---|
+| battle 518 | 0.80 (23, 0) | 0.70 (15, 0) | 0.50 (0, 0) | |
+| Heaven, running | 3.08 (93, 41) | 2.93 (83, 41) | 2.29 (33, 37) | 2.55 (21, 6) |
+
+- **The retail strips are the cause.** They hop between far pieces (F240: 2.99 vertices a triangle), and a run's box took in the
+  vertices of the zero-area triangles that make the hop. Leaving those out costs nothing and changes nothing drawn.
+- **Edge length alone is weak where the camera stands on the geometry.** Heaven cuts its floor and nothing else: 80 different
+  triangles, edges of 3,000-5,000 units, against 251 that are safe at any depth. In F240 no floor is cut, only walls and slopes.
+- **Splitting the floor** takes Heaven's cuts from 41 to 6 a frame, but the runs from 409 to 1,171 and the GE's vertices from 2,373 to
+  8,683. To 1,000 units: 3,823 runs, 7.0 ms. Compact groups alone are cheaper. Not built.
+- **Reuse with a margin, as FlatOut**: one camera widened 1.5 times, polygons cut at 4 w, would still be rebuilt in 30-44% of
+  the frames that move in Heaven and 37-58% in RUSH; at every second tick, nearer to the PSP's 18 FPS, 57-90% and 57-74%. Not built.
+- **Spared cuts by the GE's own near clip**: in Heaven 2.5 of 34 cut triangles a frame would fit its window; in RUSH 4.5 of 7. Not built.
+- Compact groups that never let a triangle pass one it may blend with: 1,646 runs in RUSH, 3.5 ms: worse than b897. Better only on
+  flat translucent meshes (Heaven 2.63).
+
+### Why a run with short edges needs no cut
+
+P is a visible point of a triangle (|x_P| <= w_P, |y_P| <= w_P), Q any point of it, D = Q - P in model space, so |D| <= L, the
+run's longest edge. cx, cy, cw are the x, y, w columns of model * view * projection without the translation. x and w are
+linear in the position:
+
+    x_Q - w_Q = (x_P - w_P) + D . (cx - cw) <= 0 + L |cx - cw|
+
+and the same for -x (|cx + cw|), y and -y. With K the largest of the four lengths and w_Q >= W, the least depth of the run's box:
+
+    |x_Q / w_Q|, |y_Q / w_Q|  <=  1 + L K / W  <=  8    when    L K <= 7 W
+
+- 8 is today's band, inside the GE's window (8.53 by 15.06 for 480x272 at offset 2048). K is taken from the matrix of the draw:
+  it holds the FOV, the aspect and the model's scale, so nothing is assumed about them.
+- **Height** (the GE misdraws a triangle taller than ~2,730 px): two points on different sides of the axis are at most
+  sy |dY| / W <= L K / W <= 7 apart, 7 x 136 = 952 px; on one side of it at most 15.06 x 136 = 2,048 px.
+- **A triangle with no visible point** may leave the window; the GE then drops it whole, and nothing of it shows.
+- **Near plane**: only runs whose box lies wholly in front of it pass, so nothing rests on the GE's near clip.
+- `p4_guard_safe` (b743) is the same bound with W = near for a whole geometry: it passes nothing here. The run's own depth is
+  what makes it work.
+- Checked on every triangle passed in the three recordings: 0 outside the window, the farthest at 5.4.
+
+### What was built
+
+- [psp_static_pack.py](../tools/psp_static_pack.py) `window_bounds`: the box of what shows, and the longest edge in the top 13 bits of
+  the run's command word. The pack's size, vertices and order are as before. Older builds refuse such entries (they draw through
+  RenderWare); older packs work as before in b897 (edge 0: not known). **The pack has to be made again to gain.**
+- [static_world.h](../port/static_world.h) `sw_reach`, `sw_boxes_vfpu`: one compare for a run that crosses. No switch: the A/B is the two packs.
+- `--regroup`: compact groups (`compact_groups`) for each mesh whose new strip is at most 1.1 times the retail one. The order
+  inside a mesh changes; since b898 not for the triangles that need it (last section). **Off** until the PSP has measured it.
+
+PPSSPP, b897, RUSH 578, a window: runs looked at 33,784-33,876 -> 14,389-14,480 (-57%), 6,370-6,938 spared by the edge. Pictures (Heaven,
+Junes, the menu of 578; five or six shots each, pixels that differ in every pair): no more than between two runs with the old
+pack. PPSSPP draws triangles that leave the window, so the pictures do not check the rule; the float64 replay does.
+**Every mesh in compact groups, no order kept (`build/pack896_group`), in the same runs**: runs looked at in RUSH 33,800 -> 2,820-2,873 a window (-92%), PRIM ranges 16,400 -> 8,200-8,500, the pack +0.9%
+(vertices +1.1% over the disc). The pictures differ a little where translucent triangles of one mesh overlap: the flowers in
+Heaven (136 pixels of 130,560 by more than 8, at most 56 of 255; between two old runs 9), the panes in Junes (127; 26), the
+battle (148, mostly the party; 88). No difference is visible side by side.
+
+### Only the opaque meshes, and groups that grow
+
+| est. ms a frame (runs looked at) | b897 | opaque meshes only | every mesh | every mesh, up to 32 while the box is <= 800 |
+|---|---|---|---|---|
+| RUSH 578 (12% of the strips opaque) | 2.36 (53) | 2.35 (53) | 1.65 (7) | 1.64 (6) |
+| battle 518 (98%) | 0.70 (15) | 0.55 (4) | 0.55 (4) | 0.55 (4) |
+| Heaven, running (50%) | 2.93 (83) | 2.92 (83) | 2.50 (59) | 2.49 (59) |
+
+- **Opaque only gives nothing in RUSH 578**: 9 of the arena's 11 meshes fade by vertex alpha.
+- **Growing groups are not worth it** (limits 100-800 units: at most 1%). `compact_groups` already closes a group early when its
+  box would grow; what is left apart after that is apart in the scene. Larger fixed groups cost the GE 40-140% more vertices.
+
+## b898: which triangles need their drawing order
+
+Asked: do the arenas need a rule of their own, or can the mesh's states say what may be regrouped? They can, but not alone. A
+see-through mesh is not order-bound as a whole: only some pairs of its triangles are. [psp_order.py](../tools/psp_order.py) finds
+the pairs from the states, the alpha and the geometry, and `--regroup` keeps the order of those pairs in every mesh. No place names.
+
+### The states a mesh is drawn with
+
+The game puts an atomic in a bucket by the highest ranked `per3MatAlpha` of its materials (`sdkClumpCollectMaterialFlags`, rank
+table 0x712530) and `movieNativeDrawPass1-3` set the states of a bucket ([world_direct.h](../port/world_direct.h) `wd_pass1-3`).
+Meshes and triangles: every static mesh of `FIELD/PACK`, arenas included (`python tools/psp_order.py`).
+
+| `per3MatAlpha` | blend | alpha test, GE scale | depth write | meshes | see-through | with pairs that need their order | triangles | in such pairs |
+|---|---|---|---|---:|---:|---:|---:|---:|
+| 0 | over | 254, under it colour only | yes | 11,790 | 344 | 529 | 1,113,532 | 17,443 |
+| 1 | over | 254, under it colour only | yes | 238 | 128 | 38 | 18,077 | 3,037 |
+| 7 | over | 254 | no | 200 | 196 | 101 | 24,799 | 20,789 |
+| 8 | over | 190, under it colour only | yes | 1,536 | 1,050 | 568 | 111,218 | 60,983 |
+| 5 | over | 190, under it colour only | yes | 1,290 | 1,157 | 658 | 103,434 | 79,549 |
+| 6 | over | 190, under it RGB only | yes | 50 | 25 | 11 | 3,782 | 876 |
+| 9 | over | 254 | no | 3 | 3 | 2 | 213 | 171 |
+| 2 | over | 254 | while a material is at 255 | 1,334 | 939 | 668 | 112,628 | 96,091 |
+| 4 | subtract | colour only | no | 61 | 61 | 0 | 1,505 | 0 |
+| 3 | add | colour only | no | 827 | 762 | 0 | 45,680 | 0 |
+
+**2,575 of 17,329 meshes (15%) hold a pair that needs its order**; 278,939 of 1,534,868 triangles (18%) are in one. 2 is counted as
+without depth write, its fading state.
+
+**Checked in the game** (PPSSPP, `p4_camlog` version 2 writes ALPHA_1, TEST_1, depth test and write, cull mode, material alpha of
+every atomic): 20 town fields, Heaven, 11 other dungeon floors, field 24, battles 518 and 578. 7,673 of 7,699 draws of field geometry
+have the states of the table, cull mode always back. The other 26: a prop of F006_001 drawn additive (20), a geometry that another
+file has with other materials (3), and three draws of something fading, without depth write. Not visited: fields 25, 29, 30.
+
+### When a pair needs its order
+
+`draw_tested` ([guard.h](../port/guard.h)) draws a mesh with depth write twice: all pixels at or over the reference with depth, then
+all under it without. So what is opaque is settled by the depth test, whatever the order. What is left:
+
+- **add, subtract**: never;
+- **reference 254**: two see-through triangles;
+- **reference 190**: also a pixel from 190 to 253 (it blends, and is in the depth buffer) against any other;
+- **no depth write**: any two;
+- **two that lie on each other in one plane** (within 0.5 unit): always, the depth test cannot tell them apart.
+
+And one must be able to lie over the other: seen from its front, triangle i can cover j only when j has a corner behind i's plane
+and i has one in front of j's. That holds for every eye, so nothing is assumed about the camera. Faces drawn from both sides
+(`flags & 0x2c == 0x24`): any two not in one plane. Not counted: the filtered rim, a texel wide, of a cut-out texture at 254.
+
+### Heaven and arena 578
+
+- **Heaven (F028_002)**: the clouds (5 and 8), the light shafts and stars (3) hold no such pair: free. **Leaves, flowers, ivy and
+  wood (5 and 2) need it**: both orders drawn by a software rasteriser over the recorded camera differ in up to 53 pixels a
+  frame by more than 8 levels, at most 77. So regrouping every mesh without a look at its pairs (b896) was wrong there.
+- **Arena 578 (F240_001), its 9 see-through meshes**: the light 0.0 is additive: free. The four columns (1.0, 1.1, 2.0, 2.1): cut-out
+  rims, and see-through only at the tops, 8,400-9,100 units up: 96 to 1,888 pairs. The four backdrops (4-7, vertex alpha 0-252):
+  2% of their triangle pairs, and none for an eye inside the arena, where the battle camera stays. Drawn both ways over 25 frames
+  of RUSH: at most 0.2 pixels a frame differ, backdrops 0. So the arena rule of b897 was harmless in 578, but not proven:
+  that rule (`01351be`) could have swapped needed pairs in 112 arena meshes and 690 field meshes, and left 2,922 free ones as they were.
+
+### What it gives
+
+| est. ms a frame | b897 | arenas whole, fields opaque (the first `--regroup`) | **pairs (b898)** | no order kept |
+|---|---|---|---|---|
+| RUSH 578 | 2.36 | 1.66 | **1.85** | 1.66 |
+| Heaven, running | 2.93 | 2.92 | **2.50** | 2.50 |
+| battle 518 | 0.70 | 0.55 | **0.55** | 0.55 |
+
+- RUSH pays for the columns and backdrops: 960 runs instead of 854. Looked at: 6 a frame in both.
+- The builder checks each mesh: the same triangles, every pair in its order (`keeps_order`), at most 1.1 times the strip; else the
+  retail strip stays. Strip vertices a triangle: arenas 2.07 -> 2.10, fields 2.07 -> 2.09; the pack +1.1%.
+- PPSSPP, the runs of above, `build/pack898_order`: runs looked at in RUSH 33,800 -> 3,010-3,050 a window (-91%), PRIM ranges 17,000 ->
+  8,500-8,600. **Pictures: no more than between two runs with the old pack** (Heaven 0 pixels of 130,560 by more than 8, Junes
+  24 against 26, battle 90 against 88; no order kept: 136, 127, 148).
+- **The default since 2026-12-24** (`--no-regroup` for the old order), in the players' builder too: the search is in C
+  (`tools/order_pairs.c`, in `p4meshopt.dll`), no numpy. All 31,558 static meshes, 55.7 M pairs: the same as the numpy version's, and
+  the pack the same bytes as `pack898_order`. It takes 59 s instead of 271 (6 cores; 30 without the new order).
+- **Limit**: a prop that fades by its material at run time loses the depth write for that moment; then all its pairs count, and only
+  category 2 is built for that. Three such draws in all the recordings. Arena 578 from its first frame into RUSH (PPSSPP, 1,800
+  frames): the alpha of its materials never changes, the depth write stays on, so nothing solid there can turn see-through.
+
+### On the PSP (2026-12-24, light build b897, 333 MHz, one EBOOT, only the pack changed)
+
+RUSH 578, the drawn tick (`hwft d`, only the frames of the fight), ms:
+
+| pack | fights | median | mean | P95 | P99 |
+|---|---|---|---|---|---|
+| `allfields_b843` | 2 | 39.25, 39.25 | 40.7 | 50.25 | 76.75 |
+| `pack897_arenas` | 2 | 37.75, 37.25 | 39.1 | 48.75 | 74.75 |
+| **`pack898_order`** | 1 | **37.75** | 38.8 | 47.75 | 66.75 |
+
+- **RUSH: -1.5 ms by the median, -1.9 by the mean**, as the replay said (2 ms). Repeated fights differ by 0.5 ms at most. `arenas`
+  and `order` cannot be told apart here.
+- **Heaven: only `order` gains**, 0.7-0.8 ms by the mean (0.5-1.0 by the median); `tight` and `arenas` nothing.
+- **Junes: `tight` and `arenas` change nothing**; `order` does not lose there either (below).
+- Picture: the arena as before by eye, RUSH with Seal Bomb's dimming shows nothing see-through.
+- **b899 with the skins in the same pack** (`psp_skin_pack.py` on `pack898_order`, one run each): RUSH 36.75 ms median, 38.2 mean, P95
+  47.25, P99 69.75; Junes standing 27.75 median, 28.1 mean, P95 28.75, P99 32.25 (29.9 FPS), against 28.75, 28.9, 29.25, 45.75 for
+  b897 with `allfields_b843`. Build and pack changed together, so the last 1 ms belongs to neither by name. No fault in the pictures.
+- Not run: `tight` alone in RUSH, other dimming skills.

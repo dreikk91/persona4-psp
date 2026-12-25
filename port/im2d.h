@@ -22,6 +22,7 @@ static float texture_w, texture_h;
 static void capture_feedback(void)
 {
     gu_dirty(); /* raw sceGu below: the mesh state cache no longer holds */
+    FB_COPY(1, 512 * 512 * 4);
     sceGuCopyImage(GU_PSM_8888, 0, 0, SCREEN_W, SCREEN_H, STRIDE,
                    (void *)((unsigned)draw_buffer | 0x04000000), 0, 0, 512, feedback_pixels);
     sceGuTexSync();
@@ -56,6 +57,7 @@ static void capture_feedback_vram(void)
 {
     gu_dirty(); /* raw sceGu below: the mesh state cache no longer holds */
     void *dst = (void *)(0x04000000 + HALF_VRAM), *src = (void *)((unsigned)draw_buffer | 0x04000000);
+    FB_COPY(1, (SCREEN_W + 1) * (SCREEN_H + 1) * 4);
     sceGuCopyImage(GU_PSM_8888, 0, 0, SCREEN_W, SCREEN_H, STRIDE, src, 0, 0, STRIDE, dst);
     sceGuTexSync();
     /* one column and one row past the picture repeat its edge, for bilinear reads at the border */
@@ -65,6 +67,35 @@ static void capture_feedback_vram(void)
     sceGuTexSync();
     sceGuTexFlush();
 }
+
+/* Issue #76: update only the dirty rectangle of HALF_VRAM when RGB was drawn to draw_buffer
+   between consecutive display_raster binds (e.g. multi-pass effBlurFilter radial blur). */
+static void capture_feedback_vram_rect(int x0, int y0, int x1, int y1)
+{
+    gu_dirty();
+    x0 = x0 < 0 ? 0 : (x0 & ~3);
+    y0 = y0 < 0 ? 0 : y0;
+    x1 = x1 > SCREEN_W ? SCREEN_W : ((x1 + 3) & ~3);
+    if (x1 > SCREEN_W) x1 = SCREEN_W;
+    y1 = y1 > SCREEN_H ? SCREEN_H : y1;
+    if (x0 >= x1 || y0 >= y1)
+        return;
+    void *dst = (void *)(0x04000000 + HALF_VRAM), *src = (void *)((unsigned)draw_buffer | 0x04000000);
+    int w = x1 - x0, h = y1 - y0;
+    FB_COPY(0, w * h * 4);
+    sceGuCopyImage(GU_PSM_8888, x0, y0, w, h, STRIDE, src, x0, y0, STRIDE, dst);
+    sceGuTexSync();
+    if (x1 == SCREEN_W) {
+        sceGuCopyImage(GU_PSM_8888, SCREEN_W - 1, y0, 1, h, STRIDE, dst, SCREEN_W, y0, STRIDE, dst);
+        sceGuTexSync();
+    }
+    if (y1 == SCREEN_H) {
+        int bw = x1 == SCREEN_W ? w + 1 : w;
+        sceGuCopyImage(GU_PSM_8888, x0, SCREEN_H - 1, bw, 1, STRIDE, dst, x0, SCREEN_H, STRIDE, dst);
+        sceGuTexSync();
+    }
+    sceGuTexFlush();
+}
 static int feedback_half_now;
 /* Issue #56: hFadeTaskUpdate (mdlEffectDrawScreenTexture) samples the previous frame's displayed image
    (front buffer) for both the radial zoom-blur feedback loop (case 2) and the expanding TV-shape reveal
@@ -72,6 +103,47 @@ static int feedback_half_now;
 static int display_front_mode;
 void p4_display_front(int on) { display_front_mode = on; }
 
+/* b875: effBlurFilter's additive pass in a battle (Persona summon, skills, the radial blur of the big light skill):
+   ALPHA 0x58, the screen times the alpha the pass before wrote. 9 PCSX2 GS dumps (20261222203034..203118) read the
+   previous finished frame, once a frame, no copy; the port copied this frame. Only in a battle (sequence 6), only quads
+   over half the screen and only where the picture's own pixels are read: fusion (Velvet Room) and the Steamy Bathhouse
+   haze have no dumps and stay on the copy. */
+#if defined P4_HW_PROFILE || defined P4_LIGHT_PROF
+int p4_blur_front = 1; /* 0: from a copy of this frame, as b873 */
+#else
+#define p4_blur_front 1
+#endif
+void p4_scene_where(int *sequence, int *field, int *room, int *encounter);
+static int battle_blur(const Vertex2D *v, const unsigned short *indices, int count)
+{
+    if ((sky_state[2] & 0xff) != 0x58 || pixel_mask || rtt_target || count < 4 || count > 6)
+        return 0;
+    int sequence, field, room, encounter;
+    p4_scene_where(&sequence, &field, &room, &encounter);
+    if (sequence != 6)
+        return 0;
+    const Vertex2D *l = &v[indices ? indices[0] : 0], *r = l, *t = l, *b = l;
+    for (int i = 1; i < count; i++) {
+        const Vertex2D *p = &v[indices ? indices[i] : i];
+        l = p->x < l->x ? p : l, r = p->x > r->x ? p : r;
+        t = p->y < t->y ? p : t, b = p->y > b->y ? p : b;
+    }
+    float w = r->x - l->x, h = b->y - t->y;
+    int ok = w > 0 && h > 0 && w * h >= 640 * 448 / 2;
+    if (ok) { /* the texture coordinates at the screen's edges: past the picture the front buffer has no repeated edge */
+        float du = (r->u - l->u) / w, dv = (b->v - t->v) / h;
+        float u0 = l->x < 0 ? l->u - l->x * du : l->u, u1 = r->x > 640 ? r->u - (r->x - 640) * du : r->u;
+        float v0 = t->y < 0 ? t->v - t->y * dv : t->v, v1 = b->y > 448 ? b->v - (b->y - 448) * dv : b->v;
+        ok = u0 > -0.002f && v0 > -0.002f && u1 < 1.002f && v1 < 1.002f;
+    }
+    if (!ok)
+        FL_ADD(left, 1);
+    else if (p4_blur_front)
+        FL_ADD(front, 1);
+    else
+        FL_ADD(copied, 1);
+    return ok && p4_blur_front;
+}
 static void capture_feedback_half(void)
 {
     gu_dirty(); /* raw sceGu below: the mesh state cache no longer holds */
@@ -125,7 +197,11 @@ static void tex_wrap(int wrap)
 static void bind_raster_body(Raster *r, int wrap);
 /* b374 p4_tex2d_census 1 (poke): the 2D draws' textures by depth and size over the next window (256 frames), to find
    32-bit images (portraits, UI) worth a CLUT8 copy: "tex2d" lines, the biggest 12 by texel bytes x binds. */
+#ifdef P4_HW_PROFILE
 int p4_tex2d_census = 0;
+#else
+#define p4_tex2d_census 0
+#endif
 static int tex2d_now;
 enum { TEX2D_SLOTS = 128 };
 static struct { const Raster *r; unsigned short w, h; unsigned char depth; unsigned binds; } *tex2d;
@@ -171,7 +247,12 @@ static void tex2d_report(void)
 }
 /* b1395 fill diagnostics (GE texture fetch): p4_probe_tlevel N draws every mipmapped texture from mip level N,
    p4_probe_tfilter 1 samples nearest instead of bilinear. Pictures change; for A/B of GE wait only. */
+#ifdef P4_HW_PROFILE
 int p4_probe_tlevel = 0, p4_probe_tfilter = 0;
+#else
+#define p4_probe_tlevel 0
+#define p4_probe_tfilter 0
+#endif
 /* b1395 p4_mip_bias: the GE's automatic mip level moved by this many sixteenths of a level (TLEVEL bias, signed 4.4):
    16 picks one level smaller, a quarter of the texels. b1394 dialogue: p4_mipmaps 0 took the GE wait 14 -> 36 ms and
    the CPU +11.5 ms (shared bus), so texel reads from RAM are the GE's cost. 0: as before. */
@@ -180,7 +261,7 @@ static void bind_raster(Raster *r, int wrap)
 {
     if (tex2d_now && p4_tex2d_census)
         tex2d_note(r);
-    if (sl_recording && r) /* b439: the rasters a static list binds key it */
+    if ((sl_recording || sk_recording) && r) /* b439: the rasters a static list binds key it; b861: a skin list's too */
         sl_tex_note(r);
     unsigned kept = kept_textures;
     rtt_sampled += r && r != &display_raster && rtt_find(r); /* b330 */
@@ -228,7 +309,10 @@ static void bind_raster_body(Raster *r, int wrap)
             sceGuTexFlush();
             return;
         }
-        /* Sample this frame's scene before filtering; the front buffer would accumulate the previous frame's blur. */
+        /* The effects that come here sample this frame's scene before filtering. The PS2 reads the previous finished frame
+           instead wherever a GS dump exists: the CRT zoom (b873) and the battle blur (b875) no longer come here.
+           Issue #76: recapture when draw_buffer received RGB draws since the last capture so effects drawn later in
+           the frame (Persona summons, fusions, SL events) and multi-pass radial blurs see the current framebuffer. */
         if (!feedback_captured) {
             feedback_half_now = p4_feedback_half;
             if (!feedback_half_now && !feedback_ram_ready())
@@ -240,6 +324,21 @@ static void bind_raster_body(Raster *r, int wrap)
             else
                 capture_feedback();
             feedback_captured = 1;
+            feedback_dirty = 0, fb_dx0 = fb_dy0 = fb_dx1 = fb_dy1 = 0;
+        } else if (feedback_dirty) {
+            if (feedback_half_now == 1) {
+                if (feedback_dirty == 1 && fb_dx0 < fb_dx1 && fb_dy0 < fb_dy1)
+                    capture_feedback_vram_rect(fb_dx0, fb_dy0, fb_dx1, fb_dy1);
+                else
+                    capture_feedback_vram();
+                feedback_dirty = 0, fb_dx0 = fb_dy0 = fb_dx1 = fb_dy1 = 0;
+            } else if (feedback_dirty == 2) {
+                if (feedback_half_now == 2)
+                    capture_feedback_half();
+                else
+                    capture_feedback();
+                feedback_dirty = 0, fb_dx0 = fb_dy0 = fb_dx1 = fb_dy1 = 0;
+            }
         }
         sceGuEnable(GU_TEXTURE_2D);
         sceGuTexMode(GU_PSM_8888, 0, 0, 0);
@@ -416,33 +515,20 @@ static void bind_blend(void)
     set_blend(sky_state[2] ? sky_state[2] : BLEND_NORMAL);
 }
 
-/* b379 p4_keep_previous: a frame whose screen colour the game does not clear before it draws starts from the frame
-   shown before it, as on the PS2, where the one draw buffer still holds it. The Velvet Room's new persona (fusion):
-   only depth cleared (camera clear mask 2), the old picture darkened by 0x90-alpha tiles and screen-copy glow layers
-   added; with our two alternating buffers each one kept its own history and the glow flickered at half the frame
-   rate. The copy is one VRAM to VRAM sceGuCopyImage, in the list before the frame's first draw. 0: as before. */
-int p4_keep_previous = 0; /* b384: 0 again - the fusion scene clears its colour every frame (mask 3; the mask 2 clear is a
-   later camera), so the copy fixed nothing there and only cost GE time in Heaven (87 of 128 frames) */
-static void keep_previous_copy(void)
-{
-    frame_colour_pending = 0;
-    gu_dirty();
-    void *shown = (void *)(0x04000000 | (unsigned)(draw_buffer ? (void *)0 : (void *)(STRIDE * SCREEN_H * 4)));
-    sceGuCopyImage(GU_PSM_8888, 0, 0, SCREEN_W, SCREEN_H, STRIDE, shown, 0, 0, STRIDE, (void *)(0x04000000 | (unsigned)draw_buffer));
-    sceGuTexSync();
-    keep_previous_copies++;
-}
-
 P4_HOT static void begin_frame(void)
 {
+    if (uiq_n) /* b845: HUD quads queued before this draw */
+        uiq_flush();
     if (!in_frame) {
         load_release_check(); /* b414 */
         static_group_scene(); /* b766 p4_group_scene: after the load release, same frame start */
         vram_pool_check(); /* b601 */
         ge_free_poll(); /* b494 */
-        frame_colour_pending = 1;
+        mb_frame_begin(); /* b840: the queued bone matrices go to the ME (and are waited for unless p4_me_bones_wait) */
+        sl_uv_frame(); /* b848 p4_uv_list: this frame's UV words into the prepared lists */
         gu_dirty(); /* a new list */
         in_frame = 1;
+        fog_sent.known = 0; /* b894: the last frame's list may have been dropped */
         sceGuStart(GU_DIRECT, list);
         list_to_cached();
         sceGuDrawBufferList(GU_PSM_8888, draw_buffer, STRIDE); /* buffers alternate here, not through sceGuSwapBuffers */
@@ -452,12 +538,8 @@ P4_HOT static void begin_frame(void)
             rtt_bind_target(0);
         }
     }
-    if (frame_colour_pending && !in_camera_clear) {
-        if (p4_keep_previous)
-            keep_previous_copy();
-        else
-            frame_colour_pending = 0;
-    }
+    if (!in_camera_clear)
+        sync_decal_bias();
 }
 
 static unsigned byte_colour(float c)
@@ -506,12 +588,14 @@ static void fps_draw(void)
     sceGuDrawArray(GU_SPRITES, format, count, 0, vertices);
 }
 
+#include "ui_layout.h"
+
 static void put_vertex(GuVertex *out, const Vertex2D *in)
 {
     out->u = in->u * texture_w;
     out->v = in->v * texture_h;
     out->colour = byte_colour(in->r) | byte_colour(in->g) << 8 | byte_colour(in->b) << 16 | byte_colour(in->a) << 24;
-    out->x = in->x * target_sx;
+    out->x = (in->x * ui_x_scale + ui_x_bias) * target_sx;
     out->y = in->y * target_sy;
     out->z = in->z <= 0 ? 0 : in->z >= 65535 ? 65535 : in->z;
 }
@@ -537,7 +621,78 @@ static void shadow_fade(GuVertex *out, int count)
 }
 
 static const int gu_prim[7] = { GU_POINTS, GU_LINES, GU_LINE_STRIP, GU_TRIANGLES, GU_TRIANGLE_STRIP, GU_TRIANGLE_FAN, GU_POINTS };
+#include "mask_tiles.h"
 #include "alpha_mask.h"
+void p4_scene_where(int *sequence, int *field, int *room, int *encounter);
+static int at_title(void) /* asked once a frame */
+{
+    static unsigned frame = ~0u;
+    static int title;
+    if (frame != cache_frame) {
+        int sequence, field, room, encounter;
+        p4_scene_where(&sequence, &field, &room, &encounter);
+        frame = cache_frame, title = sequence == 27;
+    }
+    return title;
+}
+static unsigned mask_tile_draws, mask_tile_runs_drawn, mask_cover_builds;
+static int alpha_mask_tiles(const GuVertex *v, GuVertex **out, unsigned *low)
+{
+    static MaskCover *covers;
+    const Raster *r = (const Raster *)render_state[1];
+    if (!p4_mask_tiles || !p4_swz_copy || !clut32_slots || !r || r == &display_raster || rtt_target || r->depth != 8)
+        return -1;
+    const Clut32 *s = 0; /* the copy swz_find bound for r */
+    unsigned home = ((unsigned)r >> 4) * 2654435761u >> 24;
+    for (int k = 0; k < CLUT32_PROBE && !s; k++)
+        if (clut32_slots[(home + k) & (CLUT32_SLOTS - 1)].of == r)
+            s = &clut32_slots[(home + k) & (CLUT32_SLOTS - 1)];
+    const SwizzleHead *h = s && s->pixels == r->originalPixels && s->copy.originalPixels && s->copy.depth == 8 && s->copy.palette
+                               ? swizzle_head(s->copy.originalPixels) : 0;
+    int wblocks = h ? h->wbytes / 16 : 0, hblocks = h ? h->rows / 8 : 0;
+    if (!h || h->levels != 1 || wblocks < 1 || wblocks > 32 || hblocks < 1 || hblocks > MASK_COVER_ROWS ||
+        (wblocks & (wblocks - 1)) || (hblocks & (hblocks - 1)) || (!covers && !(covers = calloc(MASK_COVERS, sizeof *covers))))
+        return -1;
+    const unsigned *pal = (const unsigned *)s->copy.palette;
+    unsigned palette = 2166136261u; /* which entries are transparent */
+    for (int i = 0; i < 256; i++)
+        palette = (palette ^ (pal[i] >> 24 != 0)) * 16777619u;
+    MaskCover *c = 0, *oldest = covers;
+    for (int i = 0; i < MASK_COVERS; i++) {
+        if (covers[i].pixels == s->copy.originalPixels)
+            c = &covers[i];
+        if (covers[i].built < oldest->built)
+            oldest = &covers[i];
+    }
+    if (!c || c->made != swz_epoch || c->palette != palette) { /* any copy made since: this address may hold another image */
+        if (c && cache_frame - c->built < 16) /* changing every frame: not worth reading 256 KB each time */
+            return -1;
+        if (!c)
+            c = oldest;
+        mask_cover_build(c, s->copy.originalPixels, wblocks, hblocks, pal);
+        c->pixels = s->copy.originalPixels, c->made = swz_epoch, c->palette = palette, c->built = cache_frame;
+        mask_cover_builds++;
+    }
+    static GuVertex *runs; /* heap: .bss is full */
+    if (!runs && !(runs = malloc(MASK_RUNS * 2 * sizeof *runs)))
+        return -1;
+    int n = mask_tile_runs(c, wblocks, hblocks, v, SCREEN_W, SCREEN_H, p4_mask_tile == 8 ? 8 : 16, runs);
+    if (n < 0)
+        return -1;
+    if (n)
+        memcpy(*out = sceGuGetMemory(n * 2 * sizeof *runs), runs, n * 2 * sizeof *runs);
+    if (at_title() && p4_mask_title_low > (int)*low)
+        *low = (unsigned)p4_mask_title_low;
+    mask_tile_draws++, mask_tile_runs_drawn += n;
+    return n;
+}
+static void mask_tiles_report(void)
+{
+    if (mask_tile_draws)
+        p4_log("mask tiles %d: masks %u runs %u covers read %u, title low bit %d\n", p4_mask_tiles, mask_tile_draws, mask_tile_runs_drawn,
+               mask_cover_builds, p4_mask_title_low);
+    mask_tile_draws = mask_tile_runs_drawn = mask_cover_builds = 0;
+}
 
 static void census2d_book(unsigned ge_us);
 extern int p4_2d_cache;
@@ -578,7 +733,11 @@ static int draw(int prim, const Vertex2D *vertices, const unsigned short *indice
 
 /* b146 census of 2D draws (p4_probe_2d): per texture x blend x pixel mask, draws and the screen area of their bounding
    boxes (a proxy for fill). The title's logo phase: ~36 ms of GE in 2D a frame. */
+#ifdef P4_HW_PROFILE
 int p4_probe_2d = 0;
+#else
+#define p4_probe_2d 0
+#endif
 float p4_panel_scale = 0.0f; /* b225: the battle panel frame's scale where retail leaves it unset (census FIXES); 0: nothing, as on the PS2 */
 static unsigned nan_2d_dropped;
 unsigned p4_2d_nan_report(void) { unsigned n = nan_2d_dropped; nan_2d_dropped = 0; return n; }
@@ -967,7 +1126,7 @@ static void ui_draw_state_body(unsigned alpha)
     begin_frame();
     cull_atomic_flags = -1; /* b636: not an atomic: no class culling from the last atomic drawn */
     bind_depth();
-    bind_mask_mode(alpha, p4_alpha_pixel || p4_2d_alpha_masks);
+    bind_mask_mode(alpha, p4_2d_alpha_masks);
     sceGuDisable(GU_CLIP_PLANES);
     sceGuDisable(GU_ALPHA_TEST);
     unsigned p4sk = P4_SUB_BEGIN(); /* b827: 0x204 texture bind of a full state set */
@@ -977,12 +1136,18 @@ static void ui_draw_state_body(unsigned alpha)
     /* An alpha-only write (RGB masked) of a texture: the PS2 stores each pixel's alpha, the PSP's stencil takes one
        value per draw. Keep that value off the pixels the texture leaves transparent, so the title's light blobs
        (added by destination alpha) stay off the letterbox bars instead of covering the whole quad. */
-    if (p4_alpha_write_test && !p4_alpha_pixel && !p4_2d_alpha_masks && pixel_mask == 0x00ffffff && render_state[1] && (Raster *)render_state[1] != &display_raster) {
+    if (p4_alpha_write_test && !p4_2d_alpha_masks && pixel_mask == 0x00ffffff && render_state[1] && (Raster *)render_state[1] != &display_raster) {
         sceGuEnable(GU_ALPHA_TEST);
         sceGuAlphaFunc(GU_GREATER, 0x40, 0xff);
     }
 }
 
+static int ui_run = 1; /* b845: quads (4-vertex strips) behind `out`, one after another: the GE's vertex address moves on by itself */
+static void ui_run_more(void)
+{
+    for (int i = 1; i < ui_run; i++)
+        ge_word(4, GU_TRIANGLE_STRIP << 16 | 4);
+}
 int p4_2d_fb_keep = 1; /* b827, see the GS alpha-test split below; b829 on (s828 PSP with p4_prim_merge: -0.7 ms CPU, picture same) */
 static int ui_draw_finish(int prim, int count, GuVertex *out)
 {
@@ -1017,9 +1182,11 @@ static int ui_draw_finish(int prim, int count, GuVertex *out)
         sceGuEnable(GU_ALPHA_TEST);
         sceGuAlphaFunc(gu_atst[at >> 1 & 7], ref, 0xff);
         sceGuDrawArray(prim, GU_TEXTURE_32BITF | GU_COLOR_8888 | GU_VERTEX_32BITF | GU_TRANSFORM_2D, count, 0, out);
+        ui_run_more();
         sceGuAlphaFunc(gu_fail[at >> 1 & 7], ref, 0xff);
         sceGuDepthMask(GU_TRUE);
         sceGuDrawArray(prim, 0, count, 0, out); /* format set by pass 1 */
+        ui_run_more();
         sceGuDisable(GU_ALPHA_TEST);
         gs_alpha_splits++;
         /* b827 p4_2d_fb_keep: put the depth mask back as ui_draw_state_body set it and keep the state cache: the next
@@ -1027,7 +1194,7 @@ static int ui_draw_finish(int prim, int count, GuVertex *out)
            them after a draw that was not plain; a set costs ~5k cycles (hwot 0x201). Not when the body enabled the
            alpha-write test (this split leaves it off). 0: the mask left writing and the next draw sets everything, as
            b826. */
-        if (p4_2d_fb_keep && !(p4_alpha_write_test && !p4_alpha_pixel && !p4_2d_alpha_masks && pixel_mask == 0x00ffffff)) {
+        if (p4_2d_fb_keep && !(p4_alpha_write_test && !p4_2d_alpha_masks && pixel_mask == 0x00ffffff)) {
             sceGuDepthMask(render_state[RS_ZWRITE] ? GU_FALSE : GU_TRUE);
             ui_cache_ok = !rtt_target && (Raster *)render_state[1] != &display_raster;
         } else
@@ -1073,6 +1240,7 @@ static int ui_draw_finish(int prim, int count, GuVertex *out)
         gs_alpha_splits++;
     } else {
         sceGuDrawArray(prim, GU_TEXTURE_32BITF | GU_COLOR_8888 | GU_VERTEX_32BITF | GU_TRANSFORM_2D, count, 0, out);
+        ui_run_more();
         ui_cache_ok = !rtt_target && (Raster *)render_state[1] != &display_raster;
     }
     return 1;
@@ -1160,7 +1328,11 @@ static int draw_body(int prim, const Vertex2D *vertices, const unsigned short *i
     }
     prof_begin(PROF_2STATE);
     p4sk = P4_SUB_BEGIN();
+    int front_was = display_front_mode;
+    if ((Raster *)render_state[1] == &display_raster && battle_blur(vertices, indices, count))
+        display_front_mode = 1;
     ui_draw_state(byte_colour(vertices[indices ? indices[0] : 0].a));
+    display_front_mode = front_was;
     P4_SUB_END(p4sk, 0x201);
     prof_end(PROF_2STATE);
     /* The PS2 blends these by the alpha the pass before wrote into the frame buffer. On the PSP that byte is the
@@ -1174,8 +1346,10 @@ static int draw_body(int prim, const Vertex2D *vertices, const unsigned short *i
     if (dst_small_frame != cache_frame)
         dst_small_last = dst_small_now, dst_small_now = 0, dst_small_frame = cache_frame;
     int many = p4_dst_alpha_many > 0 && dst_small_last > (unsigned)p4_dst_alpha_many;
-    alpha_mask_low = many ? p4_alpha_mask_coarse : 1;
-    if (!p4_alpha_pixel && (dst_alpha_pass || alpha_writer)) {
+    int crowded = dst_small_last > 8;
+    alpha_mask_low = (crowded && p4_alpha_mask_coarse > 1) ? (unsigned)p4_alpha_mask_coarse : 1;
+    int small_dst = 0;
+    if (dst_alpha_pass || alpha_writer) {
         float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f;
         for (int i = 0; i < count; i++) {
             const Vertex2D *v = &vertices[indices ? indices[i] : i];
@@ -1184,7 +1358,8 @@ static int draw_body(int prim, const Vertex2D *vertices, const unsigned short *i
             if (v->y < y0) y0 = v->y;
             if (v->y > y1) y1 = v->y;
         }
-        if ((x1 - x0) * (y1 - y0) < 640 * 448 / 2) { /* the battle's puffs cover 0.27 of the screen, filters all of it */
+        small_dst = (x1 - x0) * (y1 - y0) < 640 * 448 / 2; /* the battle's puffs cover 0.27 of the screen, filters all of it */
+        if (small_dst) {
             dst_small_now++; /* b284: counted always; skipped when passes are off or the last frame had many */
             /* Noise textures also read these masks: keep them even when screen-feedback passes are skipped. */
             if (!p4_dst_alpha_passes ? (dst_alpha_pass || (alpha_writer && !p4_2d_alpha_masks)) :
@@ -1196,20 +1371,206 @@ static int draw_body(int prim, const Vertex2D *vertices, const unsigned short *i
     }
     prof_begin(PROF_2VERT);
     GuVertex *out = sceGuGetMemory(count * sizeof *out);
+    /* Izanagi rule: a solid quad spanning 0..640 inside a 4:3-proportioned UI scope (e.g.
+       effMiscDrawScreenColor in btlEffectDrawSkyPulse) is a full-screen fade/overlay and
+       always fills 480x272; radial fans (prim == 5) keep the 4:3 aspect so circles stay round. */
+    float saved_uxs = ui_x_scale, saved_uxb = ui_x_bias;
+    if (ui_layout_mode != P4_UI_FILL && !render_state[1] && !rtt_target && prim != 5 && count >= 4 && count <= 6) {
+        float sx0 = 1e9f, sx1 = -1e9f;
+        for (int i = 0; i < count; i++) {
+            float vx = vertices[indices ? indices[i] : i].x;
+            if (vx < sx0) sx0 = vx;
+            if (vx > sx1) sx1 = vx;
+        }
+        if (sx0 <= 1.0f && sx1 >= 639.0f)
+            ui_x_scale = 1.0f, ui_x_bias = 0.0f;
+    }
     for (int i = 0; i < count; i++)
         put_vertex(&out[i], &vertices[indices ? indices[i] : i]);
+    ui_x_scale = saved_uxs, ui_x_bias = saved_uxb;
     prof_end(PROF_2VERT);
     prof_begin(PROF_2FIN);
     p4sk = P4_SUB_BEGIN();
     int finished = ui_draw_finish(gu_prim[prim], count, out);
     P4_SUB_END(p4sk, 0x203);
     prof_end(PROF_2FIN);
+    /* Issue #80: skip dirtying HALF_VRAM between crowded small dst-alpha puffs (e.g. Steamy Bathhouse
+       Hall 11's ~23 heat-shimmer billboards/frame), avoiding ~22 sceGuCopyImage + sceGuTexSync +
+       sceGuTexFlush stalls per frame. Full-screen radial blurs (not small_dst) and any regular RGB
+       draws between passes still mark feedback_dirty so they recapture as needed (#76). */
+    if (finished && feedback_captured && !rtt_target && pixel_mask != 0x00ffffff && feedback_dirty < 2 &&
+        !(crowded && dst_alpha_pass && small_dst)) {
+        float x0 = out[0].x, y0 = out[0].y, x1 = x0, y1 = y0;
+        for (int i = 1; i < count; i++) {
+            if (out[i].x < x0) x0 = out[i].x;
+            if (out[i].x > x1) x1 = out[i].x;
+            if (out[i].y < y0) y0 = out[i].y;
+            if (out[i].y > y1) y1 = out[i].y;
+        }
+        int ix0 = (int)x0, iy0 = (int)y0, ix1 = (int)x1 + 1, iy1 = (int)y1 + 1;
+        if (ix0 < 0) ix0 = 0;
+        if (iy0 < 0) iy0 = 0;
+        if (ix1 > SCREEN_W) ix1 = SCREEN_W;
+        if (iy1 > SCREEN_H) iy1 = SCREEN_H;
+        if (ix0 < ix1 && iy0 < iy1) {
+            if (!feedback_dirty)
+                fb_dx0 = ix0, fb_dy0 = iy0, fb_dx1 = ix1, fb_dy1 = iy1, feedback_dirty = 1;
+            else {
+                if (ix0 < fb_dx0) fb_dx0 = ix0;
+                if (iy0 < fb_dy0) fb_dy0 = iy0;
+                if (ix1 > fb_dx1) fb_dx1 = ix1;
+                if (iy1 > fb_dy1) fb_dy1 = iy1;
+            }
+        }
+    }
     return finished;
 }
 
 int p4_ui_font = 1, p4_ui_sprite = 1; /* b339: on by default (PSP b1332: +0.6..1.2 fps, about -2 ms CPU in the Margaret dialogue) */
 /* Native sprite/glyph state and direct GE strips; enable for PSP image/time A/B before changing the default. */
 int p4_ui_native = 0;
+/* b845 p4_ui_defer (2 since b957; independent of p4_ui_native): sprite and glyph quads (p4_ui_quad_draw) are copied with
+   the state they were asked with and drawn together later, so the 2D state and draw code runs once over all of them.
+   The queue is drawn before anything else reaches the GE or a texture changes: begin_frame (every 3D draw),
+   translucent_flush (other 2D draws, cameras, clears, raster destroy / texel writes, the present). Order is kept.
+   1: one draw a quad, as the immediate path; 2: neighbours with one state and first alpha share a state set and a vertex
+   block (a PRIM a quad); with the GS alpha-test split (two passes) only quads whose boxes do not overlap.
+   0: every quad drawn at once, as b844.
+   PSP (b955_light, 333 MHz, mean drawn tick, 0 -> 2): RUSH in battle 578 37.75 -> 37.21 ms, its command menu 33.21 -> 32.23,
+   Heaven standing 31.29 -> 30.94, running no change (b957: 32.41 / 32.51); battle HUD, camp menu, Status and a dialogue look the same. Prepared lists of the queue
+   (p4_hud_list, branch exp/hud-list-fix) took another 0.10 / 0.30 / 0.69 ms and were left out: 500 lines, and RUSH, the
+   scene below 30 FPS, does not feel them. */
+int p4_ui_defer = 2;
+enum { UIQ_QUADS = 64, UIQ_STATES = 16 };
+typedef struct { int rs[MAX_STATE]; unsigned sky[8], mask; } UiqState;
+typedef struct { GuVertex v[4]; unsigned char state, alpha; } UiqQuad;
+static UiqState *uiq_state;
+static UiqQuad *uiq_quad; /* heap: .bss is full */
+static unsigned uiq_states, uiq_seq, uiq_flushes, uiq_quads, uiq_runs, uiq_sets;
+static int uiq_put(const P4UiVertex *vertices)
+{
+    if (!uiq_quad) {
+        uiq_state = malloc(UIQ_STATES * sizeof *uiq_state);
+        uiq_quad = malloc(UIQ_QUADS * sizeof *uiq_quad);
+        if (!uiq_state || !uiq_quad) {
+            free(uiq_state), free(uiq_quad), uiq_state = 0, uiq_quad = 0;
+            p4_ui_defer = 0;
+            return 0;
+        }
+    }
+    for (int i = 0; i < 4; i++) {
+        float x = vertices[i].u.els.screen.x, y = vertices[i].u.els.screen.y;
+        if (!(x == x && y == y && x < 1e6f && x > -1e6f && y < 1e6f && y > -1e6f)) {
+            nan_2d_dropped++;
+            return 1;
+        }
+    }
+    if (translucent_pending())
+        translucent_flush();
+    if (uiq_n == UIQ_QUADS)
+        uiq_flush();
+    UiqState *s = uiq_n ? &uiq_state[uiq_states - 1] : 0;
+    if (!s || s->mask != pixel_mask || (uiq_seq != sl_state_seq && (memcmp(s->rs, render_state, sizeof s->rs) || memcmp(s->sky, sky_state, sizeof s->sky)))) {
+        if (uiq_n && uiq_states == UIQ_STATES)
+            uiq_flush();
+        if (!uiq_n)
+            uiq_states = 0;
+        s = &uiq_state[uiq_states++];
+        memcpy(s->rs, render_state, sizeof s->rs), memcpy(s->sky, sky_state, sizeof s->sky);
+        s->mask = pixel_mask;
+    }
+    uiq_seq = sl_state_seq;
+    UiqQuad *q = &uiq_quad[uiq_n++];
+    q->state = uiq_states - 1, q->alpha = vertices[0].u.els.colour >> 24;
+    for (int i = 0; i < 4; i++) {
+        const P4UiVertex *v = &vertices[i];
+        GuVertex *o = &q->v[i];
+        o->u = v->u.els.u, o->v = v->u.els.v; /* x the texture's size once it is bound */
+        o->colour = v->u.els.colour;
+        o->x = (v->u.els.screen.x * ui_x_scale + ui_x_bias) * target_sx;
+        o->y = v->u.els.screen.y * target_sy;
+        float z = v->u.els.screen.z;
+        o->z = z <= 0 ? 0 : z >= 65535 ? 65535 : z;
+    }
+    return 1;
+}
+static void uiq_box(const GuVertex *v, float *b)
+{
+    b[0] = b[2] = v[0].x, b[1] = b[3] = v[0].y;
+    for (int i = 1; i < 4; i++) {
+        if (v[i].x < b[0]) b[0] = v[i].x;
+        if (v[i].x > b[2]) b[2] = v[i].x;
+        if (v[i].y < b[1]) b[1] = v[i].y;
+        if (v[i].y > b[3]) b[3] = v[i].y;
+    }
+}
+static void uiq_flush(void)
+{
+    unsigned n = uiq_n;
+    uiq_n = 0; /* begin_frame and the state setup come back here */
+    prof_begin(PROF_2D);
+    unsigned p4sk = P4_SUB_BEGIN(); /* b845: 0x211 the queued quads */
+    if (gate_closed)
+        gate_poll();
+    int saved_rs[MAX_STATE];
+    unsigned saved_sky[8], saved_mask = pixel_mask;
+    memcpy(saved_rs, render_state, sizeof saved_rs), memcpy(saved_sky, sky_state, sizeof saved_sky);
+    int loaded = -1;
+    uiq_flushes++, uiq_quads += n, uiq_sets += uiq_states;
+    for (unsigned i = 0, k; i < n; i += k) {
+        const UiqQuad *q = &uiq_quad[i];
+        k = 1;
+        if (loaded != q->state) {
+            const UiqState *s = &uiq_state[loaded = q->state];
+            memcpy(render_state, s->rs, sizeof s->rs), memcpy(sky_state, s->sky, sizeof s->sky);
+            pixel_mask = s->mask;
+            sl_state_dirty = 1;
+        }
+        if (p4_ui_defer >= 2 && !gs_alpha_zb_only()) {
+            int split = gs_alpha_fb_only();
+            float box[16][4];
+            if (split)
+                uiq_box(q->v, box[0]);
+            while (i + k < n && (!split || k < 16) && q[k].state == q->state && q[k].alpha == q->alpha) {
+                if (split) {
+                    float *b = box[k];
+                    unsigned j = 0;
+                    uiq_box(q[k].v, b);
+                    while (j < k && (b[0] >= box[j][2] || b[2] <= box[j][0] || b[1] >= box[j][3] || b[3] <= box[j][1]))
+                        j++;
+                    if (j < k)
+                        break;
+                }
+                k++;
+            }
+        }
+        if (!list_room_id(LK_2D, (const void *)render_state[1], 0, 4 * k))
+            continue;
+        ui_draw_state(q->alpha);
+        GuVertex *out = sceGuGetMemory(4 * k * sizeof *out), *o = out;
+        float tw = texture_w, th = texture_h;
+        for (unsigned j = 0; j < k; j++)
+            for (int c = 0; c < 4; c++, o++)
+                *o = q[j].v[c], o->u *= tw, o->v *= th;
+        ui_run = k;
+        ui_draw_finish(GU_TRIANGLE_STRIP, 4, out);
+        ui_run = 1;
+        uiq_runs++;
+    }
+    memcpy(render_state, saved_rs, sizeof saved_rs), memcpy(sky_state, saved_sky, sizeof saved_sky);
+    pixel_mask = saved_mask;
+    sl_state_dirty = 1;
+    if (feedback_captured)
+        feedback_dirty = 2;
+    P4_SUB_END(p4sk, 0x211);
+    prof_end(PROF_2D);
+}
+static void uiq_report(void)
+{
+    if (p4_ui_defer || uiq_flushes)
+        p4_log("ui defer %d: flushes %u quads %u states %u draws %u per window\n", p4_ui_defer, uiq_flushes, uiq_quads, uiq_sets, uiq_runs);
+    uiq_flushes = uiq_quads = uiq_sets = uiq_runs = 0;
+}
 static int p4_ui_quad_body(const P4UiVertex *vertices);
 int p4_ui_quad_draw(const P4UiVertex *vertices)
 {
@@ -1240,6 +1601,8 @@ static int p4_ui_quad_body(const P4UiVertex *vertices)
         }
         return draw(4, fallback, 0, 4);
     }
+    if (p4_ui_defer && !rtt_target && !p4_exp_ge_time && uiq_put(vertices))
+        return 1;
     prof_begin(PROF_2D);
     if (gate_closed)
         gate_poll();
@@ -1279,7 +1642,7 @@ static int p4_ui_quad_body(const P4UiVertex *vertices)
         out[i].u = v->u.els.u * texture_w;
         out[i].v = v->u.els.v * texture_h;
         out[i].colour = v->u.els.colour;
-        out[i].x = v->u.els.screen.x * target_sx;
+        out[i].x = (v->u.els.screen.x * ui_x_scale + ui_x_bias) * target_sx;
         out[i].y = v->u.els.screen.y * target_sy;
         float z = v->u.els.screen.z;
         out[i].z = z <= 0 ? 0 : z >= 65535 ? 65535 : z;
@@ -1295,6 +1658,8 @@ static int p4_ui_quad_body(const P4UiVertex *vertices)
         result = ui_draw_finish(GU_TRIANGLE_STRIP, 4, out);
     }
     prof_end(PROF_2FIN);
+    if (feedback_captured && !rtt_target && pixel_mask != 0x00ffffff)
+        feedback_dirty = 2;
     ge_time_end(timed, GT_UIQ);
     prof_end(PROF_2D);
     return result;
@@ -1339,7 +1704,7 @@ int p4_prim_merge = 1;
 enum { PM_MAX = 64 };
 static Vertex2D *pm_vertices;
 static unsigned short *pm_indices;
-static unsigned pm_runs, pm_quads, pm_single;
+static unsigned pm_runs, pm_quads, pm_single, pm_in_place;
 static int pm_finite(const Vertex2D *v)
 {
     for (int i = 0; i < 4; i++)
@@ -1350,6 +1715,15 @@ static int pm_finite(const Vertex2D *v)
 void *p4_ot_prim_draw(void *node)
 {
     unsigned *n = node;
+    if (p4_skip_2d_now(1)) { /* b846: nothing is drawn this tick; the run ends where the drawn one would */
+        unsigned *end = n;
+        for (unsigned *next = (unsigned *)n[0]; next; next = (unsigned *)next[0]) {
+            if (((unsigned short *)next)[12] != 11 || end[3] || next[2])
+                break;
+            end = next;
+        }
+        return end;
+    }
     if (!p4_prim_merge || n[7] != 4 || n[9] != 4 || p4_probe_2d || (Raster *)render_state[1] == &display_raster ||
         pixel_mask == 0x00ffffff || !pm_finite((const Vertex2D *)n[8]))
         return 0;
@@ -1364,23 +1738,31 @@ void *p4_ot_prim_draw(void *node)
         pm_single++;
         return 0;
     }
-    if (!pm_vertices && !(pm_vertices = memalign(16, PM_MAX * 4 * sizeof *pm_vertices)))
+    /* b846: quads that already lie one after another (the field filter's grid) are drawn from where they are */
+    const Vertex2D *run = (const Vertex2D *)n[8];
+    int in_place = p4_prim_merge > 1;
+    unsigned *c = n;
+    for (int j = 0; in_place && j < k; j++, c = (unsigned *)c[0])
+        in_place = (const Vertex2D *)c[8] == run + j * 4;
+    pm_in_place += in_place != 0;
+    if (!in_place && !pm_vertices && !(pm_vertices = memalign(16, PM_MAX * 4 * sizeof *pm_vertices)))
         return 0;
     if (!pm_indices && !(pm_indices = malloc(PM_MAX * 6 * sizeof *pm_indices)))
         return 0;
     unsigned *q = n;
     for (int j = 0; j < k; j++, q = (unsigned *)q[0]) {
-        memcpy(&pm_vertices[j * 4], (const Vertex2D *)q[8], 4 * sizeof *pm_vertices);
+        if (!in_place)
+            memcpy(&pm_vertices[j * 4], (const Vertex2D *)q[8], 4 * sizeof *pm_vertices);
         unsigned short b = (unsigned short)(j * 4), *x = &pm_indices[j * 6];
         x[0] = b, x[1] = b + 1, x[2] = b + 2, x[3] = b + 2, x[4] = b + 1, x[5] = b + 3; /* the strip's two triangles */
     }
-    draw(3, pm_vertices, pm_indices, k * 6);
+    draw(3, in_place ? run : pm_vertices, pm_indices, k * 6);
     pm_runs++, pm_quads += k;
     return last;
 }
 void p4_prim_merge_report(void)
 {
-    p4_log("prim merge %d: runs %u quads %u single %u per 256 frames\n", p4_prim_merge, pm_runs, pm_quads, pm_single);
-    pm_runs = pm_quads = pm_single = 0;
+    p4_log("prim merge %d: runs %u quads %u single %u in place %u per 256 frames\n", p4_prim_merge, pm_runs, pm_quads, pm_single, pm_in_place);
+    pm_in_place = pm_runs = pm_quads = pm_single = 0;
 }
 

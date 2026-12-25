@@ -3,13 +3,13 @@
    few ms). Files skin/<key>.bin in the game folder. The key hashes everything the build reads: bind positions,
    normals, UVs, prelight, bone indices and weights, skinToBone, each mesh's indices, material opacity (alpha 255) and
    texture opacity, the bone count, lit/nrm, sample (skin_geometry's vertex hash XOR the build switches: sticky, regroup,
-   pack, palette, strip, strip_pack, wsplit, nocolour, flat, mesh_override), a zero word (b528: was
+   pack, palette, strip, strip_pack, wsplit, nocolour, flat), a zero word (b528: was
    p4_mesh_strip_pack), p4_alpha_x2 (double_colour), the struct sizes and
    P4_SKIN_CODE: b515, a hash of the code the entry comes from (tools/psp_link.py skin_code_hash: skin.h,
    skin_disk.h, mesh.h's double_colour and normal_s8), so the files outlive builds that leave skinning alone (b514
    keyed the build number: every EBOOT built every character again).
    Only entries in the default shape are kept: every batch replaced by its weight groups and every group flat (no
-   index list); far, simplified, override and capture builds always build. 0: always build, as b513.
+   index list); far builds always build. 0: always build, as b513.
    Included by skin.h before skin_geometry; p4_skin_disk and the counters are in rwsky.c (its report comes first). */
 enum { SKIN_DISK_MAGIC = 0x4b533450 /* 'P4SK' */, SKIN_DISK_VERSION = 2 /* b535: 16-bit colour groups */, SKIN_DISK_END = 0x444e4553 /* 'SEND' */ };
 extern const int p4_build_number;
@@ -24,7 +24,7 @@ static unsigned skin_disk_code(void)
 
 static int skin_disk_usable(void)
 {
-    return p4_skin_disk && !skin_bones_now && !skin_simplify_now && !p4_mesh_override && !p4_mesh_capture && !p4_batch_stats &&
+    return p4_skin_disk && !skin_bones_now && !p4_batch_stats &&
            p4_skin_drop_original && p4_skin_flat;
 }
 
@@ -42,7 +42,9 @@ static void skin_disk_hash(unsigned h[2], const void *data, unsigned bytes)
     h[0] = a, h[1] = b;
 }
 
-static void skin_disk_key(const Geometry *g, const Skin *skin, int nbones, int lit, int nrm, unsigned sample, unsigned key[2])
+/* fading (0: not asked): the key the same model has while its materials are translucent; b880: a Persona's first draw is in
+   its fade in, its materials are still opaque when it is loaded */
+static void skin_disk_key(const Geometry *g, const Skin *skin, int nbones, int lit, int nrm, unsigned sample, unsigned key[2], unsigned fading[2])
 {
     int nv = g->numVertices, nb = nbones < skin->numBones ? nbones : skin->numBones;
     unsigned h[2] = { 2166136261u, 5381 };
@@ -66,6 +68,9 @@ static void skin_disk_key(const Geometry *g, const Skin *skin, int nbones, int l
     const Mesh *mesh = (const Mesh *)((const char *)header + sizeof(MeshHeader) + header->firstMeshOffset);
     unsigned mh[2] = { header->flags, header->numMeshes };
     skin_disk_hash(h, mh, sizeof mh);
+    for (int m = 0; m < header->numMeshes; m++)
+        skin_disk_hash(h, mesh[m].indices, mesh[m].numIndices * 2);
+    unsigned f[2] = { h[0], h[1] };
     for (int m = 0; m < header->numMeshes; m++) {
         void **texture = mesh[m].material->texture;
         /* regroup reads these; of the colour only alpha == 255 (b530: the whole colour gave a fading model a new file
@@ -73,9 +78,12 @@ static void skin_disk_key(const Geometry *g, const Skin *skin, int nbones, int l
         unsigned mm[3] = { (unsigned)mesh[m].numIndices, (unsigned)(mesh[m].material->colour >> 24 == 255),
                            (unsigned)raster_opaque(texture ? (const Raster *)*texture : 0) };
         skin_disk_hash(h, mm, sizeof mm);
-        skin_disk_hash(h, mesh[m].indices, mesh[m].numIndices * 2);
+        mm[1] = 0;
+        skin_disk_hash(f, mm, sizeof mm);
     }
     key[0] = h[0], key[1] = h[1];
+    if (fading)
+        fading[0] = f[0], fading[1] = f[1];
 }
 
 /* files of other skin code are never read again: the folder is emptied when skin/build holds another code hash */
@@ -211,22 +219,12 @@ static const void *skin_disk_take(const unsigned char **at, const unsigned char 
     return p;
 }
 
-/* e (empty, its identity fields set) filled from the file; 0 when there is none or it does not check out */
-static int skin_disk_read(SkinGeometry *e, const unsigned key[2], int nbones)
+/* e (empty, its identity fields set) filled from a file's bytes; 0 when they do not check out */
+static int skin_disk_unpack(SkinGeometry *e, const unsigned char *file, int size, const unsigned key[2], int nbones)
 {
-    unsigned t0 = sceKernelGetSystemTimeLow();
-    SceUID fd = sceIoOpen(skin_disk_path(key), PSP_O_RDONLY, 0);
-    if (fd < 0) {
-        skin_disk_misses++;
-        return 0;
-    }
-    int size = sceIoLseek32(fd, 0, PSP_SEEK_END);
-    unsigned char *file = size > (int)sizeof(SkinDiskHead) && size < (4 << 20) ? malloc(size) : 0;
-    int ok = file && sceIoLseek32(fd, 0, PSP_SEEK_SET) == 0 && sceIoRead(fd, file, size) == size;
-    sceIoClose(fd);
-    const unsigned char *at = file, *end = file + (ok ? size : 0);
-    const SkinDiskHead *head = ok ? skin_disk_take(&at, end, sizeof *head) : 0;
-    ok = head && head->magic == SKIN_DISK_MAGIC && head->version == SKIN_DISK_VERSION && head->key[0] == key[0] &&
+    const unsigned char *at = file, *end = file + size;
+    const SkinDiskHead *head = skin_disk_take(&at, end, sizeof *head);
+    int ok = head && head->magic == SKIN_DISK_MAGIC && head->version == SKIN_DISK_VERSION && head->key[0] == key[0] &&
          head->key[1] == key[1] && head->batches > 0 && head->batches < 4096 && (int)head->nradius == nbones;
     if (ok) {
         e->packed = head->packed;
@@ -286,13 +284,30 @@ static int skin_disk_read(SkinGeometry *e, const unsigned key[2], int nbones)
     if (tail)
         memcpy(&end_word, tail, 4);
     ok = tail && end_word == SKIN_DISK_END && at == end;
-    unsigned bytes = ok ? head->bytes : 0; /* head lives in file */
-    free(file);
     if (ok) {
-        e->bytes = bytes;
+        e->bytes = head->bytes;
         skin_ge_bytes += e->bytes;
+        e->key[0] = key[0], e->key[1] = key[1];
         skin_disk_hits++;
     }
+    return ok;
+}
+
+/* the same from the memory stick; 0 when there is no file or it does not check out */
+static int skin_disk_read(SkinGeometry *e, const unsigned key[2], int nbones)
+{
+    unsigned t0 = sceKernelGetSystemTimeLow();
+    SceUID fd = sceIoOpen(skin_disk_path(key), PSP_O_RDONLY, 0);
+    if (fd < 0) {
+        skin_disk_misses++;
+        return 0;
+    }
+    int size = sceIoLseek32(fd, 0, PSP_SEEK_END);
+    unsigned char *file = size > (int)sizeof(SkinDiskHead) && size < (4 << 20) ? malloc(size) : 0;
+    int ok = file && sceIoLseek32(fd, 0, PSP_SEEK_SET) == 0 && sceIoRead(fd, file, size) == size;
+    sceIoClose(fd);
+    ok = ok && skin_disk_unpack(e, file, size, key, nbones);
+    free(file);
     skin_disk_us += sceKernelGetSystemTimeLow() - t0;
     return ok;
 }

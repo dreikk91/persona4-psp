@@ -33,7 +33,7 @@ def validate_elf(elf):
 BUILD_TOOLS = ('psp_census', 'psp_vu0', 'psp_data_census', 'psp_make_data',
                'psp_ptr_proof', 'psp_xref', 'psp_link', 'psp_link_census',
                'psp_reasm', 'psp_address_audit', 'psp_hw_debug', 'psp_build',
-               'psp_prepare', 'extract_elf', 'psp_strips', 'psp_clut', 'psp_static_pack', 'psp_meshopt', 'psp_disc', 'psp_sprites', 'psp_icons')
+               'psp_prepare', 'extract_elf', 'psp_strips', 'psp_clut', 'psp_static_pack', 'psp_skin_pack', 'psp_order', 'psp_meshopt', 'psp_disc', 'psp_sprites', 'psp_icons')
 WORKER_SCRIPTS = {'psp_census.py', 'psp_ptr_proof.py', 'psp_link.py',
                   'psp_make_data.py', 'psp_address_audit.py', 'psp_hw_debug.py', 'psp_strips.py', 'psp_clut.py', 'psp_static_pack.py', 'psp_sprites.py', 'psp_icons.py'}
 TOOLS = ('psp-gcc', 'psp-nm', 'psp-as', 'psp-ld', 'psp-objcopy', 'psp-objdump',
@@ -588,6 +588,9 @@ def _build_eboot(iso, bundle, pspdev=None, cache=None, archive=None):
         env = os.environ.copy()
         env.update(PSPDEV=str(compiler), PYTHONUNBUFFERED='1', PYTHONIOENCODING='utf-8')
         env['PATH'] = str(compiler / 'bin') + os.pathsep + env.get('PATH', '')
+        helper = bundle / 'helpers/p4meshopt.dll'
+        if helper.is_file():
+            env['P4_MESHOPT'] = str(helper)
         print(f'Local build cache: {job}', flush=True)
         with (job / 'build.log').open('w', encoding='utf-8') as log:
             run_stage(workspace, 'psp_census.py', ['--compile'], env, log)
@@ -600,9 +603,6 @@ def _build_eboot(iso, bundle, pspdev=None, cache=None, archive=None):
             run_stage(workspace, 'psp_strips.py', ['--iso', iso, '--static'], env, log)
             run_stage(workspace, 'psp_clut.py', ['--iso', iso], env, log)
             run_stage(workspace, 'psp_sprites.py', ['--iso', iso], env, log)  # b512: prescaled 2D images
-            helper = bundle / 'helpers/p4meshopt.dll'
-            if helper.is_file():
-                env['P4_MESHOPT'] = str(helper)
             run_stage(workspace, 'psp_static_pack.py', ['--iso', iso], env, log)
             run_stage(workspace, 'psp_icons.py', ['--iso', iso], env, log)  # ICON0/PIC1 from the title screen
             run_stage(workspace, 'psp_hw_debug.py', ['--release', '--asset-packs', workspace / 'build/psp_dist/PSP/GAME/P4', '--out', release], env, log)

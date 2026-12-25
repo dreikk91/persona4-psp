@@ -8,7 +8,7 @@
 
 #include "paths.h"
 #define SECTOR 0x800
-#define NUM_CONTAINERS 4
+#define NUM_CONTAINERS 2
 #define NUM_HANDLES 16
 #define PART (1 << 30) /* containers are cut into parts: PPSSPP cannot seek past 2 GB */
 #define MAX_PARTS 4
@@ -17,10 +17,10 @@ void p4_log(const char *fmt, ...);
 void p4_backtrace(void);
 
 typedef struct { unsigned hash, where, size; } Row;
-typedef struct { int used, container; long long offset; unsigned size; int stat; } Handle;
+typedef struct { int used, container; long long offset; unsigned size; int stat; unsigned hash; } Handle;
 
 extern volatile unsigned p4_io_epoch;
-static const char *const containers[NUM_CONTAINERS] = { "DATA", "BTL", "ENV", "BGM" };
+static const char *const containers[NUM_CONTAINERS] = { "DATA", "BTL" };
 static SceUID fds[NUM_CONTAINERS][MAX_PARTS]; /* fd + 1, opened on first read; 0 = not open yet */
 static unsigned fd_epoch[NUM_CONTAINERS][MAX_PARTS];
 static Row *rows;
@@ -162,6 +162,7 @@ Handle *func_004c85a0(const char *name, int mode)
             h->container = row->where & 7;
             h->offset = (long long)(row->where >> 3) * SECTOR;
             h->size = row->size;
+            h->hash = hash;
             h->stat = 1;
             pspSdkEnableInterrupts(state);
             return h;
@@ -268,6 +269,8 @@ int func_004c9010(Handle *h, int sectors, void *buffer)
         return 0;
     }
     sceKernelDcacheWritebackRange(buffer, sectors * SECTOR);
+    extern void spk_file_read(const void *buffer, unsigned bytes, unsigned path); /* b883 skin_pack.h */
+    spk_file_read(buffer, sectors * SECTOR, h->hash);
     h->stat = 3;
     sceKernelSignalSema(io_lock, 1);
     return sectors;

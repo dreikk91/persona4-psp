@@ -769,9 +769,10 @@ static void text(int x, int y, unsigned color, const char *s)
 
 static unsigned buttons_now(void)
 {
+    extern unsigned p4_pad_remap(unsigned buttons);
     SceCtrlData pad;
     sceCtrlPeekBufferPositive(&pad, 1);
-    unsigned b = pad.Buttons;
+    unsigned b = p4_pad_remap(pad.Buttons);
     if (p4_pad_reads) { /* psp_press.py can drive the menu too */
         p4_pad_reads--;
         b |= p4_pad_press;

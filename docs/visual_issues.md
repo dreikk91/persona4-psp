@@ -187,6 +187,18 @@ Differences between the PSP port and the PS2 original that the user has seen on 
 
 ## Fixed
 
+### Battle: the portrait in the all-out attack prompt flickers (seen 2026-12-24 on b890, fixed b891)
+
+- **Where:** "Aha! Is this our chance?" and the other party members' prompts: the bust is missing in about half of the
+  shown frames (PSP b890, battle 518: 6 of 10), everything around it stays.
+- **Cause (GE dumps ge_0078 with the bust, ge_0079-0082 without):** the draw is in both, with the same vertices, texture
+  and tests; without the bust the GE's UV scale and offset are -infinity. That is the mark `p4_uv_list` (b848) puts into
+  a list being recorded, to find those words later. Only the kept copy got real values; the words in the frame itself
+  kept the mark. A list that is kept shows this for one frame. The bust reaches past the screen, is cut on the CPU and is
+  refused every time, so it was recorded, and drawn without its texture, again and again.
+- **Fix:** the frame's own words get the real scale and offset as soon as the recording ends, kept or refused, for plain
+  lists and for the pack's. PSP b891, same prompt: present in 27 of 27 shown frames.
+
 ### Hero's room curtains lose every other triangle (4/16 evening, fixed b818, device check of b818 pending)
 
 - **Where:** field 7 room 2 at night (rain), the curtains left and right of the window: a dark sawtooth over the left

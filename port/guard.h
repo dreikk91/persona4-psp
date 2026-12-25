@@ -10,7 +10,11 @@
 /* b387 guard cut census (p4_guard_census 1): which geometries the CPU cuts, with the longest model-space edge of a
    cut triangle, the nearest view depth (clip w) of its vertices: what an offline tessellation must reach for each
    (Crisis Core: tessellated floor, GE BOUNDINGBOX + BJUMP, no CPU cut). Logged every 256 frames, biggest first. */
+#ifdef P4_HW_PROFILE
 int p4_guard_census = 1;
+#else
+#define p4_guard_census 0
+#endif
 static Geometry *draw_geometry; /* the atomic's geometry while its own arrays are drawn, else 0 (mesh.h sets it) */
 enum { GC_SLOTS = 64 };
 typedef struct { const Geometry *g; unsigned cuts, frames_seen, last_frame, verts, tris; float edge, depth; char name[24]; } GuardCensus;
@@ -316,7 +320,11 @@ static struct { unsigned key[18]; float w[5][4], len[5]; Mat4 vp; int known; flo
 /* b740 p4_move_census (profiling builds): does each camera's view really change from one drawn frame to the next?
    Per camera (up to 4): frames seen, frames whose view (rows, position, near, far) differs from that camera's previous
    frame, the largest position step and the largest change of a rotation element. */
+#ifdef P4_HW_PROFILE
 int p4_move_census = 1;
+#else
+#define p4_move_census 0
+#endif
 typedef struct { const void *cam; float m[17]; unsigned last, frames, changed, pos_only, rot_only; float dpos, drot; } CamWatch;
 static CamWatch cam_watch[4];
 static void cam_watch_note(const unsigned *key)
@@ -417,7 +425,12 @@ P4_HOT static int guard_sphere_world(const Matrix *model, const float *sphere, f
 /* b700 p4_guard_trace_nv N + p4_guard_trace_left K (poke both): the next K arrays of N vertices log why they are or
    are not guarded: the sphere in model and world space, the model's stretch, each band plane's distance against the
    scaled radius. Diagnostic only. */
-int p4_guard_trace_nv = 0, guard_trace_left = 0;
+int guard_trace_left = 0;
+#ifdef P4_HW_PROFILE
+int p4_guard_trace_nv = 0;
+#else
+#define p4_guard_trace_nv 0
+#endif
 static void guard_sphere_trace(const Matrix *model, const float *sphere, float near, int box_mode, int guarded, int small_enough, int clip_on)
 {
     if (!sphere) {
@@ -681,6 +694,20 @@ static unsigned draw_alpha_reference(unsigned test)
     unsigned ref = (test >> 4 & 0xff) << 1;
     return ref > 255 ? 255 : ref;
 }
+/* b865: draw_tested's choice by the alpha bounds (TEST_1 GEQUAL/GREATER, a second pass due): 1 every pixel passes (one
+   pass), 2 every pixel fails (afail 1: one untested pass, no depth), 0 two passes. t: the texture's lowest alpha, v/vhi
+   the vertex bounds. p4_skin_alpha_patch asks it for other material alphas (sk_alpha_note). */
+static int tested_class(int atst, int afail, int aref, unsigned t, unsigned v, unsigned vhi)
+{
+    unsigned lowest = t == 255 && v == 255 ? 255 : t * v >> 8;
+    unsigned highest = bound_alpha_max * vhi + 254;
+    highest = (highest + (highest >> 8)) >> 8 > 255 ? 255 : (highest + (highest >> 8)) >> 8; /* rounded up */
+    if (atst == 5 ? lowest >= (unsigned)aref : lowest > (unsigned)aref)
+        return 1;
+    if (p4_gs_mesh_alpha && afail == 1 && (atst == 5 ? highest < (unsigned)aref : highest <= (unsigned)aref))
+        return 2;
+    return 0;
+}
 static void draw_tested(int prim, int vtype, int count, const void *indices, const void *vertices)
 {
     unsigned test = sky_state[3];
@@ -724,13 +751,11 @@ static void draw_tested(int prim, int vtype, int count, const void *indices, con
                 v = lo, vhi = hi;
             else
                 v = vertex_alpha_min();
-            unsigned lowest = t == 255 && v == 255 ? 255 : t * v >> 8;
-            unsigned highest = bound_alpha_max * vhi + 254;
-            highest = (highest + (highest >> 8)) >> 8 > 255 ? 255 : (highest + (highest >> 8)) >> 8; /* rounded up */
-            if (atst == 5 ? lowest >= (unsigned)aref : lowest > (unsigned)aref) {
+            int by = tested_class(atst, afail, aref, t, v, vhi);
+            if (by == 1) {
                 tested_opaque++;
                 second = 0;
-            } else if (p4_gs_mesh_alpha && afail == 1 && (atst == 5 ? highest < (unsigned)aref : highest <= (unsigned)aref)) {
+            } else if (by == 2) {
                 tested_allfail++; /* every pixel fails: FB_ONLY paints them all, no depth */
                 st_alpha_func(GU_ALWAYS, 0);
                 st_depth_mask(GU_TRUE);
@@ -845,9 +870,9 @@ static void draw_guarded_chunks(int prim, const unsigned short *idx, int nidx, c
     /* b143: chunk by chunk (one class lookup, no divide per triangle); a chunk inside the band of a triangle list is
        its own index range, copied whole (p4_guard_loop2). The order of the kept indices is unchanged. */
     int per = chunk_class ? chunk_tris : triangles;
-    for (int first = 0; first < triangles; first += per) {
+    for (int first = 0, block = 0; first < triangles; first += per, block++) {
     int last = first + per < triangles ? first + per : triangles;
-    int cls = chunk_class ? chunk_class[first / per] : 1;
+    int cls = chunk_class ? chunk_class[block] : 1;
     if (cls == 2) /* the whole run off screen */
         continue;
     if (runs && cls == 0) {
@@ -915,22 +940,6 @@ static void draw_guarded_chunks(int prim, const unsigned short *idx, int nidx, c
             guard_dropped++;
             continue;
         }
-        if (p4_guard_near_drop && ((ca | cb | cc) & 1)) { /* b500: crosses the near plane */
-            /* b506: dropped whole only when a corner is closer than p4_guard_near_ratio % of the near plane; the rest
-               is cut there as before. Histogram of the nearest corner, in tenths of the near plane. */
-            float wa = guard_clip[a][3], wb = guard_clip[b][3], wc = guard_clip[c][3];
-            float wmin = wa < wb ? (wa < wc ? wa : wc) : (wb < wc ? wb : wc);
-            int bucket = wmin <= 0 ? 0 : (int)(wmin * 10 / near) + 1;
-            guard_near_hist[bucket > 11 ? 11 : bucket]++;
-            int in_front = (ca & 1) + (cb & 1) + (cc & 1);
-            /* b508 mode 2: dropped when two corners are in front of the near plane (clipping would leave a small
-               triangle, not a quad). PCSX2 GS dumps of the 4/17 living room: the PS2's near-clipped cupboard pieces
-               come out zero-area; the wall it keeps has corners behind the eye. */
-            if (p4_guard_near_drop == 2 ? in_front >= 2 : wmin < near * p4_guard_near_ratio * 0.01f) {
-                guard_near_dropped++;
-                continue;
-            }
-        }
         { /* wholly beyond one edge of the screen (x or y past +-w): invisible, nothing to cut (PS2RC drops these too) */
             const float *pa = guard_clip[a], *pb = guard_clip[b], *pc = guard_clip[c];
             if ((pa[0] > pa[3] && pb[0] > pb[3] && pc[0] > pc[3]) || (pa[0] < -pa[3] && pb[0] < -pb[3] && pc[0] < -pc[3]) ||
@@ -938,10 +947,6 @@ static void draw_guarded_chunks(int prim, const unsigned short *idx, int nidx, c
                 guard_offscreen++;
                 continue;
             }
-        }
-        if (p4_guard_near_ge && ((ca | cb | cc) & 1)) {
-            guard_near_ge++;
-            goto keep_triangle;
         }
         prof_begin(PROF_GCLIP);
         ClipVertex tri[3];
@@ -1054,13 +1059,13 @@ enum { GUARD_BOX_SLOTS = 256, GUARD_MAX_CHUNKS = 4096 };
 /* triangles a chunk (b143: a switch; 32 before). b142 Heaven per frame: 65 chunks inside, 78 partial, 57 off screen */
 int p4_guard_chunk = 8, p4_guard_loop2 = 1; /* b143 Heaven CPU: 32 -> 57.1 ms, 16 -> 56.6, 8 -> 56.1 */
 static int guard_chunk_now(void) { return p4_guard_chunk < 8 ? 8 : p4_guard_chunk > 256 ? 256 : p4_guard_chunk; }
-/* model-space boxes (min xyz, max xyz) of runs of GUARD_CHUNK triangles of a cache entry, built from the entry's own
+/* model-space boxes (centre xyz1, half size xyz0) of runs of GUARD_CHUNK triangles of a cache entry, built from the entry's own
    vertices, so they always match what the entry draws; valid while the entry keeps its key and build frame */
-typedef struct { const void *slot; unsigned key, built, used; int n, cap, chunk; float *box, *rad; } GuardBoxes;
+typedef struct { const void *slot; unsigned key, built, used; int n, cap, chunk; float *box; } GuardBoxes;
 static unsigned guard_box_tick;
 static GuardBoxes *guard_boxes;
 static const float *guard_slot_boxes(const void *slot, unsigned key, unsigned built, int prim, const unsigned short *idx, int nidx,
-                                     const void *vertices, int vtype, int *count, const float **rad)
+                                     const void *vertices, int vtype, int *count)
 {
     int chunk = guard_chunk_now();
     int tris = prim == GU_TRIANGLE_STRIP ? nidx - 2 : nidx / 3, n = (tris + chunk - 1) / chunk;
@@ -1078,7 +1083,6 @@ static const float *guard_slot_boxes(const void *slot, unsigned key, unsigned bu
             e = &set[w];
     if (e && e->key == key && e->built == built && e->n == n && e->chunk == chunk && e->box) {
         e->used = guard_box_tick;
-        *rad = e->rad;
         return e->box;
     }
     if (e)
@@ -1097,18 +1101,17 @@ static const float *guard_slot_boxes(const void *slot, unsigned key, unsigned bu
     e->used = guard_box_tick;
     if (e->cap < n) {
         free(e->box);
-        e->box = malloc(n * 7 * sizeof(float)); /* 6 box floats a chunk, then one radius a chunk */
+        e->box = memalign(16, n * 8 * sizeof(float));
         e->cap = e->box ? n : 0;
         if (!e->box) {
             e->slot = 0;
             return 0;
         }
     }
-    e->rad = e->box + n * 6;
     int lit = (vtype & GU_NORMAL_8BIT) != 0, stride = lit ? sizeof(Vertex3DN) : sizeof(Vertex3D);
     const char *pos = (const char *)vertices + (lit ? offsetof(Vertex3DN, x) : offsetof(Vertex3D, x));
     for (int j = 0; j < n; j++) {
-        float *b = e->box + j * 6;
+        float *b = e->box + j * 8;
         b[0] = b[1] = b[2] = 1e30f;
         b[3] = b[4] = b[5] = -1e30f;
         int first = j * chunk, last = first + chunk < tris ? first + chunk : tris;
@@ -1120,27 +1123,18 @@ static const float *guard_slot_boxes(const void *slot, unsigned key, unsigned bu
                 if (p[a] > b[3 + a]) b[3 + a] = p[a];
             }
         }
-        /* b199 p4_guard_small: the largest triangle of the chunk, as the radius of a sphere round its centroid */
-        float r2 = 0;
-        for (int t = first; t < last; t++) {
-            int at = prim == GU_TRIANGLE_STRIP ? t : t * 3;
-            const float *c[3];
-            for (int k = 0; k < 3; k++)
-                c[k] = (const float *)(pos + idx[at + k] * stride);
-            float m[3];
-            for (int a = 0; a < 3; a++)
-                m[a] = (c[0][a] + c[1][a] + c[2][a]) * (1.0f / 3);
-            for (int k = 0; k < 3; k++) {
-                float dx = c[k][0] - m[0], dy = c[k][1] - m[1], dz = c[k][2] - m[2], d = dx * dx + dy * dy + dz * dz;
-                if (d > r2)
-                    r2 = d;
-            }
+        /* b842: two aligned VFPU vectors. Descend so writing h[a] cannot overwrite
+           a maximum still needed by the next axis. Camera changes only affect the planes. */
+        for (int a = 2; a >= 0; a--) {
+            float lo = b[a], hi = b[3 + a];
+            b[a] = (lo + hi) * 0.5f;
+            b[4 + a] = (hi - lo) * 0.5f;
         }
-        e->rad[j] = sqrtf(r2);
+        b[3] = 1.0f;
+        b[7] = 0.0f;
     }
     e->slot = slot, e->key = key, e->built = built, e->n = n, e->chunk = chunk;
     guard_box_builds++;
-    *rad = e->rad;
     return e->box;
 }
 
@@ -1169,27 +1163,19 @@ static void guard_boxes_vfpu(const float *box, int n, const float bp[5][4], cons
         near_q[i] = sp[0][i];
         near_q[4 + i] = i < 3 ? fabsf(sp[0][i]) : 0;
     }
-    static const float half = 0.5f;
     __asm__ volatile(
         "lv.q    C400, 0(%[ms])\n lv.q C410, 16(%[ms])\n lv.q C420, 32(%[ms])\n lv.q C430, 48(%[ms])\n"
         "lv.q    C500, 0(%[as])\n lv.q C510, 16(%[as])\n lv.q C520, 32(%[as])\n lv.q C530, 48(%[as])\n"
         "lv.q    C600, 0(%[mb])\n lv.q C610, 16(%[mb])\n lv.q C620, 32(%[mb])\n lv.q C630, 48(%[mb])\n"
         "lv.q    C700, 0(%[ab])\n lv.q C710, 16(%[ab])\n lv.q C720, 32(%[ab])\n lv.q C730, 48(%[ab])\n"
         "lv.q    C300, 0(%[nq])\n lv.q C310, 16(%[nq])\n"
-        "lv.s    S320, 0(%[half])\n"
         :
-        : [ms] "r"(ms), [as] "r"(as), [mb] "r"(mb), [ab] "r"(ab), [nq] "r"(near_q), [half] "r"(&half)
+        : [ms] "r"(ms), [as] "r"(as), [mb] "r"(mb), [ab] "r"(ab), [nq] "r"(near_q)
         : "memory");
-    for (int i = 0; i < n; i++, box += 6) {
+    for (int i = 0; i < n; i++, box += 8) {
         __asm__ volatile(
-            "lv.s    S200, 0(%[b])\n lv.s S201, 4(%[b])\n lv.s S202, 8(%[b])\n"
-            "lv.s    S210, 12(%[b])\n lv.s S211, 16(%[b])\n lv.s S212, 20(%[b])\n"
-            "vadd.t  C220, C200, C210\n"
-            "vsub.t  C230, C210, C200\n"
-            "vscl.t  C220, C220, S320\n"
-            "vscl.t  C230, C230, S320\n"
-            "vone.s  S223\n"
-            "vzero.s S233\n"
+            "lv.q    C220, 0(%[b])\n"
+            "lv.q    C230, 16(%[b])\n"
             "vtfm4.q C000, E400, C220\n"
             "vtfm4.q C010, E500, C230\n"
             "vadd.q  C020, C000, C010\n"
@@ -1234,7 +1220,7 @@ static void guard_boxes_classify(const float *box, int n, const float m[4][4], f
        (fix from MeMeNT0xMoRii's fork: the all-out attack portraits). */
     float camera_near = *(const float *)((const char *)current_camera + CAMERA_NEAR);
     sp[0][3] -= p4_guard_gnear ? camera_near : near;
-    int first_band = p4_guard_gnear && !p4_guard_near_drop ? 1 : 0; /* b500: near-crossing chunks per triangle */
+    int first_band = p4_guard_gnear ? 1 : 0;
     *partial = *culled = 0;
     if (p4_guard_box_vfpu) {
         guard_boxes_vfpu(box, n, bp, sp, first_band, cls, partial, culled);
@@ -1255,9 +1241,9 @@ static void guard_boxes_classify(const float *box, int n, const float m[4][4], f
 
 static void guard_boxes_fpu(const float *box, int n, const float bp[5][4], const float sp[5][4], int first_band, unsigned char *cls, int *partial, int *culled)
 {
-    for (int i = 0; i < n; i++, box += 6) {
-        float cx = (box[0] + box[3]) * 0.5f, cy = (box[1] + box[4]) * 0.5f, cz = (box[2] + box[5]) * 0.5f;
-        float hx = (box[3] - box[0]) * 0.5f, hy = (box[4] - box[1]) * 0.5f, hz = (box[5] - box[2]) * 0.5f;
+    for (int i = 0; i < n; i++, box += 8) {
+        float cx = box[0], cy = box[1], cz = box[2];
+        float hx = box[4], hy = box[5], hz = box[6];
         int c = 0;
         for (int k = 0; k < 5; k++) { /* wholly behind the near plane or beyond one screen edge */
             const float *q = sp[k];
@@ -1280,54 +1266,8 @@ static void guard_boxes_fpu(const float *box, int n, const float bp[5][4], const
     }
 }
 
-/* b199 p4_guard_small: a chunk that crosses the band but whose triangles are all small next to their distance cannot
-   hold a triangle that is both on screen and past the band. Band plane k is screen plane k plus (GUARD - 1) w, so a
-   point on screen has band value >= (GUARD - 1) w >= (GUARD - 1) w_min, and a corner past the band (value < 0) of a
-   triangle of radius r lies within 2 r of it: |grad| 2 r > (GUARD - 1) w_min. When that cannot hold, every triangle
-   of the chunk is either inside the band (the GE draws it) or wholly off screen (the GE drops it past its window, or
-   draws nothing visible), so the chunk goes to the GE uncut. Needs gnear (the GE clips the near plane) and a box
-   wholly in front of the near plane. *front: 1 when every culled chunk is also in front of the near plane (mode 2 may
-   then send the whole mesh to the GE as a recorded CALL; the GE transforms the off-screen chunks too). */
-static void guard_small_fix(const float *box, const float *rad, int n, const float m[4][4], float near, unsigned char *cls, int *partial,
-                            int *front)
-{
-    static const float band[4][4] = { { -1, 0, 0, GUARD }, { 1, 0, 0, GUARD }, { 0, -1, 0, GUARD }, { 0, 1, 0, GUARD } };
-    float g2 = 0, wq[4];
-    for (int k = 0; k < 4; k++) {
-        float q2 = 0;
-        for (int j = 0; j < 3; j++) {
-            float q = m[j][0] * band[k][0] + m[j][1] * band[k][1] + m[j][2] * band[k][2] + m[j][3] * band[k][3];
-            q2 += q * q;
-        }
-        if (q2 > g2)
-            g2 = q2;
-    }
-    for (int j = 0; j < 4; j++)
-        wq[j] = m[j][3];
-    float need = 2 * sqrtf(g2) * 1.01f / (GUARD - 1); /* a chunk is safe when w_min >= need x radius */
-    *front = 1;
-    for (int i = 0; i < n; i++, box += 6) {
-        if (!cls[i])
-            continue;
-        float cx = (box[0] + box[3]) * 0.5f, cy = (box[1] + box[4]) * 0.5f, cz = (box[2] + box[5]) * 0.5f;
-        float hx = (box[3] - box[0]) * 0.5f, hy = (box[4] - box[1]) * 0.5f, hz = (box[5] - box[2]) * 0.5f;
-        float wmin = wq[0] * cx + wq[1] * cy + wq[2] * cz + wq[3] - fabsf(wq[0]) * hx - fabsf(wq[1]) * hy - fabsf(wq[2]) * hz;
-        if (cls[i] == 2) {
-            if (!(wmin > near))
-                *front = 0;
-            continue;
-        }
-        if (wmin > near && wmin > 0 && wmin >= need * rad[i]) {
-            cls[i] = 0;
-            --*partial;
-            guard_small_chunks++;
-        }
-    }
-}
-
-/* the chunk classes of a cached guarded mesh, computed once a draw: by guard_slot_whole at the call site (then
-   draw_guarded_compact reuses them) or inside draw_guarded_compact */
-static struct { const void *slot; unsigned key, built; const Matrix *model; float near; const float *box; int n, partial, culled, front; GuardLazy lazy; } guard_pre;
+/* the chunk classes of a cached guarded mesh, computed once a draw inside draw_guarded_compact */
+static struct { const void *slot; unsigned key, built; const Matrix *model; float near; const float *box; int n, partial, culled; GuardLazy lazy; } guard_pre;
 static unsigned char guard_cls[GUARD_MAX_CHUNKS];
 static const float *guard_classify_slot(const void *slot, unsigned slot_key, unsigned slot_built, int prim, const unsigned short *idx, int nidx,
                                         const void *vertices, int vtype, const Matrix *model, float near)
@@ -1335,34 +1275,16 @@ static const float *guard_classify_slot(const void *slot, unsigned slot_key, uns
     if (guard_pre.slot == slot && guard_pre.key == slot_key && guard_pre.built == slot_built && guard_pre.model == model && guard_pre.near == near)
         return guard_pre.box;
     prof_begin(PROF_GCLASS);
-    const float *rad = 0;
-    int n = 0, partial = 0, culled = 0, front = 0;
-    const float *box = guard_slot_boxes(slot, slot_key, slot_built, prim, idx, nidx, vertices, vtype, &n, &rad);
+    int n = 0, partial = 0, culled = 0;
+    const float *box = guard_slot_boxes(slot, slot_key, slot_built, prim, idx, nidx, vertices, vtype, &n);
     if (box) {
         guard_matrix_cached(guard_pre.lazy.m, model);
         guard_boxes_classify(box, n, (const float (*)[4])guard_pre.lazy.m, near, guard_cls, &partial, &culled);
-        if (p4_guard_small && p4_guard_gnear && rad)
-            guard_small_fix(box, rad, n, (const float (*)[4])guard_pre.lazy.m, near, guard_cls, &partial, &front);
     }
     prof_end(PROF_GCLASS);
     guard_pre.slot = slot, guard_pre.key = slot_key, guard_pre.built = slot_built, guard_pre.model = model, guard_pre.near = near;
-    guard_pre.box = box, guard_pre.n = n, guard_pre.partial = partial, guard_pre.culled = culled, guard_pre.front = front;
+    guard_pre.box = box, guard_pre.n = n, guard_pre.partial = partial, guard_pre.culled = culled;
     return box;
-}
-
-/* mode 2: a cached guarded mesh none of whose chunks needs the CPU: the caller draws it as a plain hit (CALL) */
-static int guard_slot_whole(const void *slot, unsigned key, unsigned built, int prim, const unsigned short *idx, int nidx,
-                            const void *vertices, int nverts, int vtype, const Matrix *model, float near)
-{
-    if (p4_guard_small < 2 || !p4_guard_boxes || !p4_guard_gnear || nverts > MAX_GUARDED)
-        return 0;
-    if (!guard_classify_slot(slot, key, built, prim, idx, nidx, vertices, vtype, model, near))
-        return 0;
-    if (guard_pre.partial || (guard_pre.culled && !guard_pre.front))
-        return 0; /* draw_guarded_compact reuses the classes */
-    guard_pre.slot = 0;
-    guard_small_whole++;
-    return 1;
 }
 
 static void draw_guarded_compact_body(int prim, const unsigned short *idx, int nidx, const void *vertices, int nverts, int vtype,
@@ -1432,7 +1354,12 @@ static void draw_guarded_compact_body(int prim, const unsigned short *idx, int n
 /* b236: persistent results of guarded cached meshes. Exact camera/model/geometry/options key; material,
    lighting and textures are applied live by draw_mesh_vertices. Admit after the same key is seen in two frames.
    Buffers are CPU-built, GE-read: eviction waits for the list's finish sequence, never just a camera change. */
-int p4_guard_result = 1, p4_guard_result_check = 0; /* b242: on by default (user, 2026-11-14); moving scenes still to be checked with the check switch */
+int p4_guard_result = 1; /* b242: on by default (user, 2026-11-14); moving scenes still to be checked with the check switch */
+#ifdef P4_HW_PROFILE
+int p4_guard_result_check = 0;
+#else
+#define p4_guard_result_check 0
+#endif
 enum { GUARD_RESULT_SLOTS = 128, GUARD_RESULT_BUDGET = 256 * 1024 };
 typedef struct {
     const void *slot, *v, *idx;
@@ -1525,8 +1452,8 @@ static void guard_key_view(GuardResultKey *key, const Matrix *model)
     if (model) for (int i = 0; i < 4; i++) memcpy(key->model + i * 3, (const char *)model + i * 16, 12);
     else memset(key->model, 0, sizeof key->model), key->model[0] = key->model[4] = key->model[8] = 1;
     guard_world_planes(); memcpy(key->camera, guard_world.key, sizeof key->camera);
-    int opts[8] = {p4_guard_boxes, p4_guard_gnear, p4_guard_near_ge, p4_guard_clip_fast,
-                   p4_guard_small, p4_guard_chunk, p4_guard_loop2, p4_guard_box_vfpu};
+    int opts[8] = {p4_guard_boxes, p4_guard_gnear, 0 /* b101 near_ge, removed */, p4_guard_clip_fast,
+                   0 /* b199 small, removed */, p4_guard_chunk, p4_guard_loop2, p4_guard_box_vfpu};
     memcpy(key->options, opts, sizeof opts);
 }
 static int sl_recording; /* b258: a static list is being recorded (defined again below) */

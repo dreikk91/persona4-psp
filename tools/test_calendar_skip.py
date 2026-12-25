@@ -8,7 +8,7 @@ class CalendarSkip(UiTestCase):
     def test_transitions(self):
         rel = 'src/datCalendar_inferred_001228c0.c'
         original = (c.DECOMP / rel).read_text()
-        reference = original.replace('signedScaleX = 0xFF6;', 'signedScaleX = 0xBF6;')
+        reference = original
         candidate = original
         for old, new in c.FIXES[rel]:
             self.assertIn(old, candidate)
@@ -29,6 +29,7 @@ typedef unsigned u32;typedef int s32;typedef unsigned long long u64;typedef long
         code += original[original.index('typedef struct SdkSpriteSample'):original.index('extern u8 *iGpffffb1dc;')]
         code += r'''
 static int skip_frame;
+void p4_ui_aspect_right(int on) { (void)on; }
 '''
         rw = (c.ROOT / 'port/rwsky.c').read_text()
         code += rw[rw.index('int p4_font_skip ='):rw.index('/* b278')]

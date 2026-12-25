@@ -181,3 +181,20 @@ On the next authorized restart:
    near objects for correct depth rejection; check `late RGB pass` counters.
 3. Toggle each new switch independently to compare against b249. Keep audio/
    video recycling and the existing experimental performance controls unchanged.
+
+## Full-screen masks by tiles (b901, `p4_mask_tiles`)
+
+The title draws two 512x512 light layers a frame as alpha-only masks. Since issue #39 each is a clear and up to 8 passes
+(one per alpha bit) over the whole screen: 20 full-screen passes, and the title fell to 12 FPS on the PSP. 70-80% of each
+layer is transparent. The bit passes now run only over 16-pixel tiles whose texels have alpha, joined into sprites along a row
+([mask_tiles.h](../port/mask_tiles.h)). Elsewhere every pass would have left the clear's 0, so the alpha is the same. **PSP:
+12 -> 20 FPS on the title, no dips** (the tester's figure).
+
+- Which 16x8 blocks of the swizzled copy have alpha is read once per copy and again when a copy is made or the palette's
+  transparent entries change.
+- Taken only by an axis-aligned one-colour quad over the whole screen whose UVs stay within the image; any other mask is drawn
+  whole, as before.
+- `p4_mask_title_low 8`: on the title these masks keep 32 levels (5 passes instead of 8). 1 keeps every bit.
+- A depth pass that no fragment can pass is not drawn.
+- Tried and removed in b958 (`p4_title_fast`): point sampling in the passes, and no light drawn where the mask is 0. PSP: 37.3 ms
+  of GE a frame without, 36.4 with both. The next step in frame rate needs under 33.3 ms.

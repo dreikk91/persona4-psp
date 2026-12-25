@@ -2,7 +2,7 @@
 
 ## Conversion and border cropping
 
-The converter reads your own Persona 4 USA ISO, finds all 23 `SFD/*.SFD` movies in `DATA.CVM` and prepares separate resources. The ISO and CVM are unchanged. Generated resources stay in `build/`; do not distribute them with the source.
+The converter reads your own Persona 4 USA ISO, finds all 21 used `SFD/*.SFD` movies in `DATA.CVM` (skipping the unused `P3CTOP` and `P4SR` leftovers, issue #69) and prepares separate resources. The ISO and CVM are unchanged. Generated resources stay in `build/`; do not distribute them with the source.
 
 By default, the converter scans the entire movie and crops persistent outer borders while preserving titles and subtitles that appear later. It considers corner-border color during fades to white, keeps a two-pixel margin and uses even alignment. Aspect ratio is preserved, so small side borders may remain. Use `--keep-black-bars` to retain the original framing. Nineteen of the 23 movies have persistent borders suitable for cropping.
 
@@ -18,7 +18,7 @@ python tools/psp_release.py
 
 The current build is **b164**, with the hardware profiler disabled in the release. The original movie integration was tested in b161. `build/release_b164/UPDATE/PSP/GAME/P4` contains the matching EBOOT/data files, packed `SOUND` and all movie resources. The video directory has 23 `.p4v` and 22 `.pcm` files, about 401 MiB.
 
-Copy the `PSP` directory from `UPDATE` to the card root, merging directories and replacing files. Archives `DATA.*`, `BTL.0`, `BGM.0`, `ENV.0` and `p4files.idx` are required from an existing installation. Saves are not included in the update. For a clean installation, use the complete `build/psp_dist/PSP/GAME/P4` folder. PC preview MP4 and conversion JSON files are not needed on PSP. Start Persona 4 from XMB; Start or Circle skips a movie.
+Copy the `PSP` directory from `UPDATE` to the card root, merging directories and replacing files. Archives `DATA.*`, `BTL.0` and `p4files.idx` are required from an existing installation. Saves are not included in the update. For a clean installation, use the complete `build/psp_dist/PSP/GAME/P4` folder. PC preview MP4 and conversion JSON files are not needed on PSP. Start Persona 4 from XMB; Start or Circle skips a movie.
 
 `COPY_TO_CARD.txt` contains deployment instructions; `release.json` records update-file hashes. `python tools/psp_release.py --no-build` repackages an existing release after checking source and artifact hashes.
 

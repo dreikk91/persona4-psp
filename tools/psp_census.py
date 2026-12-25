@@ -141,14 +141,15 @@ FIXES = {
         ("->primaryRoom != ((s64)(roomId << 0x30) >> 0x30)", "->primaryRoom != (s16)roomId"),
         ("->secondaryRoom != ((s64)(roomId << 0x30) >> 0x30)", "->secondaryRoom != (s16)roomId"),
     ],
+    # Issue #72: unsquish the entire top-right Date/Time/Weather corner HUD uniformly around the right edge (640),
+    # removing the old time-of-day-only signedScaleX=0xBF6 hack that shifted the time text left of the date pill.
     "src/datCalendar_inferred_001228c0.c": [
-        ("void calendarDrawBackdrop(void *unusedNode, void *work)\n{", f'#include "{(ROOT / "port/calendar_skip.h").as_posix()}"\nvoid calendarDrawBackdrop(void *unusedNode, void *work)\n{{\n    extern int p4_calendar_skip, p4_calendar_skip_prepare(void);\n    int p4skip;\n    unsigned p4initial;'),
-        ("    calendar = (CalendarState *)work;", "    p4skip = p4_calendar_skip && p4_calendar_skip_prepare();\n    calendar = (CalendarState *)work;\n    p4initial = calendar->field_0C;"),
+        ("void calendarDrawBackdrop(void *unusedNode, void *work)\n{", f'#include "{(ROOT / "port/calendar_skip.h").as_posix()}"\nvoid calendarDrawBackdrop(void *unusedNode, void *work)\n{{\n    extern int p4_calendar_skip, p4_calendar_skip_prepare(void);\n    extern void p4_ui_aspect_right(int);\n    int p4skip;\n    unsigned p4initial;'),
+        ("    calendar = (CalendarState *)work;", "    p4skip = p4_calendar_skip && p4_calendar_skip_prepare();\n    calendar = (CalendarState *)work;\n    p4initial = calendar->field_0C;\n    if (!p4skip) p4_ui_aspect_right(1);"),
         ("        startFrame = calendar->records[1].field_28;", "        if (p4skip) goto p4_calendar_end_;\n        startFrame = calendar->records[1].field_28;"),
         ("    if ((calendar->field_0C & 2) != 0)", "    if (!p4skip && (calendar->field_0C & 2) != 0)"),
         ("    if ((calendar->field_0C & 4) != 0)", "    if (!p4skip && (calendar->field_0C & 4) != 0)"),
-        ("    states[0](rwRENDERSTATEFOGENABLE, (void *)savedFog);", "p4_calendar_end_:\n    if (p4skip) p4_calendar_restore_state(calendar, p4initial);\n    states[0](rwRENDERSTATEFOGENABLE, (void *)savedFog);"),
-        ("((SdkSpriteSample *)sprite)->signedScaleX = 0xFF6;", "((SdkSpriteSample *)sprite)->signedScaleX = 0xBF6;"),
+        ("    states[0](rwRENDERSTATEFOGENABLE, (void *)savedFog);", "p4_calendar_end_:\n    p4_ui_aspect_right(0);\n    if (p4skip) p4_calendar_restore_state(calendar, p4initial);\n    states[0](rwRENDERSTATEFOGENABLE, (void *)savedFog);"),
     ],
     # The Forecast's portrait keeps its 4:3 shape on 480x272, right-edge crop and slide kept (persona4-portable fork, b651).
     "src/unplaced/unplaced_inferred_0033e1e0.c": [
@@ -293,11 +294,41 @@ FIXES = {
         ("(0xD1 - textWidth / 2) << 4", "(0xD1 - textWidth * 8 / 21) << 4"),
         ("(0x130 - textWidth / 2) << 4", "(0x130 - textWidth * 8 / 21) << 4"),
     ],
-    "src/itfMsgProcedure_Window.c": [("(progress * 443.0f - 4.0f) - (float)textWidth",
-                                      "(progress * 443.0f - 4.0f) - (float)textWidth * (16.0f / 21.0f)")],
+    # Issue #75: centre the Help pop-up text block horizontally on the 16:9 banner using the PSP drawn width (16/21).
+    "src/itfMsgProcedure_Window.c": [
+        ("(progress * 443.0f - 4.0f) - (float)textWidth",
+         "(progress * 443.0f - 4.0f) - (float)textWidth * (16.0f / 21.0f)"),
+        ("            frFontMoveListToFloat(textList, 57.0f, 169.0f);",
+         "            {\n"
+         "                u8 *p4_head = (u8 *)textList;\n"
+         "                u8 *p4_n;\n"
+         "                f32 p4_min = 1e9f, p4_max = -1e9f, p4_x = 57.0f;\n"
+         "                while (*(u32 *)(p4_head + 0x24) != 0)\n"
+         "                    p4_head = (u8 *)(*(u32 *)(p4_head + 0x24));\n"
+         "                for (p4_n = p4_head; p4_n != (u8 *)0; p4_n = (u8 *)(*(u32 *)(p4_n + 0x28))) {\n"
+         "                    s32 p4_w = frFontNodeWidth((void *)p4_n);\n"
+         "                    if (p4_w > 0) {\n"
+         "                        f32 p4_l = (f32)(*(s32 *)(p4_n + 0x04)) / 16.0f;\n"
+         "                        f32 p4_r = p4_l + (f32)p4_w * (16.0f / 21.0f);\n"
+         "                        if (p4_l < p4_min) p4_min = p4_l;\n"
+         "                        if (p4_r > p4_max) p4_max = p4_r;\n"
+         "                    }\n"
+         "                }\n"
+         "                if (p4_max > p4_min) {\n"
+         "                    p4_x = 320.0f - (p4_max - p4_min) * 0.5f + ((f32)(*(s32 *)(p4_head + 0x04)) / 16.0f - p4_min);\n"
+         "                    if (p4_x < 57.0f) p4_x = 57.0f;\n"
+         "                }\n"
+         "                frFontMoveListToFloat(textList, p4_x, 169.0f);\n"
+         "            }"),
+    ],
     "src/Main/OpEd/ed_scroll.c": [("width += (f32)frFontNodeWidth(handle);",
                                    "width += (f32)frFontNodeWidth(handle) * (16.0f / 21.0f);")],
-    "src/itfMesManager.c": [("x + (f32)frFontNodeWidth(r)", "x + (f32)frFontNodeWidth(r) * (16.0f / 21.0f)")],
+    # No prototype is in scope at these calls, so an s64 argument takes a register pair on PSP (one register on the
+    # EE) and the callee reads the wrong register. Issue #83: message point grants (job shifts) added 0 points.
+    "src/itfMesManager.c": [("x + (f32)frFontNodeWidth(r)", "x + (f32)frFontNodeWidth(r) * (16.0f / 21.0f)"),
+                            ("frFontSetNodeId(tmp, (s64)(s16)nodeId);", "frFontSetNodeId(tmp, (s16)nodeId);")],
+    "src/frFont_inferred_00270100.c": [("    cmmCommunityAddPoints(first & 0xFFFF, second & 0xFFFF, -1);",
+                                        "    cmmCommunityAddPoints((s32)(first & 0xFFFF), (s32)(second & 0xFFFF), -1);")],
     # frFontExLayoutText / frFontExCreateText centre (flag 8) and right-align (flag 2) every frFontEx caller (menus,
     # shop, config, battle analyze): offset by the drawn width. The returned width stays the measured one.
     "src/frFontEx.c": [
@@ -411,10 +442,10 @@ FIXES["src/Kosaka/Field/k_fldFrame.c"] = [("    u8 *objects[1];\n", "    u8 *obj
 # type, or the atomic's render callback) and its end callback (port/rwsky.c p4_ot_begin/p4_ot_end, hwot in the log).
 FIXES["src/Kosaka/k_clump/k_clump_inferred.c"] = [
     ('    void (*endCallback)(u8 *, s32, void *);\n    extern void RwCameraClear(s32, s8 *, s32);\n', '    void (*endCallback)(u8 *, s32, void *);\n    u32 p4OtStart;\n    extern void RwCameraClear(s32, s8 *, s32);\n'),
-    ('            startCallback(bucket + 0x1C, MEMBER(s32, bucket, OtPrimitiveNode, callbackData), (void *)startCallback);\n', '            { extern u32 p4_ot_begin(void); extern void p4_ot_end(u32, u32); u32 p4t = p4_ot_begin();\n            startCallback(bucket + 0x1C, MEMBER(s32, bucket, OtPrimitiveNode, callbackData), (void *)startCallback);\n            p4_ot_end(p4t, (u32)startCallback); }\n'),
+    ('            startCallback(bucket + 0x1C, MEMBER(s32, bucket, OtPrimitiveNode, callbackData), (void *)startCallback);\n', '            { extern u32 p4_ot_begin(void); extern void p4_ot_end(u32, u32); extern int p4_ui_layout_cb_begin(void *); extern void p4_ui_layout_end(int); extern u32 p4_ot_begin_fn(u32); u32 p4t = p4_ot_begin_fn((u32)startCallback); int p4ul = p4_ui_layout_cb_begin((void *)startCallback);\n            startCallback(bucket + 0x1C, MEMBER(s32, bucket, OtPrimitiveNode, callbackData), (void *)startCallback);\n            p4_ui_layout_end(p4ul); p4_ot_end(p4t, (u32)startCallback); }\n'),
     ('        type = ((OtPrimitiveNode *)bucket)->command;\n', '        type = ((OtPrimitiveNode *)bucket)->command;\n        { extern u32 p4_ot_begin_type(u32); p4OtStart = p4_ot_begin_type(type); }\n'),
     ('        endCallback = (void (*)(u8 *, s32, void *))(u32)((OtPrimitiveNode *)bucket)->endCallback;\n', '        { extern void p4_ot_end(u32, u32); p4_ot_end(p4OtStart, type == 4 ? (u32)((struct RpAtomic *)((OtPrimitiveNode *)bucket)->primitive)->renderCallBack\n                                                   : type == 9 ? 0x109u : type); }\n        endCallback = (void (*)(u8 *, s32, void *))(u32)((OtPrimitiveNode *)bucket)->endCallback;\n'),
-    ('            endCallback(bucket + 0x1C, MEMBER(s32, bucket, OtPrimitiveNode, endCallbackData), (void *)endCallback);\n', '            { extern u32 p4_ot_begin(void); extern void p4_ot_end(u32, u32); u32 p4t = p4_ot_begin();\n            endCallback(bucket + 0x1C, MEMBER(s32, bucket, OtPrimitiveNode, endCallbackData), (void *)endCallback);\n            p4_ot_end(p4t, (u32)endCallback); }\n'),
+    ('            endCallback(bucket + 0x1C, MEMBER(s32, bucket, OtPrimitiveNode, endCallbackData), (void *)endCallback);\n', '            { extern u32 p4_ot_begin(void); extern void p4_ot_end(u32, u32); extern u32 p4_ot_begin_fn(u32); u32 p4t = p4_ot_begin_fn((u32)endCallback);\n            endCallback(bucket + 0x1C, MEMBER(s32, bucket, OtPrimitiveNode, endCallbackData), (void *)endCallback);\n            p4_ot_end(p4t, (u32)endCallback); }\n'),
 ]
 # Profiler (b139): mdlAdvanceModel is ~1 ms a character in Heaven (mdlQueueModelForDraw 3.0 of draw scene's 3.1 Mcycles);
 # time its steps: 0 frame matrix, 1 attached matrices, 2 animation layers, 3 anim control, 4 effect transforms, 5 motion.
@@ -475,7 +506,7 @@ FIXES["src/Graphics/Model/mdlManager.c"] += [
 FIXES["src/Graphics/Model/mdlEffect.c"] = FIXES.get("src/Graphics/Model/mdlEffect.c", []) + [
     ('    D_00713D50[*(u16 *)emitter * 4](emitter);\n',
      '    { extern unsigned p4_ot_begin(void); extern void p4_ot_end(unsigned, unsigned); void (*p4fn)(u8 *) = D_00713D50[*(u16 *)emitter * 4];\n'
-     '      unsigned p4t = p4_ot_begin(); p4fn(emitter); p4_ot_end(p4t, (unsigned)p4fn | 2); }\n'),
+     '      extern unsigned p4_ot_begin_fn(unsigned); unsigned p4t = p4_ot_begin_fn((unsigned)p4fn); p4fn(emitter); p4_ot_end(p4t, (unsigned)p4fn | 2); }\n'),
 ]
 # b278 p4_tick_lite (port/rwsky.c): in a tick frameskip leaves undrawn, mdlAdvanceModel skips what the next drawn tick
 # sets again from scratch: bit 1 the root frame and attached model matrices, 2 the effect transforms, 4 the child models'
@@ -553,6 +584,13 @@ FIXES["src/Graphics/Model/mdlManager.c"] += [
      '      nodeFrame = *(int *)&((RpHAnimNodeInfo *)nodeInfoAddress)->pFrame;\n'
      '      if (nodeFrame != 0 && p4lazy) p4_pose_lazy_mark((u8 *)nodeFrame); else\n      if (nodeFrame != 0) {\n'),
 ]
+# b840 p4_me_bones (port/me_bones.h): the pose reads its parent hierarchy's matrices and writes its own: wait when either
+# is still on the Media Engine.
+FIXES["src/Graphics/Model/mdlManager.c"] += [
+    ('  hierarchy = (RpHAnimHierarchy *)hierarchyData;\n  hierarchyFlags = hierarchy->flags;\n',
+     '  { extern void p4_me_bones_pose(const void *); p4_me_bones_pose(hierarchyData); }\n'
+     '  hierarchy = (RpHAnimHierarchy *)hierarchyData;\n  hierarchyFlags = hierarchy->flags;\n'),
+]
 # b823 p4_fx_keys (port/fx_keys.h): a particle's colour, size and angle for its age are kept per emitter; later particles
 # at that age copy them instead of sampling the key blocks again (angle mode 2 excluded).
 FIXES.setdefault("src/Graphics/Model/mdlEffect_inferred_0048a980.c", [])
@@ -629,6 +667,44 @@ FIXES["src/Camp/cmpPartyPanel.c"] += [
      '        sdkSpriteDrawOnceAt(gaugeSprite, 1, x13, y35, 0xFF, 0xFF, 0xFF, 0xFF);\n        p4_ot_end(p4t, 0xa0020000u); p4t = p4_ot_begin();\n        cmpPartyPanelDrawGauge(x13, y35, ratio);\n        p4_ot_end(p4t, 0xa0030000u); p4t = p4_ot_begin();\n'),
     ('        sdkSpriteDrawOnceAt(gaugeSprite, 2, x13, y39, 0xFF, 0xFF, 0xFF, 0xFF);\n        ratio = (f32)spCur / (f32)spMax;\n        cmpPartyPanelDrawGauge(x13, y39, ratio);\n',
      '        sdkSpriteDrawOnceAt(gaugeSprite, 2, x13, y39, 0xFF, 0xFF, 0xFF, 0xFF);\n        p4_ot_end(p4t, 0xa0020000u); p4t = p4_ot_begin();\n        ratio = (f32)spCur / (f32)spMax;\n        cmpPartyPanelDrawGauge(x13, y39, ratio);\n        p4_ot_end(p4t, 0xa0030000u);\n'),
+]
+# b846 p4_skip_2d bit 2: undrawn ticks step the rows' motions only
+FIXES["src/Camp/cmpPartyPanel.c"] += [
+    ('    if (menu->flags & 1) {\n        sdkRenderStateSetDefault();\n',
+     '    { extern int p4_skip_2d_now(int); if (p4_skip_2d_now(2)) return; }\n'
+     '    if (menu->flags & 1) {\n        sdkRenderStateSetDefault();\n'),
+]
+# b846 p4_skip_2d bit 4 and p4_filter_keep: the field colour filter (56 quads) rebuilt 224 vertex colours every tick
+FIXES["src/Kosaka/Field/k_fldFilter_inferred_00160440.c"] = [
+    ('    inv = 1.0f - b;\n    i = 0;\n',
+     '    inv = 1.0f - b;\n'
+     '    { extern int p4_skip_2d_now(int), p4_filter_same(int, float, int, int, const void *);\n'
+     '      int p4type = (s32)((FldFilterEntry *)(iGpffffb2b0 + cur * 0x124))->type;\n'
+     '      if (p4_skip_2d_now(4)) {\n'
+     '          res = PrimQueueDrawPrimitive(p4type == 3 ? (void *)D_007943C0 : (void *)D_00794960, 4, D_007E4320, 4);\n'
+     '          ((PrimQueueDrawNode *)(res))->begin.callback = (void *)FldFilterResetRenderState;\n'
+     '          ((PrimQueueDrawNode *)(res))->begin.argument.handle = 0;\n'
+     '          if (p4type == 3) {\n'
+     '              ((PrimQueueDrawNode *)(res))->begin.endCallback = (void *)FldFilterApplyColour;\n'
+     '              ((PrimQueueDrawNode *)(res))->endArgument.handle = 0;\n'
+     '          }\n'
+     '          return;\n'
+     '      }\n'
+     '      if (p4_filter_same(cur, b, D_007643A4, iGpffff9ef8, iGpffffb2b0)) {\n'
+     '          for (i = 0; i < 56; i++) {\n'
+     '              res = PrimQueueDrawPrimitive(p4type == 3 ? (void *)D_007943C0 : (void *)D_00794960, 4, D_007E4320 + i * 0x100, 4);\n'
+     '              if (i == 0) {\n'
+     '                  ((PrimQueueDrawNode *)(res))->begin.callback = (void *)FldFilterResetRenderState;\n'
+     '                  ((PrimQueueDrawNode *)(res))->begin.argument.handle = 0;\n'
+     '              }\n'
+     '              if (i == 55 && p4type == 3) {\n'
+     '                  ((PrimQueueDrawNode *)(res))->begin.endCallback = (void *)FldFilterApplyColour;\n'
+     '                  ((PrimQueueDrawNode *)(res))->endArgument.handle = 0;\n'
+     '              }\n'
+     '          }\n'
+     '          return;\n'
+     '      } }\n'
+     '    i = 0;\n'),
 ]
 
 # b218 p4_head_trace: probes inside the head look-at (node 0x1389) of mdlUpdateHierarchyPose; rwsky.c prints them when
@@ -737,11 +813,11 @@ FIXES["src/Graphics/Model/mdlEffect_inferred_00484bb0.c"] = [
     ('        (*(void (**)(s32))(D_00713480 + (((MdlEffectPrimitiveRecord *)primitive)->kind << 6) + 0x08))' + _FX_CALL,
      '        { extern unsigned p4_ot_begin(void); extern void p4_ot_end(unsigned, unsigned);\n'
      '          void (*p4fn)(s32) = *(void (**)(s32))(D_00713480 + (((MdlEffectPrimitiveRecord *)primitive)->kind << 6) + 0x08);\n'
-     '          unsigned p4t = p4_ot_begin(); p4fn' + _FX_CALL.rstrip('\n') + ' p4_ot_end(p4t, (unsigned)p4fn | 1); }\n'),
+     '          extern unsigned p4_ot_begin_fn(unsigned); unsigned p4t = p4_ot_begin_fn((unsigned)p4fn); p4fn' + _FX_CALL.rstrip('\n') + ' p4_ot_end(p4t, (unsigned)p4fn | 1); }\n'),
     ('        (*(void (**)(s32))(D_00713480 + (((MdlEffectPrimitiveRecord *)primitive)->kind << 6) + 0x0C))' + _FX_CALL,
      '        { extern unsigned p4_ot_begin(void); extern void p4_ot_end(unsigned, unsigned); extern int p4_fx_draw_skipped(void);\n'
      '          void (*p4fn)(s32) = *(void (**)(s32))(D_00713480 + (((MdlEffectPrimitiveRecord *)primitive)->kind << 6) + 0x0C);\n'
-     '          if (!p4_fx_draw_skipped()) { unsigned p4t = p4_ot_begin(); p4fn' + _FX_CALL.rstrip('\n') + ' p4_ot_end(p4t, (unsigned)p4fn | 2); } }\n'),
+     '          if (!p4_fx_draw_skipped()) { extern unsigned p4_ot_begin_fn(unsigned); unsigned p4t = p4_ot_begin_fn((unsigned)p4fn); p4fn' + _FX_CALL.rstrip('\n') + ' p4_ot_end(p4t, (unsigned)p4fn | 2); } }\n'),
 ]
 # p4_fx_direct (port/fx_direct.h, 2026-11-15): effect atomics are marked where effGeometry.c makes them and unmarked when
 # RenderWare destroys an atomic, so the port can draw them on their own path.
@@ -826,21 +902,30 @@ FIXES["src/Graphics/Model/mdlEffect_inferred_001fb480.c"] = [
 ]
 # Issue #62: effCrossfadeCaptureDisplay runs in CrossfadeUpdate before the new frame's scene is drawn (when
 # draw_buffer holds only the clear colour), so sampling display_raster through the draw_buffer feedback path
-# captured a solid background colour flash instead of the previous frame's displayed image.
+# captured a solid background colour flash instead of the previous frame's displayed image. Also defer capture
+# on frameskipped ticks (p4_skipping()): otherwise RwCameraBeginUpdate and Im2D skip silently, leaving the
+# crossfade camera texture unallocated in VRAM and flashing solid white during mdlEffectDrawCameraFade.
 FIXES["src/promoted/code1_004b.c"] = [
+    ('    if (func_003e8120(((CrossfadeWork *)object)->camera) == 0) {\n',
+     '    { extern int p4_skipping(void); if (p4_skipping()) return 0; }\n'
+     '    if (func_003e8120(((CrossfadeWork *)object)->camera) == 0) {\n'),
     ('    D_00887310_abs[0](rwPRIMTYPETRISTRIP, vertices, 4);\n',
      '    { extern void p4_display_front(int); p4_display_front(1);\n'
      '      D_00887310_abs[0](rwPRIMTYPETRISTRIP, vertices, 4);\n'
      '      p4_display_front(0); }\n'),
 ]
-# Issue #52: camera-attached EPL 3D models (All-Out Attack cut-in) scaled uniformly by viewWindow.x / 640,
-# which grew 4/3x under the 16:9 widescreen patch and cropped the top and bottom of the cut-in. Derive the
-# virtual 4:3 width from viewWindow.y so vertical framing and piece alignment match 4:3 PS2.
+# Issue #52 / #67: camera-attached EPL 3D models (All-Out Attack, weakness eye-strip cut-ins) were authored for 4:3
+# and originally scaled uniformly by viewWindow.x / 640, cropping top/bottom on 16:9. Scale X by the 16:9 width so
+# cut-ins reach both screen edges while keeping Y and Z at the 4:3 height scale so nothing is cropped vertically.
 FIXES["src/Graphics/Model/mdlEffect_inferred_004acb50.c"] = [
-    ('        width = 2.0f * (((f32 *)node)[0] * depth);\n'
-     '        near_height = 2.0f * (((f32 *)node)[1] * depth);\n',
-     '        near_height = 2.0f * (((f32 *)node)[1] * depth);\n'
-     '        width = near_height * (4.0f / 3.0f);\n'),
+    ('        temp = (width / 640.0f) * scale;\n'
+     '        frame.scale.z = temp;\n'
+     '        frame.scale.y = temp;\n'
+     '        frame.scale.x = temp;\n',
+     '        temp = ((near_height * (4.0f / 3.0f)) / 640.0f) * scale;\n'
+     '        frame.scale.z = temp;\n'
+     '        frame.scale.y = temp;\n'
+     '        frame.scale.x = (width / 640.0f) * scale;\n'),
 ]
 FIXES["src/promoted/code1_003c.c"] = [
     ('    self = arg0;\n    func_003e3c20(D_0070AF70, self);\n',
@@ -1632,6 +1717,17 @@ FIXES["src/Graphics/Model/mdlEffect_inferred_00484830.c"] += [
 FIXES["src/Kosaka/k_clump/k_clump_inferred.c"] += [
     ("        case 11:\n            D_00887310[0](",
      "        case 11:\n            { extern void p4_ot_prim_note(const void *); p4_ot_prim_note(bucket); }\n            { extern u8 *p4_ot_prim_draw(u8 *); u8 *p4m = p4_ot_prim_draw(bucket); if (p4m) { bucket = p4m; break; } }\n            D_00887310[0]("),
+]
+
+# Issue #67 (port/cutin_fit.h): the cut-in table queue being flushed, for the per-material 16:9 fit (the whole
+# queue, as Izanagi's p4gl_layout_queue_begin: the cut-in models are not all type-4 atomic nodes); restored at the end.
+FIXES["src/Kosaka/k_clump/k_clump_inferred.c"] += [
+    ("    u32 p4OtStart;\n", "    u32 p4OtStart;\n    s32 p4Cutin;\n"),
+    ("    bucket = firstBucket;\n    while (bucket != NULL) {\n",
+     "    { extern s32 p4_cutin_kind(u8 *); extern s32 p4_cutin_queue; p4Cutin = p4_cutin_queue; p4_cutin_queue = p4_cutin_kind(firstBucket); }\n"
+     "    bucket = firstBucket;\n    while (bucket != NULL) {\n"),
+    ("        bucket = *(u8 **)bucket;\n    }\n}\n",
+     "        bucket = *(u8 **)bucket;\n    }\n    { extern s32 p4_cutin_queue; p4_cutin_queue = p4Cutin; }\n}\n"),
 ]
 
 if __name__ == "__main__":

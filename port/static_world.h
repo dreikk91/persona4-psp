@@ -11,13 +11,21 @@ static unsigned static_world_runs, static_world_ranges, static_world_cut_tris, s
    triangles cut (clip_triangle_guard_fast), the cut runs' writeback and draw words. Each timestamp is a syscall
    (~1 us): the phases carry that overhead, the counts do not. 2: as 1, and every run's box is classified twice (the
    walk's growth over 1 is the classification's own cost). */
+#ifdef P4_HW_PROFILE
 int p4_world_clip_stats = 0;
+#else
+#define p4_world_clip_stats 0
+#endif
 /* b553 p4_world_prof (diagnostic): a world packet's per-frame cost on the field's direct path (world_direct.h WD_PACK),
    system clock, us per 256 frames: cache (group service, index, bind, material checks), classify (matrix and the
    whole-model box), runs (static_world_lists: run boxes, GE words, crossing runs), state (mesh_state, model,
    texscale), meshes (mask, raster bind, draw_mesh_vertices with the run lists), tail (keep, touch, counters).
    Also the reason codes (sp_why) of the geometries that take RenderWare's body (world direct top ... pack N). */
+#ifdef P4_HW_PROFILE
 int p4_world_prof = 0;
+#else
+#define p4_world_prof 0
+#endif
 enum { WP_CACHE, WP_CLASSIFY, WP_RUNS, WP_STATE, WP_MESHES, WP_TAIL, WP_N };
 static unsigned wp_us[WP_N], wp_calls, wp_last, wp_runs, wp_meshes;
 static int wp_on; /* timing this static_pack_try (set by world_direct.h around WD_PACK calls) */
@@ -70,7 +78,7 @@ static inline void sw_pad(void *output, unsigned bytes)
 static int static_world_clip(const P4StaticHeader *h, const P4StaticBatch *b, const Mat4 projection, float near, unsigned **words)
 {
     const char *src = (const char *)h + b->index;
-    int strip = b->command >> 16 == GU_TRIANGLE_STRIP, count = b->command & 0xffff;
+    int strip = p4_static_prim(b) == GU_TRIANGLE_STRIP, count = b->command & 0xffff;
     int triangles = strip ? count - 2 : count / 3;
     int stride = h->lit ? sizeof(Vertex3DN) : sizeof(Vertex3D);
     int space = (MAX_VERTICES - vertex_used) * (int)sizeof(Vertex3D) / stride, emitted = 0;
@@ -264,14 +272,36 @@ static void sw_planes(const float m[4][4], float kx, float ky, float q[16])
         q[i * 4 + 3] = wy + m[i][1];
     }
 }
-static void sw_boxes_vfpu(const P4StaticBatch *b, int n, const float m[4][4], float near, int gnear, unsigned char *verdict)
+/* b896: a run whose box crosses the guard band but whose triangles are short needs no look at its vertices. Take a triangle
+   with a visible point P (|x| <= w) and any point Q of it, D = Q - P in model space, |D| <= L, the run's longest edge.
+   x and w are linear, so x_Q - w_Q = (x_P - w_P) + D . (cx - cw) <= L K, and the same for -x, y and -y, with K the longest of
+   |cx +- cw|, |cy +- cw| (the x, y, w columns of model * view * projection, no translation: it holds the FOV, the aspect
+   and the model's scale). So |x_Q / w_Q|, |y_Q / w_Q| <= 1 + L K / w_Q: with L K <= 7 w over the whole box they are <= 8,
+   today's band. A triangle with no visible point may leave the window: the GE drops it, nothing of it shows. Only runs
+   wholly in front of the near plane, so nothing rests on the GE's near clip.
+   Offline over three recorded cameras (tools/guard_compare.py): no triangle passed 5.4. */
+static float sw_reach(const float m[4][4])
+{
+    float most = 0;
+    for (int k = 0; k < 4; k++) {
+        float sum = 0;
+        for (int i = 0; i < 3; i++) {
+            float d = m[i][k >> 1] + (k & 1 ? m[i][3] : -m[i][3]);
+            sum += d * d;
+        }
+        most = sum > most ? sum : most;
+    }
+    return sqrtf(most);
+}
+static unsigned sw_short;
+static void sw_boxes_vfpu(const P4StaticBatch *b, int n, const float m[4][4], float near, float reach, unsigned char *verdict)
 {
     static float q[4][16] __attribute__((aligned(16)));
     static float nq[8] __attribute__((aligned(16)));
     static unsigned out[SW_BOX_CHUNK][4] __attribute__((aligned(16)));
     if (n <= 0)
         return;
-    sw_planes(m, sw_sx, sw_sy, q[0]); /* b821: wider while a still list may be kept */
+    sw_planes(m, sw_sx, sw_sy, q[0]);
     sw_planes(m, GUARD - 0.01f, GUARD - 0.01f, q[2]);
     for (int i = 0; i < 16; i++)
         q[1][i] = i < 12 ? fabsf(q[0][i]) : 0, q[3][i] = i < 12 ? fabsf(q[2][i]) : 0;
@@ -338,7 +368,14 @@ static void sw_boxes_vfpu(const P4StaticBatch *b, int n, const float m[4][4], fl
     for (int i = 0; i < n; i++) {
         const unsigned *c = out[i];
         verdict[i] = (c[0] & 0x80808080u) || c[2] >> 31 ? P4ST_OUT :
-                     (c[1] & 0x80808080u) || (!gnear && c[3] >> 31) ? P4ST_CLIP : P4ST_EDGE;
+                     (c[1] & 0x80808080u) || c[3] >> 31 ? P4ST_CLIP : P4ST_EDGE;
+        unsigned edge = p4_static_edge(b + i);
+        if (verdict[i] == P4ST_CLIP && edge && !(c[3] >> 31)) { /* c[3]: 2 (the box's least w - near) */
+            float ahead;
+            memcpy(&ahead, c + 3, sizeof ahead);
+            if (edge * reach <= 7 * (near + ahead * 0.5f))
+                verdict[i] = P4ST_EDGE, sw_short++;
+        }
     }
 }
 
@@ -504,7 +541,7 @@ static __attribute__((noinline, cold)) unsigned sw_classify_b561(const char *src
 static unsigned *sw_prim, sw_from, sw_end, static_world_merged;
 static unsigned *sw_emit_run(unsigned *out, const P4StaticHeader *h, const P4StaticMesh *m, const P4StaticBatch *b, int *open)
 {
-    unsigned prim = b->command >> 16, count = b->command & 0xffff;
+    unsigned prim = p4_static_prim(b), count = b->command & 0xffff;
     if (*open && (*sw_prim >> 16 & 7) == prim &&
         (prim == GU_TRIANGLES ? b->index == sw_end : b->index + 2 * h->stride == sw_end)) {
         *sw_prim = 0x04000000 | prim << 16 | ((b->index - sw_from) / h->stride + count);
@@ -521,7 +558,7 @@ static unsigned *sw_emit_run(unsigned *out, const P4StaticHeader *h, const P4Sta
         *open = 1;
     }
     sw_prim = out, sw_from = b->index, sw_end = b->index + count * h->stride;
-    *out++ = 0x04000000 | b->command;
+    *out++ = 0x04000000 | prim << 16 | count;
     return out;
 }
 
@@ -529,7 +566,7 @@ static int static_world_raw(const P4StaticHeader *h, const P4StaticMesh *m, cons
                             unsigned **words, int *open)
 {
     const char *src = (const char *)h + b->index;
-    int strip = b->command >> 16 == GU_TRIANGLE_STRIP, count = b->command & 0xffff;
+    int strip = p4_static_prim(b) == GU_TRIANGLE_STRIP, count = b->command & 0xffff;
     int triangles = strip ? count - 2 : count / 3;
     unsigned at_pos = p4_static_local_position(h->lit, 16);
     /* a strip of up to P4ST_BATCH_TRIANGLES * 3 vertices has 3 N - 2 triangles (persona4-portable fork, b651) */
@@ -677,7 +714,7 @@ static int static_world_lists(const P4StaticHeader *h, const P4StaticMesh *m, Ma
     unsigned need = h->meshes * 2;
     for (unsigned k = 0; k < h->batches; k++) {
         unsigned c = batches[k].command & 0xffff;
-        need += 8 + 8 * (batches[k].command >> 16 == GU_TRIANGLE_STRIP ? c - 2 : c / 3);
+        need += 8 + 8 * (p4_static_prim(batches + k) == GU_TRIANGLE_STRIP ? c - 2 : c / 3);
     }
     if (!compact_room(need * 4)) return 0;
     Mat4 packed;
@@ -692,13 +729,13 @@ static int static_world_lists(const P4StaticHeader *h, const P4StaticMesh *m, Ma
     unsigned clips = 0, words = 0, walk0 = sw_now(), clip_us = 0;
     int inplace = p4_world_inplace;
     unsigned *head = gu_list->current, *at = head + 2; /* inplace: head[0..1] become sceGuGetMemory's BASE+JUMP */
-    float area = p4_static_pack == 2 ? 16 * 4 : 0;
+    float area = p4_static_pack == 2 ? 16 * 4 : 0, reach = sw_reach(projection);
     for (unsigned i = 0; i < h->meshes; i++, m++) {
         const P4StaticBatch *b = batches + m->prim;
         unsigned runs = m->words - 4, room = 2;
         for (unsigned k = 0; !inplace && k < runs; k++) {
             unsigned c = b[k].command & 0xffff;
-            room += 8 + 8 * (b[k].command >> 16 == GU_TRIANGLE_STRIP ? c - 2 : c / 3);
+            room += 8 + 8 * (p4_static_prim(b + k) == GU_TRIANGLE_STRIP ? c - 2 : c / 3);
         }
         unsigned *list = inplace ? at : sceGuGetMemory(room * 4), *out = list;
         int open = 0; /* a PRIM range is open: the next inside run only adds its PRIM */
@@ -707,7 +744,7 @@ static int static_world_lists(const P4StaticHeader *h, const P4StaticMesh *m, Ma
         for (unsigned j = 0; j < runs; j++, b++) {
             if (box_vfpu && !(j % SW_BOX_CHUNK)) /* b594 */
                 sw_boxes_vfpu(b, runs - j < SW_BOX_CHUNK ? (int)(runs - j) : SW_BOX_CHUNK, projection, near,
-                              0, boxes);
+                              reach, boxes);
             int verdict = box_vfpu == 1 ? boxes[j % SW_BOX_CHUNK]
                                         : p4_static_screen(b->lo, b->hi, projection, near, GUARD, area, p4_static_near);
             if (box_vfpu == 2)

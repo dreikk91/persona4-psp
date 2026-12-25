@@ -57,7 +57,7 @@ What this says about a generic deferred queue:
 
 | Path | Record | Emitted as | Taken when |
 |---|---|---|---|
-| Static atomics | static list ([static_list.h](../port/static_list.h)): own words + RET, s8/s16 strips, BOUNDINGBOX/BJUMP | model matrix + BASE/CALL | keys match (state, materials, rasters, light, camera) |
+| Static atomics | static list ([static_list.h](../port/static_list.h)): own words + RET, s8/s16 strips, BOUNDINGBOX/BJUMP | model matrix + BASE/CALL | keys match (state, materials without RGB, rasters, camera; fog and light are sent with the draw since b894, b895) |
 | Field passes | `WdEntry` per bucket node | queued and emitted per run of direct entries in retail order (`p4_world_defer`, b481) | entry keys match; body every 32 frames for materials |
 | Static pack (b530) | pack packet: GE templates in the group block ([static_pack_runtime.h](../port/static_pack_runtime.h)) | **b531**: one recorded list of state + template CALLs | same keys as a static list |
 | Instances | instance memo (same geometry, same frame) | BASE/CALL | `sl_memo_try` |

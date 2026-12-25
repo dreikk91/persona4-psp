@@ -2,11 +2,25 @@
    tools/guard_offline.py (offline guard-band analysis: which triangles a frame would cut on the CPU, by batching).
    Poke p4_camlog = N; from the next frame each frame's view-projection (guard_matrix, row vectors) and near plane are
    kept, and each static atomic that passes sl_try once: its static pack key (the PC tool's key_for(source_bytes)), its
-   model matrix, sphere, vertex and mesh counts. An atomic seen again with another matrix is a new row. After N frames
+   model matrix, sphere, vertex and mesh counts. An atomic seen again with another matrix gets one more row and no third
+   (b896: a battle's moving models filled the table in 46 frames, the arena's pieces seen later were lost). b898: a row
+   holds the draw's states too (tools/psp_order.py: which meshes depend on their triangles' order), so an atomic
+   drawn with other states has rows for each; the materials' alpha is the range over the frames. After N frames
    the file is written on the disk thread and p4_camlog goes back to 0. Included by static_list.h after the pack. */
+#ifdef P4_HW_PROFILE
 int p4_camlog = 0;
+#else
+#define p4_camlog 0
+#endif
 enum { CL_ATOMS = 1024, CL_FRAMES_MAX = 2048, CL_MAGIC = 0x4c433450 /* 'P4CL' */ };
-typedef struct { const void *atomic; uint32_t key[2]; unsigned nv, nm, lit, first; float model[16], sphere[4]; } CamlogAtom;
+typedef struct {
+    const void *atomic;
+    uint32_t key[2];
+    unsigned nv, nm, lit, first;
+    float model[16], sphere[4];
+    unsigned state, test; /* ALPHA_1 | depth write << 8 | depth test << 9 | RwCullMode << 10 | camera texture << 12 | pixel mask << 13; TEST_1 */
+    unsigned char alpha[4]; /* the materials' least and largest alpha */
+} CamlogAtom;
 typedef struct { unsigned frame; float near, vp[16]; } CamlogFrame;
 static CamlogAtom *cl_atom;
 static CamlogFrame *cl_frame;
@@ -32,7 +46,7 @@ static void camlog_write_finish(void *arg)
 
 static void camlog_flush(void)
 {
-    unsigned head[4] = { CL_MAGIC, 1, cl_natoms, cl_nframes };
+    unsigned head[4] = { CL_MAGIC, 2, cl_natoms, cl_nframes };
     int size = sizeof head + cl_natoms * sizeof *cl_atom + cl_nframes * sizeof *cl_frame;
     CamlogWrite *w = malloc(sizeof *w);
     char *data = w ? malloc(size) : 0;
@@ -49,7 +63,9 @@ static void camlog_flush(void)
     free(cl_atom), free(cl_frame);
     cl_atom = 0, cl_frame = 0, cl_natoms = cl_nframes = cl_want = 0;
     cl_last = ~0u;
+#ifdef P4_HW_PROFILE
     p4_camlog = 0;
+#endif
 }
 
 static void camlog_atomic(const void *atomic, const Geometry *g, const Matrix *model, const V3 *normals)
@@ -60,7 +76,10 @@ static void camlog_atomic(const void *atomic, const Geometry *g, const Matrix *m
         cl_frame = malloc(cl_want * sizeof *cl_frame);
         if (!cl_atom || !cl_frame) {
             free(cl_atom), free(cl_frame);
-            cl_atom = 0, cl_frame = 0, cl_want = 0, p4_camlog = 0;
+            cl_atom = 0, cl_frame = 0, cl_want = 0;
+#ifdef P4_HW_PROFILE
+            p4_camlog = 0;
+#endif
             p4_log("camlog: no memory\n");
             return;
         }
@@ -83,13 +102,27 @@ static void camlog_atomic(const void *atomic, const Geometry *g, const Matrix *m
     Mat4 mm;
     mat4_from(mm, model);
     memcpy(m, mm, sizeof m);
-    for (unsigned i = 0; i < cl_natoms; i++)
-        if (cl_atom[i].atomic == atomic && !memcmp(cl_atom[i].model, m, sizeof m))
+    unsigned rows = 0, state = ((sky_state[2] ? sky_state[2] : BLEND_NORMAL) & 0xff) | (render_state[RS_ZWRITE] != 0) << 8 |
+                               (render_state[RS_ZTEST] != 0) << 9 | (render_state[RS_CULLMODE] & 3) << 10 | (rtt_target != 0) << 12 | (pixel_mask != 0) << 13;
+    const Mesh *mesh = (const void *)((const char *)g->mesh + sizeof(MeshHeader) + g->mesh->firstMeshOffset);
+    unsigned char lo = 255, hi = 0;
+    for (unsigned i = 0; i < g->mesh->numMeshes; i++) {
+        unsigned char a = mesh[i].material ? mesh[i].material->colour >> 24 : 255;
+        lo = a < lo ? a : lo, hi = a > hi ? a : hi;
+    }
+    for (unsigned i = 0; i < cl_natoms; i++) {
+        CamlogAtom *a = &cl_atom[i];
+        if (a->atomic != atomic || a->state != state || a->test != sky_state[3])
+            continue;
+        a->alpha[0] = lo < a->alpha[0] ? lo : a->alpha[0], a->alpha[1] = hi > a->alpha[1] ? hi : a->alpha[1];
+        if (++rows == 2 || !memcmp(a->model, m, sizeof m))
             return;
+    }
     if (cl_natoms == CL_ATOMS)
         return;
     CamlogAtom *a = &cl_atom[cl_natoms++];
     a->atomic = atomic, a->nv = g->numVertices, a->nm = g->mesh->numMeshes, a->lit = normals != 0, a->first = cl_nframes - 1;
+    a->state = state, a->test = sky_state[3], a->alpha[0] = lo, a->alpha[1] = hi, a->alpha[2] = a->alpha[3] = 0;
     static_pack_key(g, normals, a->key);
     memcpy(a->model, m, sizeof m);
     memcpy(a->sphere, g->morphTarget->sphere, sizeof a->sphere);

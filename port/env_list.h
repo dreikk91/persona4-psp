@@ -30,15 +30,23 @@ int p4_env_list = 3, p4_env_bias = 4;
    two factors apart). b781: 2 by default (PSP s781/s782: tank battle CPU -5.1 ms, Heaven/entrance moving and battle 512
    neutral, shots match; 0 stays the CPU reference). */
 int p4_env_lit_list = 2;
+/* b885 p4_env_live 1: what an attack animates goes with each draw of a GE-lit list (p4_env_lit_list 2), from the frame's
+   list, as the scene lights already do: fog, and per mesh the material colour (AMC, DMC) and the coefficient (FIX). The
+   recorded words keep only what stands still, and the key only what they depend on (el_live_state): the pass sets its
+   own blend, depth test and alpha test, so most of the render state never mattered. The list is one block still: each
+   mesh's material words are a RET in it, and the draw CALLs the pieces between them. 0: all of it in the key, as b884. */
+int p4_env_live = 1;
 static unsigned el_lit_hits, el_lit_records;
 enum { EL_SLOTS = 256, EL_BUDGET = 512 * 1024, EL_WORDS = 1024 };
 typedef struct {
     const Geometry *g;
     const void *verts, *normals, *prelit, *header, *camera;
-    unsigned materials, key, mask, stamp, built, retry, churn, bytes;
+    unsigned materials, key, mask, stamp, built, retry, bytes;
     int count, words, draws, mode; /* mode b778: 0 unlit, 1 lit colour baked (p4_env_lit_list 1), 2 GE-lit (2) */
     unsigned *list;
     void *data;
+    unsigned short *cut; /* b885: ncut x { mesh, first word after its material words }, behind the list's words */
+    int ncut;
     StaticList k; /* its rasters, as WorldKeep */
 } EnvList;
 typedef struct { unsigned colour; short nx, ny, nz, pad; float x, y, z; } EnvVertex;
@@ -53,7 +61,7 @@ static void el_drop(EnvList *e)
     if (e->list)
         el_bytes -= e->bytes, sl_bury(e->list), sl_bury(e->data);
     free(e->k.tex), e->k.tex = 0, e->k.ntex = 0;
-    e->list = 0, e->data = 0, e->bytes = 0;
+    e->list = 0, e->data = 0, e->bytes = 0, e->cut = 0, e->ncut = 0;
 }
 /* every entry (the GE is idle), or only those not drawn for a while */
 static unsigned el_release(int all)
@@ -67,6 +75,7 @@ static unsigned el_release(int all)
     return before - el_bytes;
 }
 /* the env materials' part of the key; 0: no list for this one */
+static inline int el_live(void);
 P4_HOT static unsigned el_materials(const Geometry *g)
 {
     const Mesh *mesh = (const Mesh *)((const char *)g->mesh + sizeof(MeshHeader) + g->mesh->firstMeshOffset);
@@ -80,6 +89,11 @@ P4_HOT static unsigned el_materials(const Geometry *g)
         unsigned w[8] = { (unsigned)mesh->indices, mesh->numIndices, mesh->material->colour, (unsigned)**(void ***)(e + 4), 0, (unsigned)mesh->material->texture };
         memcpy(&w[4], e + 8, 4);
         memcpy(&w[6], &mesh->material->ambient, 4), memcpy(&w[7], &mesh->material->diffuse, 4); /* b778: the GE-lit list's AMC, DMC */
+        if (el_live()) { /* b885: colour and coefficient go with the draw; el_solid reads the alpha, the record skips a 0 coefficient */
+            if (!(mesh->material->ambient <= 1.0f && mesh->material->diffuse <= 1.0f))
+                return 0;
+            w[2] = mesh->material->colour >> 24 == 255, w[4] = *(const float *)(e + 8) > 0, w[6] = w[7] = 0;
+        }
         h = hash_words(h ^ i, w, sizeof w);
     }
     return h | 1;
@@ -118,6 +132,29 @@ P4_HOT static unsigned el_light_key(const SceneLight *light, const Matrix *model
 }
 /* b778: the GE lights this pass (p4_env_lit_list 2) */
 static inline int el_ge(void) { return env_light && p4_env_lit_list == 2; }
+static inline int el_live(void) { return p4_env_live && el_ge(); }
+/* b885: what the recorded words of a live list depend on: culling (bind_depth), the depth bias, the pixel mask, the
+   build's switches (sl_bits) */
+P4_HOT static unsigned el_live_state(void)
+{
+    unsigned w[4] = { render_state[RS_CULLMODE] == 2 ? 1u | (unsigned)(cull_atomic_field != 0) << 1 | (unsigned)(cull_atomic_flags >= 0) << 2 | (cull_atomic_flags & 0x2cu) << 3 : 0,
+                      render_state[RS_ZTEST] && !render_state[RS_ZWRITE], pixel_mask, (unsigned)p4_env_bias };
+    return hash_words(0x6c697665u, w, sizeof w) ^ sl_bits();
+}
+/* b885: one mesh's words outside a live list: AMC = colour x ka, DMC = colour x kd, FIX = the coefficient (b778) */
+P4_HOT static void el_material_words(const Material *m, int modulate)
+{
+    const unsigned char *f = matfx_env_entry(m);
+    float coef = f ? *(const float *)(f + 8) : 0;
+    unsigned c = modulate ? m->colour : 0xffffffff, amc = 0, dmc = 0, fix = byte_colour((coef > 1 ? 1 : coef) * 255.0f + 0.5f);
+    for (int k = 0; k < 24; k += 8) {
+        float mc = c >> k & 255;
+        amc |= byte_colour(mc * m->ambient + 0.5f) << k;
+        dmc |= byte_colour(mc * m->diffuse + 0.5f) << k;
+    }
+    ge_word(0x55, amc), ge_word(0x58, 0xff), ge_word(0x56, dmc);
+    sceGuBlendFunc(GU_ADD, GU_FIX, GU_FIX, fix | fix << 8 | fix << 16, 0xffffff);
+}
 /* b778: the scene light of a GE-lit CALL: the atomic's, or (world_direct.h, outside the atomic's render) the scene's,
    once a frame */
 static const SceneLight *el_lights_now(void)
@@ -207,7 +244,15 @@ static void el_ge_lights(const SceneLight *l)
         } else
             st_enable(GU_LIGHT0 + i, 0);
     }
-    gs.light_known = 0; /* bind_ge_light's words are not what the GE holds now */
+    gs.lit_const = 0, gs.live.known = 0; /* bind_ge_light's words are not what the GE holds now */
+    LI(li_ready() && (li->dirty = 1));
+}
+/* b876: the lit reflection leaves lighting on and its own ambient colour in the GE; every other draw expects lighting off
+   (an effect drawn next came out as a flat pale blob) */
+static void el_unlit(void)
+{
+    st_enable(GU_LIGHTING, 0);
+    ge_word(0x55, 0xffffff);
 }
 static __attribute__((noinline, cold)) int el_record(EnvList *e, const Geometry *g, const V3 *normals, const Matrix *model, unsigned materials, unsigned key)
 {
@@ -238,13 +283,19 @@ static __attribute__((noinline, cold)) int el_record(EnvList *e, const Geometry 
     replay.valid = 0;
     if (ge_lit) /* b778 */
         el_ge_lights(env_light);
+    int live = el_live(), ncut = 0, cuts_full = 0;
+    enum { EL_CUTS = 32 };
+    unsigned short cut[EL_CUTS][3]; /* b885: mesh, its material words [from, to) */
+    if (live)
+        sync_decal_bias(), bind_fog();
     const unsigned *from = gu_list->current;
     sl_recording = 1, sl_ntex = 0;
     gu_object_stack_depth++;
     bind_depth();
     st_enable(GU_CLIP_PLANES, 1);
     bind_texscale(0);
-    bind_fog();
+    if (!live)
+        bind_fog();
     st_enable(GU_LIGHTING, ge_lit);
     if (ge_lit) { /* b778: lights 2 and 3 only make coordinates; the material terms come per mesh, none from the vertex */
         st_enable(GU_LIGHT2, 0), st_enable(GU_LIGHT3, 0);
@@ -276,7 +327,15 @@ static __attribute__((noinline, cold)) int el_record(EnvList *e, const Geometry 
         ge_word(0x47, solid ? z.u >> 8 : z0.u >> 8);           /* viewport z centre */
         EnvVertex *start = v;
         ShadeSetup lk;
-        if (ge_lit) { /* b778: AMC = colour x ka, DMC = colour x kd; the coefficient as the blend's FIX */
+        if (live) { /* b885 */
+            unsigned at = gu_list->current - from;
+            el_material_words(mesh->material, modulate);
+            gs.blend_known = 0;
+            if (ncut < EL_CUTS)
+                cut[ncut][0] = i, cut[ncut][1] = at, cut[ncut][2] = gu_list->current - from, ncut++;
+            else
+                cuts_full = 1;
+        } else if (ge_lit) { /* b778: AMC = colour x ka, DMC = colour x kd; the coefficient as the blend's FIX */
             unsigned amc = 0, dmc = 0, fix = byte_colour(coef * 255.0f + 0.5f);
             for (int k = 0; k < 3; k++) {
                 float mc = material_colour >> (k * 8) & 255;
@@ -314,14 +373,17 @@ static __attribute__((noinline, cold)) int el_record(EnvList *e, const Geometry 
     ge_word(0x47, z0.u >> 8);
     gu_object_stack_depth--;
     sl_recording = 0;
-    int n = gu_list->current - from, bad = n > EL_WORDS || !draws;
+    int n = gu_list->current - from, bad = n > EL_WORDS || !draws || cuts_full;
     for (int i = 0; i < n && !bad; i++) {
         unsigned c = from[i] >> 24;
         bad = c == 0x08 || c == 0x0A || c == 0x0B || c == 0x0C || c == 0x0F; /* JUMP, CALL, RET, END, FINISH */
     }
-    unsigned *list = bad ? 0 : memalign(16, (n + 1) * 4);
+    unsigned list_bytes = (n + 1) * 4 + ncut * 4;
+    unsigned *list = bad ? 0 : memalign(16, list_bytes);
     sceKernelDcacheWritebackRange(data, bytes);
     set_matrix(GU_VIEW, (const Matrix *)((const char *)current_camera + CAMERA_VIEW));
+    if (ge_lit)
+        el_unlit();
     el_drop(e);
     if (!list) { /* drawn from this frame's words: the vertices stay until the GE is past them */
         sl_bury(data);
@@ -330,11 +392,14 @@ static __attribute__((noinline, cold)) int el_record(EnvList *e, const Geometry 
     }
     memcpy(list, from, n * 4);
     list[n] = 0x0Bu << 24;
-    sceKernelDcacheWritebackRange(list, (n + 1) * 4);
-    e->churn = e->built && cache_frame - e->built < 8 ? e->churn + 1 : 0;
-    if (e->churn >= 3)
-        e->retry = cache_frame + 256, e->churn = 0;
-    e->list = list, e->data = data, e->words = n, e->draws = draws, e->bytes = bytes + (n + 1) * 4;
+    e->cut = (unsigned short *)(list + n + 1), e->ncut = ncut;
+    for (int i = 0; i < ncut; i++) {
+        for (int j = cut[i][1]; j < cut[i][2]; j++)
+            list[j] = 0x0Bu << 24; /* the first one ends the piece before it; the others are never read */
+        e->cut[i * 2] = cut[i][0], e->cut[i * 2 + 1] = cut[i][2];
+    }
+    sceKernelDcacheWritebackRange(list, list_bytes);
+    e->list = list, e->data = data, e->words = n, e->draws = draws, e->bytes = bytes + list_bytes;
     e->g = g, e->verts = positions, e->normals = normals, e->prelit = g->preLit, e->header = g->mesh, e->camera = current_camera;
     e->materials = materials, e->key = key, e->mask = pixel_mask, e->count = g->numVertices, e->built = e->stamp = cache_frame;
     e->mode = ge_lit ? 2 : env_light != 0;
@@ -354,12 +419,20 @@ P4_HOT static void el_call(const EnvList *e, const Matrix *model)
     el_matrices(model, e->mode == 2);
     if (e->mode == 2) /* b778 */
         el_ge_lights(el_lights_now());
-    unsigned *l = gu_list->current;
-    l[0] = 0x10u << 24 | ((unsigned)e->list >> 8 & 0xf0000); /* BASE */
-    l[1] = 0x0Au << 24 | ((unsigned)e->list & 0xffffff);      /* CALL */
-    gu_list->current = l + 2;
+    if (e->ncut) /* b885: not in a live list */
+        sync_decal_bias(), bind_fog();
+    const Mesh *mesh = (const Mesh *)((const char *)e->g->mesh + sizeof(MeshHeader) + e->g->mesh->firstMeshOffset);
+    for (int i = 0; i <= e->ncut; i++) {
+        if (i)
+            el_material_words(mesh[e->cut[i * 2 - 2]].material, (e->g->flags & 0x40) != 0);
+        const unsigned *at = e->list + (i ? e->cut[i * 2 - 1] : 0);
+        ge_word(0x10, (unsigned)at >> 8 & 0xf0000); /* BASE */
+        ge_word(0x0A, (unsigned)at & 0xffffff);     /* CALL */
+    }
     set_matrix(GU_VIEW, (const Matrix *)((const char *)current_camera + CAMERA_VIEW));
     sl_forget();
+    if (e->mode == 2)
+        el_unlit(); /* after sl_forget: the cache does not know what the list set */
     replay.valid = 0;
     mesh_draw_calls += e->draws;
     draws_since_stall += e->draws;
@@ -375,23 +448,28 @@ static int el_mode_ok(const EnvList *e)
         return 0;
     return e->mode != 2 || el_ge_light_ok(el_lights_now());
 }
+#include "env_why.h"
 /* 1: drawn. locked: the geometry's lock flags before its base draw (that draw clears them). */
 P4_HOT static int el_try(const Geometry *g, const V3 *normals, const Matrix *model, int locked)
 {
-    if (!(p4_env_list & 2) || !normals || !model || (env_light && !p4_env_lit_list) || rtt_target || p4_probe_3d || p4_draw_batch <= 1 || !p4_state_cache || p4_decal_bias ||
-        p4_exp_scissor == 1 || g->numMorphTargets != 1 || (!el_table && !(el_table = calloc(EL_SLOTS, sizeof *el_table)))) {
+    int why = !(p4_env_list & 2) ? 1 : !normals ? 2 : !model ? 3 : env_light && !p4_env_lit_list ? 4 : rtt_target ? 5 : p4_probe_3d ? 6 :
+              p4_draw_batch <= 1 || !p4_state_cache ? 7 : p4_exp_scissor == 1 ? 8 : g->numMorphTargets != 1 ? 9 :
+              !el_table && !(el_table = calloc(EL_SLOTS, sizeof *el_table)) ? 10 : 0; /* env_why.h: EY_OFF + why - 1 */
+    if (why) {
         el_refused[0]++;
-        return 0;
+        return EW(why - 1, 0);
     }
+    EW_TAKE(g, normals, locked);
     if (el_ge() && !el_ge_light_ok(env_light)) { /* b778: the CPU pass */
         el_refused[0]++;
-        return 0;
+        return EW(EY_LIGHT, 0);
     }
-    unsigned materials = el_materials(g), key = el_state() ^ (el_ge() ? 0x47454c31u : env_light ? el_light_key(env_light, model) : 0), h = ((unsigned)g >> 4) * 2654435761u >> 25;
+    unsigned materials = el_materials(g), key = (el_live() ? el_live_state() : el_state()) ^ (el_ge() ? 0x47454c31u : env_light ? el_light_key(env_light, model) : 0), h = ((unsigned)g >> 4) * 2654435761u >> 25;
     if (!materials) {
         el_refused[1]++;
-        return 0;
+        return EW(EY_MATERIAL, 0);
     }
+    EC(ec_note(1, g, key, key ^ materials * 0x9e3779b1u)); /* b865 p4_env_census */
     EnvList *e = &el_table[h * 2];
     if (e->g != g) {
         if (e[1].g == g)
@@ -400,7 +478,7 @@ P4_HOT static int el_try(const Geometry *g, const V3 *normals, const Matrix *mod
             e = !e->g ? e : !e[1].g ? e + 1 : (int)(e->stamp - e[1].stamp) <= 0 ? e : e + 1;
             if (e->g && e->stamp == cache_frame) {
                 el_refused[4]++;
-                return 0;
+                return EW(EY_SLOT, 0);
             }
             el_drop(e);
             memset(e, 0, sizeof *e);
@@ -412,15 +490,35 @@ P4_HOT static int el_try(const Geometry *g, const V3 *normals, const Matrix *mod
               sl_tex_same(&e->k, texture_generation);
     e->stamp = cache_frame;
     if (!hit) {
-        if ((int)(e->retry - cache_frame) > 0) {
+        if (locked)
+            el_drop(e); /* a list of the old vertices */
+        if ((int)(e->retry - cache_frame) > 0 || /* b900: as every list (p4_list_still) */
+            (e->built && !sl_still(&e->k, sl_inputs(&e->k, g, normals, locked, key, pixel_mask, materials, (unsigned)g->mesh)))) {
             el_refused[2]++;
-            return 0;
+            return EW(EY_PAUSE, 0);
         }
         if (!el_record(e, g, normals, model, materials, key)) {
             e->retry = cache_frame + 64, el_refused[5]++;
-            return 0;
+            return EW(EY_RECORD, 0);
         }
-        return 1;
+        return EW(EY_KEPT, 1);
+    }
+    (void)EW(EY_HIT, 1);
+    e->k.vstill = 0;
+    if (p4_list_check && el_live()) { /* b887: the list recorded again now and compared, its live words cut out of both */
+        int n = e->words;
+        unsigned *ref = malloc((n + 1) * 4);
+        if (ref) {
+            memcpy(ref, e->list, (n + 1) * 4);
+            int ok = el_record(e, g, normals, model, materials, key);
+            if (ok && e->words == n)
+                lt_compare("env pass", e->list, ref, n, 256);
+            else
+                p4_log("list check env pass: %d words, kept %d\n", ok ? e->words : 0, n);
+            free(ref);
+            if (ok)
+                return 1;
+        }
     }
     if (!list_room(LK_ENV)) /* the callers looked before the base draw; its words count too */
         return 1;
@@ -435,6 +533,7 @@ static void el_report(void)
 {
     if (!p4_env_list && !el_bytes)
         return;
+    ew_report();
     el_release(0);
     p4_log("env list %d per window: base lists %u, env hits %u records %u, %u KB; recorded meshes writing depth %u, not %u; refused state %u frame %u wait %u words %u slot %u memory %u; lit list %d hits %u records %u\n", p4_env_list,
            el_base, el_hits, el_records, el_bytes >> 10, el_solid_n[0], el_solid_n[1], el_refused[0], el_refused[1], el_refused[2], el_refused[3], el_refused[4], el_refused[5],

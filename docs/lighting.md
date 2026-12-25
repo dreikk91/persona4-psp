@@ -328,6 +328,19 @@ colour of the tank region 162/171/113 (CPU) vs 164/173/113 (GE), under 1%. The r
 lit skinned party and the lit GE env batches. **Default stays 0** until a field check (Junes, moving) and a second
 battle; then 2 is the candidate default.
 
+### b885: colour, coefficient and fog out of the list (`p4_env_live`, on)
+
+A GE-lit env list now holds only what stands still. AMC, DMC and the blend FIX of each mesh, and the fog, are written
+into the frame's list at each draw: the kept list has a RET in place of each mesh's material words and the draw CALLs the
+pieces between them. The key keeps culling, depth bias, pixel mask, texture and "alpha is 255". `p4_list_check 1`
+(light build too since b886) records each list again and compares the words. Numbers: [perf_status.md](perf_status.md).
+
+### b895: scene light and material RGB out of the lists (the only way since b899)
+
+Plain, pack, crossing and direct lists of lit meshes hold no light word any more: the directional lights are sent when they
+change, the four words of light times material go with the CALL; since b902 the skins' too. Why, counts and what
+is open: [list_audit.md](list_audit.md).
+
 ### b781: GE-lit env pass on by default (s782, 2026-12-07)
 
 **Clock:** the 2026-12-07 runs (s777-s782) were at 423 MHz (user), not 333: the A/B differences hold, the absolute
@@ -337,3 +350,25 @@ s782 (b779, 423 MHz), `p4_env_lit_list` 0 / 2, frame ms (CPU): Heaven moving 35.
 moving 42.89 (41.79) / 42.16 (40.99); battle 512 33.76 (22.25) / 33.79 (22.40) / 33.69 (22.22) (no lit env atomics
 there: env lists 0). Heaven lit env vertices 18,944 -> 3,552 a window, env lists 3 KB. No regression: **b781 makes 2 the
 default**; 0 stays the CPU reference.
+
+## World sectors (`RpWorldSector`, issue #77)
+
+Battle arenas store their stage backdrop and floor in an `RpWorld` (`f243_002.rws` for Shadow Mitsuo, encounter 518;
+flags `0x4001007d`: `rpWORLDLIGHT | rpWORLDMODULATEMATERIALCOLOR | rpWORLDPRELIT | rpWORLDNORMALS`). Most vertices of
+these stages carry zero prelight (`70.5%` in `F243_002`, `57.9-69.1%` in `F244`/`F245`/`F247`) and depend on world
+lighting.
+
+`_rpSectorDefaultRenderCallBack` (`func_003c9640`, `port/rwsky.c`) now reads `curWorld->flags` (`R32(0x8872e4) + 8`),
+passes `modulate` (`rpWORLDMODULATEMATERIALCOLOR`) and `sector->normals` (`RpVertexNormal`, `s8[4]`) when `rpWORLDLIGHT`
+is set, clears `cull_atomic_flags = -1`, and marks `draw_world_sector = 1`:
+
+- `scene_lights_world` / `scene_lights` filter by `rpLIGHTLIGHTWORLD` (bit 1) rather than `rpLIGHTLIGHTATOMICS` (bit 0),
+  so world sectors receive only the stage lights (A and B), not character light C.
+- `p4_sector_ge` 1 (default): sectors are GE-lit like other lit meshes; `put_lit_vertex` copies the s8 normal as is
+  (no sqrt). The light is GE state, not in the cache key, so battle light changes rebuild nothing.
+  `p4_sector_ge` 0: lighting is baked on the CPU (`shade_fast`) into 24-byte unlit `Vertex3D` (PS2 clamp order, 4 bytes
+  a vertex smaller), but the light is in the cache key: PPSSPP battle 518 showed `churn light/normals` 5-12 meshes,
+  6-14k vertices a frame during the intro and attacks (`cpu_lit` 386-696; b838 without sector lighting: 0).
+  Normal hashing uses stride 4 (`RpVertexNormal`).
+- To measure on the PSP: battle 518, `p4_sector_ge` 1 against 0, `hwperf` frame / CPU / GE wait in attacks and in
+  the command menu.

@@ -56,7 +56,7 @@ def markdown(items):
 
 
 def main():
-    items = controls()
+    items = list({(c["file"], c["name"]): c for c in reversed(controls())}.values())[::-1]  # twice in one file: branches of an #if; the first
     names = [c["name"] for c in items]
     dupes = {n for n in names if names.count(n) > 1}
     assert not dupes, f"defined twice: {sorted(dupes)}"

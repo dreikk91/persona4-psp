@@ -19,7 +19,11 @@
    p4_col_cull_check 1: the skipped atomics are run through RW anyway and any triangle it reports is counted, and a
    subset call is compared with the full call (the triangles' vertices, in order): diffs. The full call is the one
    that reaches the game then. 0: every query goes to RW, as b465. */
+#ifdef P4_HW_PROFILE
 int p4_col_cull_check = 0;
+#else
+#define p4_col_cull_check 0
+#endif
 /* b541 p4_col_grid: the b467/b472 subset (a big geometry's triangles by an XZ grid) off by default. PSP b539-b540,
    Heaven 9th floor: for a 152-211 triangle piece the subset found 0 triangles where RW found the floor or a wall
    (sphere and line queries, also with a grid built that moment): the party rose into the air and walked out of the
@@ -467,23 +471,23 @@ void *func_00394e70(void *atomic, void *intersection, void *callback, void *data
         prof_end(PROF_CGRID);
     }
     if (b->grid && (p4_col_grid == 1 || (p4_col_grid == 2 && !COL_TREE(g)))) {
-        if (p4_col_cull_check) { /* the full call reaches the game; the subset's triangles are compared with it */
-            static ColTrace full, part;
-            full.n = part.n = 0;
-            p4r_00394e70(atomic, intersection, (void *)col_trace_cb, &full);
-            if (col_subset(b, g, atomic, intersection, (void *)col_trace_cb, &part) &&
-                (full.n != part.n || memcmp(full.v, part.v, (full.n < 64 ? full.n : 64) * sizeof full.v[0]))) {
+        static ColTrace *ct; /* b865: full, part, again on the heap (.bss is full) */
+        if (p4_col_cull_check && (ct || (ct = calloc(3, sizeof *ct)))) { /* the full call reaches the game; the subset's triangles are compared with it */
+            ColTrace *full = &ct[0], *part = &ct[1], *again = &ct[2];
+            full->n = part->n = 0;
+            p4r_00394e70(atomic, intersection, (void *)col_trace_cb, full);
+            if (col_subset(b, g, atomic, intersection, (void *)col_trace_cb, part) &&
+                (full->n != part->n || memcmp(full->v, part->v, (full->n < 64 ? full->n : 64) * sizeof full->v[0]))) {
                 col_sub_diffs++;
                 static unsigned logged;
                 if (logged < 24) { /* b539: what differs, and whether a grid built now agrees (a stale grid) */
-                    static ColTrace again;
-                    again.n = 0;
+                    again->n = 0;
                     col_grid_free(b->grid);
                     b->grid = col_grid_build(g, m, b);
-                    int redone = b->grid && col_subset(b, g, atomic, intersection, (void *)col_trace_cb, &again);
-                    int same = redone && again.n == full.n && !memcmp(full.v, again.v, (full.n < 64 ? full.n : 64) * sizeof full.v[0]);
+                    int redone = b->grid && col_subset(b, g, atomic, intersection, (void *)col_trace_cb, again);
+                    int same = redone && again->n == full->n && !memcmp(full->v, again->v, (full->n < 64 ? full->n : 64) * sizeof full->v[0]);
                     p4_log("collision subset diff: geometry %p v%d t%d type %d tree %p full %u subset %u; grid built now: %s (%u)\n", (void *)g,
-                           g->numVertices, g->numTriangles, type, COL_TREE(g), full.n, part.n, !redone ? "none" : same ? "same" : "still differs", again.n);
+                           g->numVertices, g->numTriangles, type, COL_TREE(g), full->n, part->n, !redone ? "none" : same ? "same" : "still differs", again->n);
                     logged++;
                 }
             }

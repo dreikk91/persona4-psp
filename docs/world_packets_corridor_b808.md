@@ -348,8 +348,10 @@ read back from ms0 and compared.
 
 - The tolerance is neutral while running: still hits go from about 200 to about 3100 per 256 frames, and classified
   runs fall from 182k to 50-130k, but CPU time does not move outside noise. It stays off.
-- Heaven standing (s821): 0 still misses with tol 0 or 64 (the camera settled), 23.4 ms CPU, 30 FPS.
-  Screenshots tol 0 vs 64 differ only on animated characters.
+- Standing (s821, corrected from the PSPLink SCENE log): the camera had settled in field 44 room 0,
+  step 109 before the tolerance test. Both tol 0 and 64 gave 0 still misses, 23.4 ms CPU and 30 FPS.
+  Screenshots differ only on animated characters. Earlier in that boot, Heaven field 28 room 2, step 110
+  had a stationary stretch around 29.4 ms CPU after manual movement. The two views are different.
 - The school A/B in s821 is not valid: field 6 1 after `goto` plays an event (the camera pans with running
   students), and the scene differed between arms.
 - The run is 36.6 ms CPU on b821 vs 41.6 on b818 (s819), with tol 0 too. Between those builds came the other agent's
@@ -405,3 +407,57 @@ Sessions s827-s829 (2026-12-09, 7 + 8 + 8 min). Arms alternate within one boot.
   0x502) ~0.9 M, queued emission ~0.26 M. Key 8 is almost all direct decisions (~100 entries a frame). Six skinned
   atomics run the body every frame as "not kept: none" (0.4-0.6 ms each, their skinning). Sprite draw-once 0xa0fd0002
   ~0.37 M for 16 sprites (each up to 9 quads with borders).
+
+## b843: crossing packets drawn in phases (`p4_world_batch`, on)
+
+While the camera moved, each crossing world packet flushed world direct's queue and ran `static_pack_try` in place, so
+the decision, emission, classification and key code evicted each other once a packet. b843 queues a packet whose kept
+words are still valid; `wd_flush` first makes the run lists of every queued packet, then emits everything in the game's
+order. It applies only when the camera key differs from the packet's last draw: a still view keeps the b811 replay.
+Material colours are rechecked once in 32 frames on this path too, as on the b811 replay.
+
+PSP, 333 MHz, thread profiler off, one boot, all-field pack 58bca228, arms alternated, means of 128-frame windows:
+
+| Scene | off: CPU ms / FPS | on: CPU ms / FPS |
+|---|---|---|
+| Heaven, `side_lr` route (8 windows an arm) | 40.83 / 23.95, 40.79 / 23.87 | 39.94 / 24.28, 40.05 / 24.11 |
+| Heaven, standing (the camera jitters; 10 windows a side) | 34.34 / 27.9 | 33.71 / 29.1 |
+| Tank battle 578, menu held (still camera: 0 packets grouped) | 36.69 | 36.69 |
+
+About 13 packets a frame in Heaven, 0 fallbacks to the body. Shots show the same scenery standing, running and in battle.
+Not measured: a battle with a moving camera (the only place the ship pack has world packets), other fields, and the
+no-room fallback, which never ran. Instruction and data cache misses were not counted, only CPU time.
+
+## All-field pack is the release default (2026-12-20)
+
+`tools/psp_static_pack.py` now builds every field and arena as world packets (`FIELD_WORLD`); `--battle-world-only` is the
+old default. The pack had been left at the arenas because of b808 (s810: Junes and Heaven 30 -> 20 FPS standing, 6 arena
+refusals on the long route). b812-b813 removed the standing cost and b816's chunked groups the large blocks, but the
+default was not changed then. The card space (143.8 MB against 104.7) does not matter (user decision).
+
+Rebuilt with the new default: 143,845,184 bytes, sha256 58bca228..., the file the PSP ran in every session below. 16,327 of
+23,854 entries are world packets; 380 arena entries, all still in world form.
+
+b843, PSP, 333 MHz, profiler off, packets against `p4_exp_no_world 1` in the same boot (close to the old release, not the
+same file; s819 had the two 1.2 ms apart). CPU / frame ms:
+
+| Scene | without field packets | all-field |
+|---|---|---|
+| Heaven `side_lr` route | 41.94 / 43.26, 41.91 / 43.01 | 39.67 / 41.22, 39.58 / 40.82 |
+| Junes 9 4 standing | 28.52 / 33.46, 28.52 / 33.48 | 29.46 / 33.48, 29.36 / 33.40 |
+| School 6 1 standing (one arm with packets) | 27.30 / 33.54, 27.34 / 33.49 | 27.55 / 33.58 |
+
+Standing costs up to 0.9 ms CPU and no frame time. Chain 20 1, 63 1, 6 2, 20 1, 9 4, event 164: 0 arena refusals, 0 group
+refusals, no crash; smallest largest-free block 385 KB (field 6 1, just before the chain). The full 50-minute route was
+not repeated.
+
+### `p4_ui_native` (b843): stays off
+
+| Scene | off, CPU ms | on, CPU ms |
+|---|---|---|
+| Tank battle 578, command menu | 36.81, 36.62 | 36.68, 36.70 |
+| Heaven route | 39.67, 39.58 | 39.59, 39.49 |
+| Event 164 dialogue | 30.41, 30.46 | 30.43, 30.43 |
+
+The -0.45 ms of s829 does not repeat. Pictures look the same in the battle command and skill menus, the main, Skill and
+Item menus, and two dialogue lines with a portrait. Correct where checked, no gain.

@@ -381,6 +381,10 @@ int p4_video_play(const char *directory, const char *name, int muted)
             video_shown = shown;
             if (p4_video_on_frame) p4_video_on_frame(shown);
             SceCtrlData pad; sceCtrlPeekBufferPositive(&pad, 1);
+#ifdef __PSP__
+            extern unsigned p4_pad_remap(unsigned buttons) __attribute__((weak));
+            if (p4_pad_remap) pad.Buttons = p4_pad_remap(pad.Buttons);
+#endif
             if (p4_video_buttons) pad.Buttons |= p4_video_buttons();
             if (pad.Buttons & (PSP_CTRL_START | PSP_CTRL_CIRCLE)) goto playback_end;
             if (audio_error) { log_line("audio error %08x", audio_error); goto done; }

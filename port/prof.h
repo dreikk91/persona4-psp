@@ -1,8 +1,6 @@
 /* The profiler (moved from rwsky.c, b322; included once, at the same place): sections read off the CPU
    counters (profmode t), the game task table (hwtask) and the ordering-table node table (hwot), the wraps that
    time RenderWare calls, p4_clock_prof, and kwlnTaskRunList with the tick count. */
-#ifdef P4_HW_PROFILE
-#include <pspdebug.h>
 enum { PROF_FRAME, PROF_ATOMIC, PROF_MESH, PROF_GUARD, PROF_SKIN, PROF_PTANK, PROF_2D, PROF_SYNC, PROF_VBLANK, PROF_SETUP, PROF_SHADE, PROF_EMIT, PROF_SUBMIT, PROF_HIT, PROF_GDRAW, PROF_KEY, PROF_UVSCAN, PROF_LIGHTS, PROF_HEMPTY, PROF_HBIND, PROF_DLIGHT, PROF_DDRAW, PROF_GCLASS, PROF_GLOOP, PROF_GCLIP, PROF_GSUB,
       PROF_MFRUST, PROF_MSLOT, PROF_MCOPY, PROF_ALTM, PROF_ABLACK, PROF_ACOVER, PROF_GESKIN, PROF_SECTOR, PROF_TASKS,
       PROF_SBONES, PROF_SGUARD, PROF_SDRAW, PROF_SMAT, PROF_SBIND, PROF_STEST,
@@ -15,6 +13,8 @@ enum { PROF_FRAME, PROF_ATOMIC, PROF_MESH, PROF_GUARD, PROF_SKIN, PROF_PTANK, PR
       PROF_LFIND, PROF_LSTATE, PROF_LMAT, PROF_LBITS, PROF_LLIGHT, PROF_LTEX, PROF_LCALL,
       PROF_WPASS, PROF_WDIR, PROF_WLTM, PROF_WKEY, PROF_WVIS, PROF_WEMIT,
       PROF_CWORLD, PROF_CWALL, PROF_CFLOOR, PROF_CATOM, PROF_CRW, PROF_CBOX, PROF_CGRID, PROF_MSCALE, PROF_MHAND, PROF_MMODE, PROF_AMUL, PROF_ATICK, PROF_PEMIT, PROF_PUPD, PROF_PCOMMIT, PROF_PDATA, PROF_PKEY, PROF_PTRAIL, PROF_WFLUSH, PROF_ENVP, PROF_SECTIONS }; /* b477: particles */ /* b475: mdlAdvanceModel's callees */ /* b464: field collision */ /* b454: world_direct.h */ /* b1398: inside 2d; b445: inside asl */
+#ifdef P4_HW_PROFILE
+#include <pspdebug.h>
 enum { PC_COUNT = 5 };
 /* counter words read per section edge: cpu cycles, stall, memory stall, imiss, dmiss (b73 read all 19, which itself
    cost a visible part of the frame at ~800 section edges a frame) */
@@ -36,9 +36,9 @@ static const char *const prof_names[PROF_SECTIONS] = { "frame", "atomic", "mesh"
     "cworld", "cwall", "cfloor", "catom", "crw", "cbox", "cgrid", "mscale", "mhand", "mmode", "amul", "atick", "pemit", "pupd", "pcommit", "pdata", "pkey", "ptrail", "wflush", "envp" };
 static const volatile unsigned *prof_regs;
 static int prof_state; /* 0 not tried, 1 live, -1 none */
-static unsigned prof_at[PROF_SECTIONS][PC_COUNT], prof_depth[PROF_SECTIONS], prof_calls[PROF_SECTIONS];
-static unsigned long long prof_sum[PROF_SECTIONS][PC_COUNT];
-static unsigned long long prof_mono[PROF_SECTIONS]; /* cycles, never reset: the task table subtracts nested render work */
+static unsigned (*prof_at)[PC_COUNT], prof_depth[PROF_SECTIONS], prof_calls[PROF_SECTIONS]; /* b862: prof_at on the heap (prof_live) */
+static unsigned long long (*prof_sum)[PC_COUNT]; /* b860a: heap (PROF_SECTIONS rows, prof_live), .bss is full */
+static unsigned long long *prof_mono; /* cycles, never reset: the task table subtracts nested render work. b865: heap (prof_live) */
 /* b572: the render sections again, split by the OT command they ran under (5 bucketed models, 9 whole clumps, 0x1c
    draw-state update, 0x0a world sectors): "hwotsec" rows. Set by p4_ot_begin_type (census FIX in sdkOtFlushBuckets). */
 enum { OT_CMDS = 4 };
@@ -70,6 +70,12 @@ static unsigned *prof_store_scratch; /* diagnostic-only heap storage: keep space
 static void prof_store_test(void);
 static int prof_live(void)
 {
+    if (!prof_sum && !(prof_sum = calloc(PROF_SECTIONS, sizeof *prof_sum)))
+        return 0;
+    if (!prof_at && !(prof_at = calloc(PROF_SECTIONS, sizeof *prof_at)))
+        return 0;
+    if (!prof_mono && !(prof_mono = calloc(PROF_SECTIONS, sizeof *prof_mono)))
+        return 0;
     if (prof_state == 0) {
         const volatile PspDebugProfilerRegs *r = sceKernelReferThreadProfiler();
         unsigned a = (unsigned)r;
@@ -97,8 +103,16 @@ static int prof_live(void)
     return prof_state > 0 || p4_prof_clock;
 }
 
+#include "prof_tree.h"
+#include "paths.h"
+#include "pc_sample.h"
 static void prof_begin(int s)
 {
+    if (px_on && s != PROF_FRAME) { /* b844 */
+        if (prof_depth[s]++ == 0)
+            px_push(PX_SEC, s);
+        return;
+    }
     if (p4_ge_prof >= 2) /* b711: the GE's time by kind of work */
         ge_prof_edge(s, 1);
     if (prof_live() && prof_depth[s]++ == 0)
@@ -107,6 +121,11 @@ static void prof_begin(int s)
 
 static void prof_end(int s)
 {
+    if (px_on && s != PROF_FRAME) {
+        if (prof_depth[s] && --prof_depth[s] == 0)
+            px_pop(PX_SEC + s, 0);
+        return;
+    }
     if (p4_ge_prof >= 2)
         ge_prof_edge(s, 0);
     if ((prof_state <= 0 && !p4_prof_clock) || !prof_depth[s] || --prof_depth[s])
@@ -125,7 +144,7 @@ static void prof_end(int s)
 }
 
 static void task_report(unsigned frames);
-static int p4_skipping(void);
+int p4_skipping(void);
 /* b191: hwtask and hwot keys (function addresses, node types) with this bit are ticks frameskip left undrawn: what
    still runs there for nobody to see (perf_status.md, plan item 5) */
 #define SKIP_KEY 0x80000000u
@@ -135,7 +154,7 @@ static void pose_census_report(unsigned frames);
 /* per frame: CPU kcycles, stall kcycles (total, memory), cache misses, FPU/VFPU instructions (k) */
 static void prof_report(unsigned frames)
 {
-    if ((prof_state <= 0 && !p4_prof_clock) || !frames)
+    if ((prof_state <= 0 && !p4_prof_clock) || !frames || px_on || !prof_sum)
         return;
     for (int s = 0; s < PROF_SECTIONS; s++) {
         unsigned long long *v = prof_sum[s];
@@ -151,7 +170,7 @@ static void prof_report(unsigned frames)
     pose_census_report(frames);
     p4_log("hwanim hierarchy nodes %u per frame, flags seen %x\n", kmat_nodes / frames, kmat_flags_or);
     kmat_nodes = 0, kmat_flags_or = 0;
-    memset(prof_sum, 0, sizeof prof_sum);
+    memset(prof_sum, 0, PROF_SECTIONS * sizeof *prof_sum);
     memset(prof_calls, 0, sizeof prof_calls);
 }
 
@@ -174,6 +193,8 @@ static unsigned task_overflow, task_lists;
 static unsigned long long task_list_cycles;
 static unsigned long long render_mono(void)
 {
+    if (!prof_mono)
+        return 0;
     return prof_mono[PROF_ATOMIC] + prof_mono[PROF_SECTOR] + prof_mono[PROF_2D] + prof_mono[PROF_SYNC] + prof_mono[PROF_VBLANK];
 }
 static void task_book(const KwlnTask *task, unsigned fn, unsigned cycles, unsigned long long render, const unsigned miss[3])
@@ -210,6 +231,13 @@ int p4_clock_prof = 0;
 static inline unsigned clock_cycles(void) { return sceKernelGetSystemTimeLow() * 333u; }
 static int run_task(KwlnTask *node)
 {
+    if (px_on) { /* b844 */
+        unsigned fn = (unsigned)node->update;
+        px_push(PX_TASK, fn - 0x08800000u);
+        int r = kwlnTaskRunUpdate(node);
+        px_pop(PX_TASK + fn - 0x08800000u, 0);
+        return r;
+    }
     if (prof_state <= 0 && !p4_clock_prof)
         return kwlnTaskRunUpdate(node);
     unsigned fn = (unsigned)node->update;
@@ -259,8 +287,12 @@ static unsigned long long ot_render_at[8];
 static unsigned ot_miss_at[8][3]; /* b570 */
 static signed char ot_cmd_prev[8]; /* b572 */
 static int ot_depth;
-unsigned p4_ot_begin(void)
+__attribute__((noinline)) unsigned p4_ot_begin(void)
 {
+    if (px_on) { /* b844: the part is named by p4_ot_end */
+        px_push(PX_SITE, (unsigned)__builtin_return_address(0) - 0x08800000u);
+        return PX_TOKEN | (unsigned)px_depth;
+    }
     if (prof_state <= 0 && !p4_clock_prof)
         return 0;
     if (ot_depth < 8)
@@ -268,8 +300,21 @@ unsigned p4_ot_begin(void)
     ot_depth++;
     return prof_state > 0 ? prof_regs[1 + prof_index[0]] : clock_cycles();
 }
+unsigned p4_ot_begin_fn(unsigned fn) /* b845: a part whose name is known before it runs: one tree node a function */
+{
+    if (px_on) {
+        px_push(PX_SITE, fn - 0x08800000u);
+        return PX_TOKEN | (unsigned)px_depth;
+    }
+    return p4_ot_begin();
+}
 void p4_ot_end(unsigned start, unsigned key)
 {
+    if (px_on) {
+        if ((start & 0xffff0000u) == PX_TOKEN)
+            px_pop(start & 0xffffu, key);
+        return;
+    }
     if ((prof_state <= 0 && !p4_clock_prof) || ot_depth <= 0)
         return;
     unsigned cycles = (prof_state > 0 ? prof_regs[1 + prof_index[0]] : clock_cycles()) - start;
@@ -304,6 +349,10 @@ unsigned p4_ot_type; /* b722: the ordering-table node being drawn (list_hunt.h) 
 unsigned p4_ot_begin_type(unsigned type) /* b572 */
 {
     p4_ot_type = type;
+    if (px_on) {
+        px_push(PX_OT, type);
+        return PX_TOKEN | (unsigned)px_depth;
+    }
     unsigned start = p4_ot_begin();
     if (prof_state <= 0)
         return start;
@@ -413,7 +462,7 @@ void __wrap_mdlQueueModelForDraw(void *queue, void *model)
     unsigned key = (unsigned)*(const unsigned short *)((const char *)model + 0xD4) << 16 | *(const unsigned short *)((const char *)model + 0xD6);
     unsigned upd0 = mc_pose_upd, same0 = mc_pose_same, shared0 = mc_pose_shared, sec0[MC_SECS];
     for (int k = 0; k < MC_SECS; k++)
-        sec0[k] = (unsigned)prof_sum[mc_sec[k]][0];
+        sec0[k] = prof_sum ? (unsigned)prof_sum[mc_sec[k]][0] : 0;
     mc_now = key;
     unsigned t0 = sceKernelGetSystemTimeLow();
     prof_begin(PROF_QMODEL);
@@ -437,7 +486,7 @@ void __wrap_mdlQueueModelForDraw(void *queue, void *model)
                 mc_key[i].unseen++, mc_key[i].unseen_us += us;
         }
         for (int k = 0; k < MC_SECS; k++)
-            mc_cyc[i][k] += (unsigned)prof_sum[mc_sec[k]][0] - sec0[k];
+            mc_cyc[i][k] += (prof_sum ? (unsigned)prof_sum[mc_sec[k]][0] : 0) - sec0[k];
         mc_key[i].upd += mc_pose_upd - upd0, mc_key[i].same += mc_pose_same - same0, mc_key[i].shared += mc_pose_shared - shared0;
         if (mc_key[i].last < (const void *)model) /* distinct models: counted while they come in rising order */
             mc_key[i].models++;
@@ -629,7 +678,7 @@ int p4_pose_census = 0;
 static int pc_sec9, pc_sec10, pc_skip;
 static unsigned pc_calls[5], pc_same[5], pc_again[5];
 enum { PC_SLOTS = 256 };
-static struct { const void *h; unsigned tick; } pc_last[PC_SLOTS];
+static struct PcLast { const void *h; unsigned tick; } *pc_last; /* b859: heap at the first census call (.bss room) */
 static unsigned pc_hash(const void *hierarchy)
 {
     const int *h = hierarchy;
@@ -661,6 +710,10 @@ int __wrap_func_00397c40(void *hierarchy)
     if (p4_pose_census) {
         ctx = mc_now != ~0u ? 0 : pc_sec10 ? 1 : pc_sec9 && pc_skip ? 2 : pc_sec9 ? 3 : 4;
         before = pc_hash(hierarchy);
+        if (!pc_last && !(pc_last = calloc(PC_SLOTS, sizeof *pc_last)))
+            p4_pose_census = 0, ctx = -1;
+    }
+    if (ctx >= 0) {
         unsigned slot = ((unsigned)hierarchy >> 4) * 2654435761u >> 24;
         pc_again[ctx] += pc_last[slot].h == hierarchy && pc_last[slot].tick == p4_anim_tick;
         pc_last[slot].h = hierarchy, pc_last[slot].tick = p4_anim_tick;
@@ -687,7 +740,7 @@ void *__wrap_func_003e9680(void *frame) { prof_begin(PROF_KFRAME); void *r = __r
 /* census FIXES hooks in mdlAdvanceModel (b139): id 0..5 = aframe..amotion, 6..8 = ablend, arebase, apose (b141);
    mdlUpdateDrawState (b182): 9 the whole call (dstate, or dskip in a frame frameskip leaves undrawn), 10 dpose,
    11 drestore, 12 dcolor, 13 dvis, 14 dfx, 15 dframe; mdlAdvanceModel again (b269): 16 ascale, 17 ahandle, 18 achild */
-static int p4_skipping(void);
+int p4_skipping(void);
 void p4_sec(int id, int begin)
 {
     if (id == 9)
@@ -723,27 +776,41 @@ void p4_sec(int id, int begin)
     }
 }
 #else
+#ifdef P4_LIGHT_PROF
+#include <pspdebug.h>
+#include "light_sec.h"
+#else
 #define prof_begin(s) ((void)0)
 #define prof_end(s) ((void)0)
+#endif
 int __real_func_00397c40(void *hierarchy);
 int p4_hanim_dispatch(unsigned *h, int (*original)(void *));
 int __wrap_func_00397c40(void *hierarchy)
 {
     return p4_hanim_dispatch(hierarchy, __real_func_00397c40);
 }
+#ifndef P4_LIGHT_PROF
 unsigned p4_ot_begin(void) { return 0; }
+unsigned p4_ot_begin_fn(unsigned fn) { (void)fn; return 0; }
 unsigned p4_ot_type; /* b722: the ordering-table node being drawn (list_hunt.h) */
 unsigned p4_ot_begin_type(unsigned type) { p4_ot_type = type; return 0; } /* b572 */
 void p4_sec(int id, int begin) { (void)id, (void)begin; }
 void p4_ot_end(unsigned start, unsigned key) { (void)start, (void)key; }
-void p4_ot_prim_note(const void *node) { (void)node; } /* b827 */
 #define run_task kwlnTaskRunUpdate
+#endif
+void p4_ot_prim_note(const void *node) { (void)node; } /* b827 */
 #endif
 /* b176: outside the profiler too; release builds need the tick for the far animation LOD */
 unsigned p4_anim_tick; /* b171: one per game tick (task list run), for the bone-update decisions */
 void kwlnTaskRunList(void)
 {
     p4_anim_tick++;
+#ifdef P4_HW_PROFILE
+    px_tick_begin(p4_skipping()); /* b844 */
+#endif
+#ifdef P4_LIGHT_PROF
+    ls_tick();
+#endif
     prof_begin(PROF_TASKS);
 #ifdef P4_HW_PROFILE
     unsigned before = prof_state > 0 ? prof_regs[1 + prof_index[0]] : 0;
@@ -770,6 +837,10 @@ void kwlnTaskRunList(void)
         task_list_cycles += prof_regs[1 + prof_index[0]] - before, task_lists++;
 #endif
     prof_end(PROF_TASKS);
+#ifdef P4_HW_PROFILE
+    px_tick_end();
+    pc_sample_poll(); /* b845 */
+#endif
 }
 #ifdef P4_HW_PROFILE
 #define PROF_COUNT(var, n) (var += (n))

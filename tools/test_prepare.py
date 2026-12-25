@@ -105,7 +105,7 @@ class PreparationTests(unittest.TestCase):
         import re
         from psp_disc import CONTAINERS
         from psp_prepare import inspect_disc
-        self.assertEqual(CONTAINERS, ('DATA', 'BTL', 'ENV', 'BGM'))
+        self.assertEqual(CONTAINERS, ('DATA', 'BTL'))
         files_c = (Path(__file__).resolve().parent.parent / 'port/files.c').read_text(encoding='utf-8')
         self.assertIn(f'#define NUM_CONTAINERS {len(CONTAINERS)}', files_c)
         names = re.findall(r'"([A-Z]+)"', re.search(r'containers\[NUM_CONTAINERS\]\s*=\s*\{([^}]+)\}', files_c)[1])
@@ -120,6 +120,79 @@ class PreparationTests(unittest.TestCase):
                  patch('psp_build.validate_elf'):
                 containers, _, _ = inspect_disc(iso)
             self.assertEqual([name for name, _, _ in containers], list(CONTAINERS))
+
+    def test_unused_movies_skipped(self):
+        from psp_video import UNUSED_MOVIES, movies
+        self.assertEqual(UNUSED_MOVIES, frozenset({'P3CTOP', 'P4SR'}))
+        fake_top = [('DATA.CVM', 10, 4096)]
+        fake_cvm = [('SFD/P3CTOP.SFD', 1, 100), ('SFD/P4CTOP1.SFD', 2, 200), ('SFD/P4SR.SFD', 3, 300)]
+        with tempfile.TemporaryDirectory() as tmp:
+            iso = Path(tmp) / 'p4.iso'
+            iso.write_bytes(b'')
+            with patch('psp_video.root', return_value=(0, 0)), \
+                 patch('psp_video.walk', side_effect=[fake_top, fake_cvm]):
+                rows = movies(iso)
+        self.assertEqual([p for p, _, _ in rows], ['SFD/P4CTOP1.SFD'])
+
+    def test_unused_bgm_skipped(self):
+        from psp_audio import UNUSED_BGM
+        self.assertEqual(len(UNUSED_BGM), 53)
+        for skipped in ('37.ADX', '38.ADX', '50.ADX', '60.ADX', '70.ADX', '91.ADX', '94.ADX', '115.ADX', 'THEME.ADX'):
+            self.assertIn(skipped, UNUSED_BGM)
+        for kept in ('01.ADX', '36.ADX', '39.ADX', '48.ADX', '61.ADX', '63.ADX', '92.ADX', '93.ADX', '108.ADX', '110.ADX', 'DUMMY.ADX'):
+            self.assertNotIn(kept, UNUSED_BGM)
+
+    def test_repack_strips_converted_sfd_and_afs(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            folder = Path(temporary)
+            iso, dest, state_path = folder / 'game.iso', folder / 'P4', folder / 'state.json'
+            # Build a fake CVM region with 4 files at LBAs 0..3 (sector = 0x800):
+            # kept A (5 bytes), skipped SFD (2048 bytes), skipped AFS (2048 bytes), kept B (3000 bytes).
+            cvm_header = bytes(0x1800)
+            file_a = b'HELLO'
+            file_sfd = b'S' * 0x800
+            file_afs = b'A' * 0x800
+            file_b = bytes(range(256)) * 11 + b'TAIL' * 46  # 3000 bytes -> 2 sectors
+            payload = (
+                file_a.ljust(0x800, b'\0')
+                + file_sfd
+                + file_afs
+                + file_b.ljust(0x1000, b'\0')
+            )
+            iso.write_bytes(cvm_header + payload)
+            dest.mkdir()
+            state = {'files': {}}
+            fake_entries = [
+                ('FIELD/A.BIN', 0, len(file_a)),
+                ('SFD/OP.SFD', 1, len(file_sfd)),
+                ('SOUND/V.AFS', 2, len(file_afs)),
+                ('FIELD/B.BIN', 3, len(file_b)),
+            ]
+            # PART = 0x1000 (2 sectors) forces kept A (1 sector) + kept B (2 sectors) across DATA.0 and DATA.1.
+            with patch('psp_prepare.PART', 0x1000), patch('psp_prepare.root', return_value=(0, 0)), \
+                 patch('psp_prepare.walk', side_effect=lambda *_: iter(fake_entries)):
+                first = extract_containers(iso, [('DATA', 0, len(cvm_header) + len(payload))], dest, state, state_path)
+                self.assertEqual((dest / 'DATA.0').stat().st_size, 0x1000)
+                self.assertEqual((dest / 'DATA.1').stat().st_size, 0x800)
+                self.assertFalse((dest / 'DATA.2').exists())
+                joined = (dest / 'DATA.0').read_bytes() + (dest / 'DATA.1').read_bytes()
+                index = dict((key, (where, size)) for key, where, size in struct.iter_unpack('<3I', (dest / 'p4files.idx').read_bytes()))
+                from psp_disc import path_hash
+                self.assertEqual(len(index), 2)
+                self.assertNotIn(path_hash('SFD/OP.SFD'), index)
+                self.assertNotIn(path_hash('SOUND/V.AFS'), index)
+                w_a, s_a = index[path_hash('FIELD/A.BIN')]
+                w_b, s_b = index[path_hash('FIELD/B.BIN')]
+                self.assertEqual((w_a & 7, w_a >> 3, s_a), (0, 0, len(file_a)))
+                self.assertEqual((w_b & 7, w_b >> 3, s_b), (0, 1, len(file_b)))
+                self.assertEqual(joined[0:len(file_a)], file_a)
+                self.assertEqual(joined[0x800:0x800 + len(file_b)], file_b)
+                # Verified resume keeps existing files untouched.
+                mtime0 = (dest / 'DATA.0').stat().st_mtime_ns
+                resumed = json.loads(state_path.read_text())
+                second = extract_containers(iso, [('DATA', 0, len(cvm_header) + len(payload))], dest, resumed, state_path)
+                self.assertEqual(first, second)
+                self.assertEqual((dest / 'DATA.0').stat().st_mtime_ns, mtime0)
 
 
 if __name__ == '__main__':

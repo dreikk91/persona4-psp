@@ -275,7 +275,7 @@ There is no new renderer to write. Every class already has a prepared-once descr
 | class | descriptor (prepared once) | per-frame emission | where |
 |---|---|---|---|
 | static field geometry | world packet (offline, P4ST_WORLD) | run boxes, inside runs as PRIM ranges, crossing runs cut | `static_world.h`, WD_PACK |
-| static, no packet; rigid props | static list (from the mesh cache at run time) | matrix + CALL | `static_list.h`, WD_CALL |
+| static, no packet; rigid props | static list (from the mesh cache at run time) | matrix, the light and material words (b895), CALL | `static_list.h`, WD_CALL |
 | instances of a prop | instance memo | matrix + CALL | `sl_memo_try` |
 | skinned characters | `SkinGeometry` (memory-stick cache) + `SkinList` | bone words + CALL | `skin.h` |
 | MatFX env, rigid | env list over its vertex copy | CALL after the base | `env_list.h` |

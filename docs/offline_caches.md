@@ -101,6 +101,22 @@ A group read: Heaven `F028_002.P01` 360 KB in 21 ms, corridor `F063_001.P01` 242
 at the end. Field 63: ~141 k pack draws per 256 frames, misses near 0. Heaven screenshot on/off (same build, route
 f63.txt): differences only on animated characters and particles and faint quantization edges. Not yet on a PSP.
 
+### Skins in the pack (b883 stage 1, b884 stage 2)
+
+`p4static.bin` also holds the skinned models' GE packets (rows `SKIN`, tools/psp_skin_pack.py; the PSP's own builder
+compiled for the host by tools/psp_skin_build.py). The PSP binds them in place ([skin_pack.h](../port/skin_pack.h)); its
+builder stays as the fallback, with counters by reason.
+
+- Stage 1: the same bytes as the PSP's builder. `--psp-strips` still makes this pack.
+- Stage 2: the strips are cut again on the PC (tools/skin_strips.c: greedy, 160 random restarts, winding kept). Batches,
+  groups and bone palettes do not change. Only opaque meshes with a vertex alpha of 255 and no blend tag; a group keeps
+  its old strip when the new one is not shorter (7,679 of 59,216). Triangles per group are compared at the build.
+
+Unique packets, stage 1 -> 2: vertices 4.69 -> 3.58 M (-24%), 90.8 -> 71.0 MB, 1,954,901 triangles in both. Pack 361.6 ->
+313.7 MB. PSP, b884 light, 333 MHz, GE busy a frame: field 6/2 26.2 -> 25.15 ms, 7/2 16.65 -> 13.9, 8/1 29.0 -> 27.6, 9/4
+25.35 -> 24.35. The frame period does not change where the CPU is the limit. Tank battle 578, menu: 24.8-25.2 -> 23.5 ms,
+the camera not matched between the two runs.
+
 ### Without p4static.bin: made on the PSP
 
 Prepare P4 always builds `p4static.bin` (a required artifact since b530, also in the developer update folder). If

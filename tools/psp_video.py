@@ -24,16 +24,21 @@ ROOT = Path(__file__).resolve().parent.parent
 HEADER = struct.Struct('<4s15I')
 RECORD = struct.Struct('<II')  # AVCC packet bytes, presentation timestamp in 90 kHz
 VERSION = 1
+# Issue #69: unused SFD files left on the disc (P3CTOP = Persona 3 opening, P4SR = early silent credits).
+UNUSED_MOVIES = frozenset({'P3CTOP', 'P4SR'})
 
 
-def movies(iso):
+def movies(iso, include_unused=False):
     with iso.open('rb') as f:
         top = {p: (lba, size) for p, lba, size in walk(f, 0, *root(f, 0))}
         if 'DATA.CVM' not in top:
             raise ValueError('DATA.CVM missing from ISO')
         base = top['DATA.CVM'][0] * SECTOR + CVM_BASE
-        return [(p, base + lba * SECTOR, size)
+        rows = [(p, base + lba * SECTOR, size)
                 for p, lba, size in walk(f, base, *root(f, base)) if p.endswith('.SFD')]
+        if not include_unused:
+            rows = [row for row in rows if Path(row[0]).stem.upper() not in UNUSED_MOVIES]
+        return rows
 
 
 def ffmpeg_path(explicit=None):

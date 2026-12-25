@@ -24,6 +24,17 @@ static unsigned modulate_colour(unsigned vertex, unsigned material)
 static inline V3 rotate(const V3 *v, const Matrix *m);
 const Matrix *p4r_003e9700(void *frame);
 
+static int draw_world_sector; /* RpWorldSector draw: normals are RpVertexNormal (s8[4]), lights use rpLIGHTLIGHTWORLD */
+/* issue #77: world sectors lit by the GE (1: light is GE state, the cache key holds no light, so battle light changes
+   rebuild nothing) or baked on the CPU into unlit Vertex3D (0: 4 bytes a vertex smaller, but every light change
+   re-shades the arena: 6-14k vertices a frame in battle 518 attacks, PPSSPP). PSP A/B pending in battle 518. */
+int p4_sector_ge = 1;
+static inline V3 world_normal_v3(const void *normals, int j)
+{
+    const signed char *n = (const signed char *)normals + j * 4;
+    return (V3){ n[0] * (1.0f / 127.0f), n[1] * (1.0f / 127.0f), n[2] * (1.0f / 127.0f) };
+}
+
 static unsigned shade_colour(unsigned base, const V3 *normal, const Matrix *model, const Material *material, const SceneLight *light)
 {
     V3 n = model ? rotate(normal, model) : *normal;
@@ -94,63 +105,209 @@ static inline unsigned shade_fast(unsigned base, const V3 *n, const ShadeSetup *
    ambient and the global ambient is the material colour, so prelight x colour; emissive is colour x ka x the ambient
    light; light 0 adds colour x kd x the directional light x N.L. Differs from shade_fast + modulate_colour only where
    a channel saturates: the GE clamps after the material colour, the CPU path before it. */
-static void bind_ge_light_body(const Material *material, int modulate, const SceneLight *light);
-static void bind_ge_light(const Material *material, int modulate, const SceneLight *light)
+static int sl_recording, sk_recording;
+#if defined P4_HW_PROFILE || defined P4_LIGHT_PROF
+int p4_list_check = 0; /* skin and reflection lists: one that would be replayed is recorded again and compared word for word ("list check") */
+#else
+#define p4_list_check 0
+#endif
+static unsigned lt_checks, lt_diffs;
+#include "key_census.h"
+/* b895 (rwsky.c). While a list is recorded, each lit material that differs from the one before leaves a mark of
+   LIVE_W NOPs (live_mark); the frame being drawn gets the real words there (sl_inline), the kept list a RET (live_sites),
+   and live_call sends a material's words before each piece. The first one's go before the CALL: no cut. */
+enum { LIVE_W = 5 };
+typedef struct { const Material *m; unsigned light, c, w[LIVE_W]; unsigned short at; unsigned char mod; } LiveMesh; /* w: for this light and colour; at: where its piece starts */
+typedef struct { int n; LiveMesh mesh[]; } SlLive;
+enum { SL_LIVE_MAX = 32, LIVE_MARK = 0x4C4D00 };
+static struct { LiveMesh mesh; unsigned *at; } *sl_live; /* SL_LIVE_MAX, this recording's (heap: .bss is full) */
+static int sl_live_n, sl_live_bad;
+static unsigned live_dirs_sent, live_words_sent, live_cuts;
+static int live_on(const V3 *normals) { return normals && (!draw_world_sector || p4_sector_ge); }
+static void live_unknown(void)
 {
-    unsigned kept = kept_lights;
-    prof_begin(PROF_LBIND);
-    bind_ge_light_body(material, modulate, light);
-    prof_end(PROF_LBIND);
-    lights_bound += kept_lights == kept;
+    gs.live.known = 0, gs.lit_const = 0;
+    for (int i = 0; i < SCENE_DIRS; i++)
+        gs.known &= ~(1u << (GU_LIGHT0 + i));
 }
-static void bind_ge_light_body(const Material *material, int modulate, const SceneLight *light)
+/* what of a lit draw depends on the material's colour and the scene light (bind_ge_light): ALC, ALA (the alpha the
+   vertex alpha is multiplied with), EMC, DLC0, DLC1 */
+static void live_words(unsigned w[LIVE_W], const Material *m, int modulate, const SceneLight *l)
 {
-    unsigned c = modulate ? material->colour : 0xffffffff, emissive = 0, diffuse = 0;
-    if (gu_mesh_mode) { /* same colour, material terms and light as the last lit draw: only switch lighting on */
-        unsigned key[GE_LIGHT_KEY];
-        key[0] = c;
-        memcpy(key + 1, &material->ambient, 4);
-        memcpy(key + 2, &material->diffuse, 4);
-        memcpy(key + 3, light, sizeof *light);
-        key[GE_LIGHT_KEY - 1] = 0;
-        if (gs.light_known && !memcmp(key, gs.light_key, sizeof key)) {
-            kept_lights++;
-            st_enable(GU_LIGHTING, 1);
-            return;
-        }
-        memcpy(gs.light_key, key, sizeof key);
-        gs.light_known = 1;
-    }
-    const float *ambient = &light->ambient.x;
+    unsigned c = modulate ? m->colour : 0xffffffff, emissive = 0, diffuse[2] = { 0, 0 };
     for (int k = 0; k < 3; k++) {
         float mc = c >> (k * 8) & 255;
-        emissive |= byte_colour(mc * material->ambient * ambient[k] + 0.5f) << (k * 8);
+        emissive |= byte_colour(mc * m->ambient * (&l->ambient.x)[k] + 0.5f) << (k * 8);
+        for (int i = 0; i < SCENE_DIRS; i++)
+            diffuse[i] |= byte_colour(mc * m->diffuse * (&scene_dir_colour(l, i)->x)[k] + 0.5f) << (k * 8);
     }
+    w[0] = 0x5Cu << 24 | (c & 0xffffff), w[1] = 0x54u << 24 | emissive, w[2] = 0x90u << 24 | diffuse[0], w[3] = 0x93u << 24 | diffuse[1];
+    w[4] = 0x5Du << 24 | c >> 24;
+}
+/* lights 0 and 1 less their colour (key: l's hash) */
+static void live_dirs(const SceneLight *l, unsigned key)
+{
+    if ((gs.live.known & 1) && gs.live.dirs == key)
+        return;
+    for (int i = 0; i < SCENE_DIRS; i++) {
+        const V3 *d = scene_dir(l, i), *c = scene_dir_colour(l, i);
+        int on = (c->x || c->y || c->z) && (d->x || d->y || d->z); /* a zero direction would normalise to NaN */
+        if (on) {
+            union { float f; unsigned u; } x = { -d->x }, y = { -d->y }, z = { -d->z };
+            ge_word(0x63 + 3 * i, x.u >> 8), ge_word(0x64 + 3 * i, y.u >> 8), ge_word(0x65 + 3 * i, z.u >> 8);
+            ge_word(0x5F + i, GU_DIRECTIONAL << 8 & 0x300), ge_word(0x8F + 3 * i, 0);
+        }
+        st_enable(GU_LIGHT0 + i, on);
+    }
+    gs.live.known |= gu_mesh_mode, gs.live.dirs = key;
+    live_dirs_sent++;
+}
+static void live_send(const unsigned w[LIVE_W])
+{
+    unsigned *l = gu_list->current;
+    for (int k = 0; k < LIVE_W; k++)
+        if (!(gs.live.known & 2) || gs.live.w[k] != w[k])
+            *l++ = w[k];
+    live_words_sent += l - gu_list->current;
+    gu_list->current = l;
+    memcpy(gs.live.w, w, sizeof gs.live.w);
+    gs.live.known |= gu_mesh_mode << 1;
+}
+/* a lit draw going into a list being recorded */
+static void live_mark(const Material *m, int modulate, const SceneLight *l, unsigned key)
+{
+    int n = sl_live_n;
+    if (!sl_live_bad && n && sl_live[n - 1].mesh.m == m && sl_live[n - 1].mesh.mod == (modulate != 0))
+        return;
+    if (!sl_live)
+        sl_live = malloc(SL_LIVE_MAX * sizeof *sl_live);
+    LiveMesh e = { .m = m, .light = key, .c = modulate ? m->colour : 0xffffffff, .mod = modulate != 0 };
+    live_words(e.w, m, modulate, l);
+    if (sl_live_bad || !sl_live || n >= SL_LIVE_MAX || draw_material_ge) { /* drawn as it is; the list is refused (live_sites) */
+        sl_live_bad = 1;
+        live_send(e.w);
+        return;
+    }
+    sl_live[n].mesh = e, sl_live[n].at = gu_list->current, sl_live_n++;
+    for (int k = 0; k < LIVE_W; k++)
+        ge_word(0, LIVE_MARK | n);
+    memcpy(gs.live.w, e.w, sizeof gs.live.w), gs.live.known |= 2; /* sl_inline writes them there */
+}
+/* the finished list's marks: 0 no lit draw, else its materials and pieces; *bad: not every mark was found, refuse the list */
+static SlLive *live_sites(unsigned *list, int k, int *bad)
+{
+    int n = 0;
+    *bad = sl_live_bad;
+    if (!sl_live_n || sl_live_bad)
+        return 0;
+    SlLive *v = malloc(sizeof *v + sl_live_n * sizeof *v->mesh);
+    for (int i = 0; v && n < sl_live_n && i + LIVE_W <= k; i++) {
+        if (list[i] != (unsigned)(LIVE_MARK | n))
+            continue;
+        v->mesh[n] = sl_live[n].mesh, v->mesh[n].at = i + LIVE_W;
+        for (int j = 0; j < LIVE_W; j++)
+            list[i + j] = 0;
+        if (n)
+            list[i] = 0x0Bu << 24;
+        n++, i += LIVE_W - 1;
+    }
+    if (n != sl_live_n) {
+        free(v);
+        *bad = 1;
+        return 0;
+    }
+    v->n = n;
+    live_cuts += n - 1;
+    return v;
+}
+/* the CALL of a recorded list (v: its lit materials, 0 none) under the light l (key: its hash). A list cut in pieces does
+   sl_keep's box test here, for all of them: skipped inside the list, it would leave the pieces after it without their
+   state. The GE may skip the words after the test, so what they set is not known afterwards. */
+static void live_call(const unsigned *list, SlLive *v, const SceneLight *l, unsigned key)
+{
+    unsigned *box = 0;
+    for (int i = 0; i < (v ? v->n : 1); i++) {
+        const unsigned *at = list + (i ? v->mesh[i].at : 0);
+        if (v) {
+            LiveMesh *e = &v->mesh[i];
+            unsigned c = e->mod ? e->m->colour : 0xffffffff;
+            if (e->light != key || e->c != c)
+                live_words(e->w, e->m, e->mod, l), e->light = key, e->c = c;
+            if (!i)
+                live_dirs(l, key);
+            live_send(e->w);
+            if (!i && v->n > 1 && list[5] >> 24 == 0x09) {
+                box = gu_list->current;
+                memcpy(box, list, 4 * sizeof *box); /* VTYPE BASE VADDR BOUNDINGBOX */
+                gu_list->current += 6;
+                at += 6;
+            }
+        }
+        ge_word(0x10, (unsigned)at >> 8 & 0xf0000); /* BASE */
+        ge_word(0x0A, (unsigned)at & 0xffffff);     /* CALL */
+    }
+    if (box) {
+        unsigned end = (unsigned)gu_list->current;
+        box[4] = 0x10u << 24 | (end >> 8 & 0xf0000), box[5] = 0x09u << 24 | (end & 0xffffff); /* BJUMP */
+        gs.live.known &= ~2;
+    }
+}
+/* p4_list_check: a list made fresh (now) against the one that would have been replayed (ref), n words; skip: words of this command
+   (bone matrix data, written per frame) are not compared */
+static int lt_strict_tex; /* b861: texture and CLUT addresses compared too (p4_skin_tex_check) */
+static int lt_addr_cmd(unsigned c) /* addresses of per-recording data: VADDR IADDR JUMP CALL BASE TBP/TBW CBP/CBW */
+{
+    if (lt_strict_tex && ((c >= 0xA0 && c <= 0xAF) || c == 0xB0 || c == 0xB1))
+        return 0;
+    return c == 0x01 || c == 0x02 || c == 0x08 || c == 0x0A || c == 0x10 || (c >= 0xA0 && c <= 0xAF) || c == 0xB0 || c == 0xB1;
+}
+static void lt_compare(const char *what, const unsigned *now, const unsigned *ref, int n, unsigned skip)
+{
+    int diffs = 0, first = -1;
+    for (int i = 0; i < n; i++) {
+        unsigned c = now[i] >> 24;
+        if (now[i] != ref[i] && (c != skip || ref[i] >> 24 != skip) && !(c == ref[i] >> 24 && lt_addr_cmd(c)))
+            diffs++, first = first < 0 ? i : first;
+    }
+    lt_checks++;
+    if (diffs) {
+        lt_diffs++;
+        static unsigned logged;
+        if (logged++ < 16) {
+            p4_log("list check %s: %d of %d words differ, first %d: %08x kept %08x\n", what, diffs, n, first, now[first], ref[first]);
+            char line[200];
+            int o = 0, shown = 0;
+            for (int i = first; i < n && shown < 8 && o < 170; i++) {
+                unsigned c = now[i] >> 24;
+                if (now[i] != ref[i] && (c != skip || ref[i] >> 24 != skip) && !(c == ref[i] >> 24 && lt_addr_cmd(c)))
+                    o += snprintf(line + o, sizeof line - o, " %d:%08x/%08x", i, now[i], ref[i]), shown++;
+            }
+            p4_log("list check %s words:%s\n", what, line);
+        }
+    }
+}
+static void bind_ge_light(const Material *material, int modulate, const SceneLight *light)
+{
+    prof_begin(PROF_LBIND);
+    unsigned key = hash_words(2166136261u, light, sizeof *light);
     st_enable(GU_LIGHTING, 1);
     st_enable(GU_LIGHT2, 0);
     st_enable(GU_LIGHT3, 0);
-    /* b366: libpspgu's words (read from its objects): CMAT, AC/AA, model colours EMC DMC AMC SMC */
-    ge_word(0x53, GU_AMBIENT);
-    ge_word(0x5C, c), ge_word(0x5D, c >> 24);
-    ge_word(0x54, emissive), ge_word(0x56, 0xffffff), ge_word(0x55, 0xffffff), ge_word(0x57, 0);
-    ge_word(0x58, 255); /* ambient material alpha: a skin batch leaves its own (skin.h) (persona4-portable fork, b651) */
-    for (int i = 0; i < SCENE_DIRS; i++) {
-        const V3 *d = scene_dir(light, i);
-        const float *directional = &scene_dir_colour(light, i)->x;
-        unsigned diffuse = 0;
-        for (int k = 0; k < 3; k++)
-            diffuse |= byte_colour((float)(c >> (k * 8) & 255) * material->diffuse * directional[k] + 0.5f) << (k * 8);
-        if (diffuse && (d->x || d->y || d->z)) { /* a zero direction would normalise to NaN */
-            /* light i: position x y z (float >> 8), type (directional, diffuse), diffuse and ambient colour */
-            union { float f; unsigned u; } x = { -d->x }, y = { -d->y }, z = { -d->z };
-            ge_word(0x63 + 3 * i, x.u >> 8), ge_word(0x64 + 3 * i, y.u >> 8), ge_word(0x65 + 3 * i, z.u >> 8);
-            ge_word(0x5F + i, (GU_DIRECTIONAL << 8 & 0x300) | 0);
-            ge_word(0x90 + 3 * i, diffuse), ge_word(0x8F + 3 * i, 0);
-            st_enable(GU_LIGHT0 + i, 1);
-        } else {
-            st_enable(GU_LIGHT0 + i, 0);
-        }
+    if (!gs.lit_const) { /* b366: libpspgu's words (read from its objects): CMAT, model colours DMC AMC SMC, AMA */
+        ge_word(0x53, GU_AMBIENT);
+        ge_word(0x56, 0xffffff), ge_word(0x55, 0xffffff), ge_word(0x57, 0), ge_word(0x58, 255);
+        gs.lit_const = gu_mesh_mode;
     }
+    if (sl_recording || sk_recording)
+        live_mark(material, modulate, light, key);
+    else {
+        unsigned w[LIVE_W];
+        live_words(w, material, modulate, light);
+        live_dirs(light, key);
+        live_send(w);
+    }
+    lights_bound++;
+    prof_end(PROF_LBIND);
 }
 
 /* A unit normal's component as s8 (127 = 1). */
@@ -163,14 +320,19 @@ static inline signed char normal_s8(float c)
 /* Vertex j of an array as the GE lights it: doubled prelight (or black) as the material's ambient, unit normal in s8. */
 static inline void put_lit_vertex(Vertex3DN *v, const V3 *position, float (*uv)[2], float du, float dv, const unsigned *preLit, const V3 *normals, int j)
 {
-    const V3 *n = &normals[j];
-    float len = sqrtf(n->x * n->x + n->y * n->y + n->z * n->z), inv = len > 0 ? 1.0f / len : 0;
     v->u = uv ? uv[j][0] - du : 0;
     v->v = uv ? uv[j][1] - dv : 0;
     v->colour = preLit ? double_colour(preLit[j]) : 0xff000000;
-    v->nx = normal_s8(n->x * inv);
-    v->ny = normal_s8(n->y * inv);
-    v->nz = normal_s8(n->z * inv);
+    if (draw_world_sector) { /* RpVertexNormal: already unit s8, the GE's format */
+        const signed char *s = (const signed char *)normals + j * 4;
+        v->nx = s[0], v->ny = s[1], v->nz = s[2];
+    } else {
+        const V3 *n = &normals[j];
+        float len = sqrtf(n->x * n->x + n->y * n->y + n->z * n->z), inv = len > 0 ? 1.0f / len : 0;
+        v->nx = normal_s8(n->x * inv);
+        v->ny = normal_s8(n->y * inv);
+        v->nz = normal_s8(n->z * inv);
+    }
     v->pad = 0;
     v->x = position[j].x;
     v->y = position[j].y;
@@ -180,7 +342,11 @@ static inline void put_lit_vertex(Vertex3DN *v, const V3 *position, float (*uv)[
 /* draw_tested of a compact or cached mesh; vtype with normals means GE-lit */
 /* b165 census of 3D draws (p4_probe_3d, poke it live): per material, its texture name, blend, colour, flags and the
    words after the material (RenderWare plugin data such as MatFX), to tell the arena floor, chests and Shadows. */
+#ifdef P4_HW_PROFILE
 int p4_probe_3d = 0;
+#else
+#define p4_probe_3d 0
+#endif
 unsigned p4_hide_material; /* debug: this material is not drawn (identify a surface by hiding it) */
 typedef struct { const Material *material; unsigned blend, test, vtype, calls, triangles; int modulate; unsigned mask; } Census3D;
 enum { CENSUS3D = 160 };
@@ -232,6 +398,95 @@ static inline void matfx_uv_apply(float *u, float *v, const Matrix *m)
     *u = u0 * m->right.x + v0 * m->up.x + m->pos.x;
     *v = u0 * m->right.y + v0 * m->up.y + m->pos.y;
 }
+/* b848 p4_uv_list: an atomic with RpMatFX/RpUVAnim UV transforms (scale and offset, no rotation) drawn from a
+   prepared list, as Xenosaga's renderer does: the list and its vertices are made once, and each frame only the GE's
+   UV scale/offset words (TEXSCALE/TEXOFFSET) are written into it. While such a list is recorded (sl_uv_on) a UV
+   material sends 4 marker words (USCALE arg 0xff80nn, nn its index; -inf/NaN, never a real scale) that sl_keep finds
+   in the finished list (sl_uv_take) and sl_uv_frame (static_list.h) rewrites at every frame start from the live
+   matrix. Before, these atomics took RenderWare's body every frame: PSP b848 Heaven run, 19 a frame, 7.1 ms
+   (world direct not kept none, sp_why 98). 0: the body for them, as b847. */
+int p4_uv_list = 1;
+enum { SL_UV_MAX = 32 };
+typedef struct { const Material *m; unsigned short at; float d[4]; } UvMesh; /* at: its 4 words in the list; d: the vertices' own UV decode (b849, b903) */
+static int sl_recording;
+static int sl_uv_on, sl_uv_n;
+/* b891: the recording is also this frame's drawing: its marker words get their real values in place once the list was
+   copied (or refused). Before, every recorded frame drew the atomic with UV scale and offset -inf, so its texture was
+   gone: PSP b890, the bust in the all-out attack prompt is refused each time (cut by the guard, SL_WHY_GUARD) and
+   recorded again 2-4 frames later, which showed as a flicker (missing in 6 of 10 shown frames). */
+static struct { UvMesh mesh; unsigned *at, w[4]; } *sl_uv_live; /* SL_UV_MAX (heap: .bss is full) */
+/* the material's UV transform (none: identity) after the vertices' decode d, as the GE's 4 words. 0: it rotates */
+static int sl_uv_write(unsigned w[4], const UvMesh *u)
+{
+    const Matrix *m = matfx_uv_matrix(u->m);
+    if (matfx_uv_is_rot(m))
+        return 0;
+    float sx = m ? m->right.x : 1.0f, sy = m ? m->up.y : 1.0f, tx = m ? m->pos.x : 0.0f, ty = m ? m->pos.y : 0.0f;
+    float v[4] = { sx * u->d[0], sy * u->d[1], sx * u->d[2] + tx, sy * u->d[3] + ty };
+    for (int j = 0; j < 4; j++) {
+        unsigned b;
+        memcpy(&b, &v[j], 4);
+        w[j] = (0x48u + j) << 24 | b >> 8;
+    }
+    return 1;
+}
+/* a UV material's draw going into a list being recorded: the marker words. uvs: what they stand for now */
+static void sl_uv_mark(const Material *material, const float *decode, const float uvs[4])
+{
+    int n = sl_uv_n++;
+    gs.texscale_known = 0;
+    if (!sl_uv_live)
+        sl_uv_live = malloc(SL_UV_MAX * sizeof *sl_uv_live);
+    if (n >= SL_UV_MAX || !sl_uv_live) {
+        bind_texscale(uvs); /* drawn as it is, the list is refused (sl_uv_take) */
+        return;
+    }
+    UvMesh *u = &sl_uv_live[n].mesh;
+    *u = (UvMesh){ .m = material, .d = { 1, 1, 0, 0 } };
+    if (decode)
+        memcpy(u->d, decode, sizeof u->d);
+    sl_uv_write(sl_uv_live[n].w, u);
+    sl_uv_live[n].at = gu_list->current;
+    ge_word(0x48, 0xff8000 | n);
+    ge_word(0x49, 0xff8000), ge_word(0x4A, 0xff8000), ge_word(0x4B, 0xff8000);
+}
+static void sl_inline(void) /* b895: and the light words (live_mark) */
+{
+    for (int i = 0; i < sl_live_n; i++)
+        memcpy(sl_live[i].at, sl_live[i].mesh.w, sizeof sl_live[i].mesh.w);
+    sl_live_n = sl_live_bad = 0;
+    for (int i = 0; i < sl_uv_n && i < SL_UV_MAX; i++)
+        memcpy(sl_uv_live[i].at, sl_uv_live[i].w, sizeof sl_uv_live[i].w);
+    sl_uv_n = 0; /* the pointers are this recording's only */
+}
+/* b849: a world/local packet's own UV decode (P4StaticHeader uv: u16 UVs) while its meshes are drawn; a UV transform
+   composes with it (scale x decode, scale x decode offset + offset) and the decode is restored after the draw */
+static const float *draw_uv_decode;
+static unsigned sl_uv_refused, sl_uv_lists, sl_uv_dropped, sl_uv_patched, sl_uv_keeps, sl_uv_moved; /* b855 moved: words that changed (the transform animates) */
+typedef struct { int n; const unsigned *list; UvMesh mesh[]; } SlUv;
+/* b848: the marker words of a finished list (after flatten and compile), in the order they were sent, found and written;
+   0: refuse the list (one is missing, or its transform rotates now). sl_uv_n is not 0 */
+static SlUv *sl_uv_take(unsigned *list, int k)
+{
+    int n = 0;
+    SlUv *u = sl_uv_live && sl_uv_n <= SL_UV_MAX ? malloc(sizeof *u + sl_uv_n * sizeof *u->mesh) : 0;
+    for (int i = 0; u && n < sl_uv_n && i + 3 < k; i++) {
+        if (list[i] != (0x48u << 24 | 0xff8000 | n) || list[i + 1] != (0x49u << 24 | 0xff8000) ||
+            list[i + 2] != (0x4Au << 24 | 0xff8000) || list[i + 3] != (0x4Bu << 24 | 0xff8000))
+            continue;
+        u->mesh[n] = sl_uv_live[n].mesh, u->mesh[n].at = i;
+        if (!sl_uv_write(list + i, &u->mesh[n]))
+            break;
+        n++;
+    }
+    if (n != sl_uv_n) {
+        free(u);
+        sl_uv_refused++;
+        return 0;
+    }
+    u->n = n, u->list = list;
+    return u;
+}
 static int translucent_material(const Material *material, int modulate)
 {
     /* b268: a MatFX env-map material is followed by its env pass, which writes the depth (PS2 GS dump): keep its order */
@@ -239,6 +494,16 @@ static int translucent_material(const Material *material, int modulate)
         p4_late_rgb_material(sky_state[3],sky_state[2]?sky_state[2]:BLEND_NORMAL,pixel_mask,material->colour>>24);
 }
 static int translucent_defer(int prim,int vtype,int count,const void *indices,const void *vertices,const Material *material,int modulate);
+/* a UV transform without rotation as the GE's UV scale and offset, after the packet's decode (b849) */
+static void uv_texscale_of(float uvs[4], const Matrix *uvm)
+{
+    uvs[0] = uvm->right.x, uvs[1] = uvm->up.y, uvs[2] = uvm->pos.x, uvs[3] = uvm->pos.y;
+    if (draw_uv_decode) {
+        const float *d = draw_uv_decode;
+        uvs[2] = uvm->right.x * d[2] + uvm->pos.x, uvs[3] = uvm->up.y * d[3] + uvm->pos.y;
+        uvs[0] = uvm->right.x * d[0], uvs[1] = uvm->up.y * d[1];
+    }
+}
 static void draw_mesh_vertices(int prim, int vtype, int count, const void *indices, const void *vertices, const Material *material, int modulate, const SceneLight *light)
 {
     if (census3d_skip(material, vtype, count, modulate))
@@ -251,13 +516,23 @@ static void draw_mesh_vertices(int prim, int vtype, int count, const void *indic
     }
     prof_end(PROF_DLIGHT);
     draw_material_alpha = modulate ? material->colour >> 24 : 255;
-    if (!ge && translucent_defer(prim,vtype,count,indices,vertices,material,modulate))
+    const CutinFit *cutin = cutin_fits ? cutin_begin(material) : 0; /* issue #67 */
+    if (!ge && !cutin && translucent_defer(prim,vtype,count,indices,vertices,material,modulate))
         return;
     const Matrix *uvm = matfx_uv_matrix(material);
     int uv_texscale = 0;
-    if (uvm && !matfx_uv_is_rot(uvm) &&
-        (uvm->right.x != 1.0f || uvm->up.y != 1.0f || uvm->pos.x != 0.0f || uvm->pos.y != 0.0f)) {
-        float uvs[4] = { uvm->right.x, uvm->up.y, uvm->pos.x, uvm->pos.y };
+    if (cutin && cutin->uv) {
+        bind_texscale(cutin->uvs);
+        uv_texscale = 1;
+    } else if (uvm && sl_recording && sl_uv_on && !matfx_uv_is_rot(uvm)) { /* b848: marker words, written per frame */
+        float uvs[4];
+        uv_texscale_of(uvs, uvm);
+        sl_uv_mark(material, draw_uv_decode, uvs);
+        uv_texscale = 1;
+    } else if (uvm && !matfx_uv_is_rot(uvm) &&
+        (draw_uv_decode || uvm->right.x != 1.0f || uvm->up.y != 1.0f || uvm->pos.x != 0.0f || uvm->pos.y != 0.0f)) {
+        float uvs[4];
+        uv_texscale_of(uvs, uvm);
         bind_texscale(uvs);
         uv_texscale = 1;
     }
@@ -265,7 +540,8 @@ static void draw_mesh_vertices(int prim, int vtype, int count, const void *indic
     draw_tested(prim, vtype, count, indices, vertices);
     prof_end(PROF_DDRAW);
     if (uv_texscale)
-        bind_texscale(0);
+        bind_texscale(cutin ? 0 : draw_uv_decode);
+    cutin_end(cutin);
     if (ge)
         st_enable(GU_LIGHTING, 0);
 }
@@ -285,10 +561,11 @@ static int scene_lights_world(SceneLight *out)
     light_world_calls++;
     const unsigned *head = (const unsigned *)(world + 0x3c); /* directionalLightList: RwLinkList of RpLight.inWorld (+0x34) */
     const unsigned *node = (const unsigned *)head[0];
+    unsigned flag = draw_world_sector ? 2 : 1; /* rpLIGHTLIGHTWORLD : rpLIGHTLIGHTATOMICS */
     int dirs = 0;
     for (int guard = 0; node && node != head && guard < 32; guard++, node = (const unsigned *)node[0]) {
         const unsigned char *light = (const unsigned char *)node - 0x34;
-        if (light[0] != 3 || !(light[2] & 1)) /* rpLIGHT, rpLIGHTLIGHTATOMICS */
+        if (light[0] != 3 || !(light[2] & flag)) /* rpLIGHT, rpLIGHTLIGHTWORLD / rpLIGHTLIGHTATOMICS */
             continue;
         const float *colour = (const float *)(light + 0x18);
         if (light[1] == 2) { /* rpLIGHTAMBIENT */
@@ -318,9 +595,10 @@ P4_HOT static SceneLight scene_lights(void)
         light_world_none++; /* no world being rendered (a 2D pass): the old globals */
     }
     unsigned char *ambient = (void *)R32(0x764b64), *directional = (void *)R32(0x764b68);
-    if (ambient && ambient[1] == 2 && (ambient[2] & 1))
+    unsigned flag = draw_world_sector ? 2 : 1;
+    if (ambient && ambient[1] == 2 && (ambient[2] & flag))
         memcpy(&out.ambient, ambient + 24, sizeof(V3));
-    if (directional && directional[1] == 1 && (directional[2] & 1)) {
+    if (directional && directional[1] == 1 && (directional[2] & flag)) {
         void *frame = *(void **)(directional + 4);
         if (frame) {
             memcpy(&out.diffuse, directional + 24, sizeof(V3));
@@ -448,11 +726,17 @@ static void churn_report(unsigned frames)
    GCC -O2 may load the words before the caller's float stores (strict aliasing): b104-b108 hashed stale stack words, so
    ~100 cache keys a frame changed at random (Dojima's room 50 -> 75 ms, Heaven differing by 18 ms between builds). */
 typedef unsigned __attribute__((may_alias)) AliasWord;
+/* b862: FNV on words alone moved a change only upwards (a multiply carries no bit down), so a word's high bits (a colour's
+   alpha, a float's sign and exponent) reached only the hash's top bits, and changes in several words cancelled there:
+   a character fading in 0x20 steps over 4 meshes kept its skin list key (5d5635dd at alpha 0x20 and 0x40) and replayed
+   the old alpha (p4_skin_tex_check, Mitsuo battle). The xor-shift folds the top bits down each word. */
 P4_HOT static unsigned hash_words(unsigned h, const void *data, int bytes)
 {
     const AliasWord *w = data;
-    for (int i = 0; i < bytes / 4; i++)
+    for (int i = 0; i < bytes / 4; i++) {
         h = (h ^ w[i]) * 16777619u;
+        h ^= h >> 15;
+    }
     return h;
 }
 
@@ -601,7 +885,11 @@ static void frustum_report(unsigned frames)
    This diagnostic scan is intentionally identical in count and reject modes.
    It covers draw_meshes, not the separate GE-skinned batch path. */
 int p4_probe_depth_mode;
+#ifdef P4_HW_PROFILE
 float p4_probe_depth_cut = 2000;
+#else
+#define p4_probe_depth_cut 2000.0f
+#endif
 static unsigned probe_depth_bins[6], probe_depth_meshes, probe_depth_hidden, probe_depth_indices, probe_depth_us;
 static int probe_depth_reject(const Mesh *mesh, const V3 *position, int count, const Matrix *model)
 {
@@ -681,7 +969,6 @@ static int mesh_scratch(int count)
 }
 
 #include "mesh_topology.h"
-#include "meshkit.h"
 #include <stdio.h>
 int p4_topology_cache = 1;
 unsigned p4_topology_budget = 192 * 1024;
@@ -762,7 +1049,7 @@ static int call_inputs(unsigned *w, const Material *m, int modulate, const Scene
         lh = (lh ^ lw[i]) * 16777619u;
     w[n++] = lh;
     w[n++] = pixel_mask, w[n++] = sky_state[3], w[n++] = (unsigned)rtt_target, w[n++] = render_state[RS_ZWRITE];
-    w[n++] = p4_screen_date | p4_rtt_date << 1 | p4_alpha_pixel << 2 | p4_gs_test << 3 | p4_gs_test_skip << 4 | p4_gs_mesh_alpha << 5 | 1 << 6;
+    w[n++] = p4_screen_date | p4_rtt_date << 1 /* bit 2: b177 alpha_pixel, removed */ | p4_gs_test << 3 | p4_gs_test_skip << 4 | p4_gs_mesh_alpha << 5 | 1 << 6;
     w[n++] = draw_alpha_known, w[n++] = draw_skin_alpha ? draw_skin_alpha[0] : -1, w[n++] = draw_skin_alpha ? draw_skin_alpha[1] : -1;
     w[n++] = (unsigned)draw_fixed_alpha, w[n++] = draw_material_ge;
     return n;
@@ -870,7 +1157,12 @@ static void sl_note(MeshCache *slot);
 static unsigned *mesh_model_begin; /* b258: where mesh_state's model matrix words start (static_list.h) */
 static int sl_recording; /* b258: a static list is being recorded: mesh cache hits inline, noted */
 #include "static_uv.h"
-int p4_static_uv_pack = 1, p4_static_uv_check = 0;
+int p4_static_uv_pack = 1;
+#ifdef P4_HW_PROFILE
+int p4_static_uv_check = 0;
+#else
+#define p4_static_uv_check 0
+#endif
 static unsigned static_uv_vertices, static_uv_bytes, static_uv_refused, static_uv_checks, static_uv_diffs, static_uv_why[6];
 /* b353: the temporary UV buffers (256 KiB, 4 frames) ran out while recording: the list records again 2 frames later
    instead of keeping float UVs for good (Heaven's load records ~58k vertices at once) */
@@ -958,7 +1250,11 @@ static void draw_mesh_hit(MeshCache *slot, int prim, const Material *material, i
 }
 
 int p4_instance_replay = 1; /* 0: every copy through draw_meshes_body, as b93 */
+#ifdef P4_HW_PROFILE
 int p4_replay_census = 0; /* b207: 1 counts what instance replays send (replay_census) */
+#else
+#define p4_replay_census 0
+#endif
 static unsigned *mesh_model_mark;
 enum { REPLAY_MESHES = 8, REPLAY_WORDS = 512 };
 static struct {
@@ -1240,7 +1536,7 @@ static SceneLight mesh_state(const Matrix *model, int lit);
 /* the switches a recorded list depends on (instance replays, static and skin lists) */
 P4_HOT static unsigned state_bits(void)
 {
-    return p4_screen_date | p4_rtt_date << 1 | p4_alpha_pixel << 2 | p4_gs_test << 3 | p4_gs_test_skip << 4 | p4_gs_mesh_alpha << 5 | 1 << 6 |
+    return p4_screen_date | p4_rtt_date << 1 | p4_gs_test << 3 | p4_gs_test_skip << 4 | p4_gs_mesh_alpha << 5 | 1 << 6 |
            p4_mesh_call << 7 | p4_guard_clip << 8 | p4_ge_light << 9 | (p4_fog & 3) << 10 | (p4_material_state & 3) << 12;
 }
 static void replay_report(unsigned frames)
@@ -1265,7 +1561,7 @@ static void draw_meshes(MeshHeader *header, const V3 *position, float (*uv)[2], 
         for (unsigned i=0;i<header->numMeshes&&!late;++i) late=translucent_material(m[i].material,modulate);
     }
     prof_begin(PROF_RPLAY); /* b230: what a replay costs (b229: ~15k cycles each, 87 a frame in the dialogue) */
-    int replayed = !late && p4_instance_replay && model && replay_try(header, position, uv, preLit, count, model, modulate, normals, sphere);
+    int replayed = !late && !cutin_fits && p4_instance_replay && model && replay_try(header, position, uv, preLit, count, model, modulate, normals, sphere);
     prof_end(PROF_RPLAY);
     if (replayed) {
         prof_end(PROF_MESH);
@@ -1290,10 +1586,9 @@ static void draw_meshes(MeshHeader *header, const V3 *position, float (*uv)[2], 
 /* RenderWare fog (rwRENDERSTATEFOGENABLE 14, FOGCOLOR 15 as A8R8G8B8, FOGTYPE 16), b322 from MeMeNT0xMoRii's fork
    (home19, P4-022: dungeon walls hold their colour to a hard edge instead of fading): from the camera's fog plane to
    the Sky far fog plane, or to the far clip plane when that is unset. The GE's clear-colour weight is
-   (viewZ + FOG1) * FOG2. b323: static and skin lists carry the fog state (sl_forget) and key it (sl_fog_key). */
+   (viewZ + FOG1) * FOG2. b894: sent by gu_mesh_begin, in no recorded list. */
 enum { GE_FOG1 = 0xcd, GE_FOG2 = 0xce, GE_FOG_COLOR = 0xcf };
 int p4_fog = 1; /* b339: on by default */
-static struct { int known; float end, slope; unsigned colour; } fog_sent;
 static void bind_fog(void)
 {
     int on = p4_fog && current_camera && render_state[RS_FOG_ENABLE] && render_state[RS_FOG_TYPE] == 1;
@@ -1317,18 +1612,14 @@ static void bind_fog(void)
     if (gu_mesh_mode && fog_sent.known && fog_sent.end == end && fog_sent.slope == slope && fog_sent.colour == colour)
         return;
     fog_sent.known = gu_mesh_mode, fog_sent.end = end, fog_sent.slope = slope, fog_sent.colour = colour;
+    fog_sends++;
     union { float f; unsigned u; } e = { -end }, s = { slope };
     ge_word(GE_FOG1, e.u >> 8), ge_word(GE_FOG2, s.u >> 8), ge_word(GE_FOG_COLOR, colour);
 }
 
-/* The state of every 3D mesh draw: depth, alpha test, blend, camera, the model matrix (0: the world). */
-static Matrix translucent_model;
-static SceneLight mesh_state(const Matrix *model, int lit)
+/* the render states of a 3D mesh draw */
+static void mesh_render_state(void)
 {
-    translucent_model = model ? *model : (Matrix){.right={1,0,0},.up={0,1,0},.at={0,0,1}};
-    prof_begin(PROF_LIGHTS);
-    SceneLight light = lit ? scene_lights() : (SceneLight){0};
-    prof_end(PROF_LIGHTS);
     gu_mesh_begin();
     bind_depth();
     st_enable(GU_CLIP_PLANES, 1);
@@ -1341,7 +1632,16 @@ static SceneLight mesh_state(const Matrix *model, int lit)
         gs.blend_known = gu_mesh_mode, gs.blend = blend & 0xff;
     }
     bind_texscale(0);
-    bind_fog();
+}
+/* The state of every 3D mesh draw: depth, alpha test, blend, camera, the model matrix (0: the world). */
+static Matrix translucent_model;
+static SceneLight mesh_state(const Matrix *model, int lit)
+{
+    translucent_model = model ? *model : (Matrix){.right={1,0,0},.up={0,1,0},.at={0,0,1}};
+    prof_begin(PROF_LIGHTS);
+    SceneLight light = lit ? scene_lights() : (SceneLight){0};
+    prof_end(PROF_LIGHTS);
+    mesh_render_state();
     set_camera();
     mesh_model_begin = gu_list->current;
     if (model) {
@@ -1357,6 +1657,8 @@ static SceneLight mesh_state(const Matrix *model, int lit)
 
 static void ib_boundary(void); /* far_lod.h: a pending instance batch is drawn before anything else */
 #define TP_BOUNDARY ib_boundary
+static int ib_pending(void); /* b845 */
+#define TP_PENDING ib_pending()
 #include "translucent_pass.h"
 
 static void draw_meshes_body(MeshHeader *header, const V3 *position, float (*uv)[2], const unsigned *preLit, int count, const Matrix *model, int modulate, const V3 *normals, const float *sphere)
@@ -1391,7 +1693,7 @@ static void draw_meshes_body(MeshHeader *header, const V3 *position, float (*uv)
                  lm->nrm == normals && lm->count == count;
         lock_memo_hits += lm_hit;
     }
-    int has_uv_anim = 0;
+    int has_uv_anim = cutin_fits != 0; /* issue #67: the cut-in UV fit takes the coordinates as they are */
     for (int i = 0; i < header->numMeshes; i++)
         if (matfx_uv_matrix(mesh[i].material)) { has_uv_anim = 1; break; }
     prof_begin(PROF_UVSCAN);
@@ -1458,7 +1760,7 @@ static void draw_meshes_body(MeshHeader *header, const V3 *position, float (*uv)
         Vertex3D *full = 0;
         unsigned geometry_key = 0;
         unsigned part[6] = { 0 }; /* the key after each input, for churn_why */
-        int ge_lit = normals && p4_ge_light;
+        int ge_lit = normals && p4_ge_light && (!draw_world_sector || p4_sector_ge);
         int ge_colour = !normals && modulate && p4_material_state == 2;
         draw_material_ge = ge_colour;
         prof_begin(PROF_KEY);
@@ -1481,7 +1783,7 @@ static void draw_meshes_body(MeshHeader *header, const V3 *position, float (*uv)
                 if (preLit)
                     h = hash_sample(h, preLit, count, 4);
                 part[3] = h;
-                nsample = normals ? hash_sample(2166136261u, normals, count, sizeof *normals) : 0;
+                nsample = normals ? hash_sample(2166136261u, normals, count, draw_world_sector ? 4 : sizeof *normals) : 0;
             }
             h = hash_words(h, &count, 4);
             float shift[2] = { du, dv };
@@ -1572,9 +1874,7 @@ static void draw_meshes_body(MeshHeader *header, const V3 *position, float (*uv)
                     prof_begin(PROF_HEMPTY); /* the profiler's own cost per section, to subtract */
                     prof_end(PROF_HEMPTY);
                     int sprim = slot->prim;
-                    if (clip_this && guard_slot_whole(slot, slot->key, slot->built, sprim, slot->idx, slot->indices, slot->v, slot->vertices, slot->vtype, model, near)) {
-                        draw_mesh_hit(slot, sprim, material, modulate, &light); /* b199: no chunk needs the CPU */
-                    } else if (clip_this) {
+                    if (clip_this) {
                         void **texture = material->texture;
                         prof_begin(PROF_HBIND);
                         bind_mask(material->colour >> 24);
@@ -1595,7 +1895,14 @@ static void draw_meshes_body(MeshHeader *header, const V3 *position, float (*uv)
                     shade_setup(&k, model, material, &light);
                 for (int j = 0; j < count; j++) {
                     unsigned base = preLit ? double_colour(preLit[j]) : normals ? 0xff000000 : 0xffffffff;
-                    mesh_lit[j] = !normals ? base : p4_shade_fast ? shade_fast(base, &normals[j], &k) : shade_colour(base, &normals[j], model, material, &light);
+                    if (!normals) {
+                        mesh_lit[j] = base;
+                    } else if (draw_world_sector) {
+                        V3 wn = world_normal_v3(normals, j);
+                        mesh_lit[j] = p4_shade_fast ? shade_fast(base, &wn, &k) : shade_colour(base, &wn, model, material, &light);
+                    } else {
+                        mesh_lit[j] = p4_shade_fast ? shade_fast(base, &normals[j], &k) : shade_colour(base, &normals[j], model, material, &light);
+                    }
                 }
                 PROF_COUNT(prof_shaded, count);
                 if (normals)
@@ -1831,7 +2138,11 @@ static void draw_meshes_body(MeshHeader *header, const V3 *position, float (*uv)
                 if (uv_rot && uv) matfx_uv_apply(&vertices[j].u, &vertices[j].v, uvm);
                 /* lit without prelight: RenderWare starts from black and adds the lights */
                 unsigned base = preLit ? double_colour(preLit[j]) : normals ? 0xff000000 : 0xffffffff;
-                if (normals) base = shade_colour(base, &normals[j], model, mesh->material, &light);
+                if (normals) {
+                    V3 wn;
+                    const V3 *np = draw_world_sector ? (wn = world_normal_v3(normals, j), &wn) : &normals[j];
+                    base = shade_colour(base, np, model, mesh->material, &light);
+                }
                 vertices[j].colour = modulate_colour(base, colour);
                 vertices[j].x = position[j].x;
                 vertices[j].y = position[j].y;
@@ -1853,7 +2164,11 @@ static void draw_meshes_body(MeshHeader *header, const V3 *position, float (*uv)
         sceKernelDcacheWritebackRange(mesh->indices, mesh->numIndices * 2);
         draw_material_alpha = colour >> 24;
         int uv_texscale = 0;
-        if (uvm && !uv_rot && (uvm->right.x != 1.0f || uvm->up.y != 1.0f || uvm->pos.x != 0.0f || uvm->pos.y != 0.0f)) {
+        const CutinFit *cutin = cutin_fits ? cutin_begin(mesh->material) : 0; /* issue #67 */
+        if (cutin && cutin->uv) {
+            bind_texscale(cutin->uvs);
+            uv_texscale = 1;
+        } else if (uvm && !uv_rot && (uvm->right.x != 1.0f || uvm->up.y != 1.0f || uvm->pos.x != 0.0f || uvm->pos.y != 0.0f)) {
             float uvs[4] = { uvm->right.x, uvm->up.y, uvm->pos.x, uvm->pos.y };
             bind_texscale(uvs);
             uv_texscale = 1;
@@ -1861,6 +2176,7 @@ static void draw_meshes_body(MeshHeader *header, const V3 *position, float (*uv)
         draw_tested(prim, GU_TEXTURE_32BITF | GU_COLOR_8888 | GU_VERTEX_32BITF | GU_INDEX_16BIT | GU_TRANSFORM_3D, mesh->numIndices, mesh->indices, vertices);
         if (uv_texscale)
             bind_texscale(0);
+        cutin_end(cutin);
     }
 }
 

@@ -40,7 +40,7 @@ Not the cause: extra game ticks (the skipped-tick rows are small), a change of t
 counts equal standing/running), model matrices (0 model misses in field 28; 1020 per 256 frames at the entrance,
 moving props), cache keys other than the view.
 
-## 3. Fix 1: do not record while the view moves (`p4_sl_guard_still`, b741-b742, off by default)
+## 3. Fix 1: do not record while the view moves (`p4_sl_guard_still`, b741-b742; on since b775; since b900 part of `p4_list_still`)
 
 An entry refused for SL_WHY_GUARD records again only after its view (model + camera + guard options, the guard
 result's key) was the same in N frames running (1: 3 frames; N > 2: N frames). Drawing is unchanged (the same body

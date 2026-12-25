@@ -19,7 +19,14 @@
    and the switches the draw path reads. Camera matrices and the model matrix are sent outside the list.
    Check (p4_static_list_check 1): every 64th frame a hit is recorded again and its words compared with the list's
    (vertex and index addresses aside); differences are logged and the new recording kept. */
-int p4_static_list = 1, p4_static_list_check = 0, p4_static_list_budget = 4 << 20;
+static int matfx_geometry_uv(const Geometry *g);
+static int matfx_geometry_uv_flat(const Geometry *g); /* b848 rwsky.c */
+int p4_static_list = 1, p4_static_list_budget = 4 << 20;
+#ifdef P4_HW_PROFILE
+int p4_static_list_check = 0;
+#else
+#define p4_static_list_check 0
+#endif
 int p4_static_flat = 1; /* b400: on by the user's choice (the b396 Heaven-load crash is still open). b399: off. b393: sl_flatten. b397: on (PSP b396 Entrance: 67.2 -> 50.5 ms, CPU -15 ms, picture unchanged; +458 KB) */
 /* b402 p4_sl_rtt: static lists also while the game draws into a camera texture (the field shadow camera: PSP b400
    Junes, 7 props x 4 passes cost 3 ms on the general path). Their own entries, found by the atomic's address + 1, so
@@ -41,7 +48,7 @@ typedef struct {
     const void *atomic;
     const Geometry *g;
     const void *verts, *uv, *prelit, *normals, *camera;
-    unsigned state, materials, light, texgen, bits, stamp, retry, built, churn;
+    unsigned state, materials, light, texgen, bits, stamp, retry, built;
     int count, modulate, words, draws, bytes;
     unsigned *list;   /* own words + RET */
     void *data;       /* own copies of the mesh cache slots the words point into */
@@ -55,18 +62,69 @@ typedef struct {
     unsigned split_at, split_wait; /* b581: when split was set, and the wait before the whole list is tried again */
     struct SlMeshSet *meshes;
     unsigned *gview;  /* b288: recorded from guard results: the view (SL_VIEW words) the cut triangles are for */
-    unsigned gchurn;  /* b289: guard lists dropped soon after recording, in a row */
     unsigned char indexed; /* b418: kept its index lists (p4_static_flat off or sl_flatten refused) */
     unsigned char envb; /* b627: recorded with sl_env_base */
-    unsigned char vstill; /* b741: frames in a row this entry saw the same view (p4_sl_guard_still) */
-    unsigned vhash;       /* b741: that view's hash */
+    unsigned char vstill; /* b900 sl_still: frames in a row its inputs have been the same without a list for them */
+    unsigned vhash, vframe; /* those inputs' hash, and the last frame asked */
     unsigned char slotless; /* b619: refused once because its meshes were not cached yet */
     unsigned char why; /* b355: why the last list was refused or dropped (SL_WHY_*), for the no-list counters */
     void *offline; /* source binding and an immutable relocated geometry packet */
     const void *pack; /* b531: list holds a pack draw (state + CALLs into this packet); dropped with the binding */
     void *wkeep; /* b556 p4_world_keep: a crossing world packet's recorded words (WorldKeep) */
     void *wstill; /* b752 p4_world_still: a crossing world packet's run lists kept for one view (WorldStill) */
+    void *uvp; /* b848 p4_uv_list: the list's UV words and their materials (SlUv), in sl_uv_reg */
+    SlLive *live; /* b895: its lit materials, their words sent with the CALL */
+#ifdef P4_HW_PROFILE
+    KcSnap kc; /* b860a p4_key_census: the inputs it was recorded with */
+#endif
 } StaticList;
+enum { SL_UV_REG = 128 };
+static int sl_uv_regn;
+static StaticList **sl_uv_reg; /* SL_UV_REG, allocated at the first UV list (.bss ends below the PS2 data) */
+static int sl_uv_room(void) { return sl_uv_reg || (sl_uv_reg = malloc(SL_UV_REG * sizeof *sl_uv_reg)) ? sl_uv_regn < SL_UV_REG : 0; }
+static void sl_uv_unreg(StaticList *e)
+{
+    for (int i = 0; i < sl_uv_regn; i++)
+        if (sl_uv_reg[i] == e) {
+            sl_uv_reg[i] = sl_uv_reg[--sl_uv_regn];
+            break;
+        }
+    free(e->uvp), e->uvp = 0;
+}
+static void sl_drop(StaticList *e);
+/* frame start (begin_frame): every UV list's words from this frame's matrices, through the uncached view (the GE reads
+   memory; the lines were written back when the list was kept). A list whose transform rotates now is dropped. */
+static void sl_uv_frame(void)
+{
+    for (int i = 0; i < sl_uv_regn; i++) {
+        StaticList *e = sl_uv_reg[i];
+        if (!e->list || e->list != ((const SlUv *)e->uvp)->list) { /* not the recorded list any more */
+            sl_uv_unreg(e);
+            i--;
+            continue;
+        }
+        const SlUv *u = e->uvp;
+        unsigned *l = (unsigned *)((unsigned)e->list | 0x40000000u);
+        int ok = 1;
+        for (int j = 0; j < u->n && ok; j++) {
+            unsigned w[4];
+            ok = sl_uv_write(w, &u->mesh[j]);
+            if (ok) {
+                unsigned *to = l + u->mesh[j].at;
+                sl_uv_moved += to[2] != w[2] || to[3] != w[3];
+                to[0] = w[0], to[1] = w[1], to[2] = w[2], to[3] = w[3];
+            }
+        }
+        if (!ok) {
+            sl_uv_dropped++;
+            sl_drop(e); /* unregisters: this slot holds the next one now */
+            e->retry = cache_frame + 256;
+            i--;
+            continue;
+        }
+        sl_uv_patched++;
+    }
+}
 typedef struct {
     Geometry geometry;
     MorphTarget target;
@@ -121,7 +179,7 @@ static unsigned sl_record_us, sl_record_frame_us, sl_record_worst_us, sl_record_
    take the body this frame and try again the next (the picture is the same: recording draws through the body too).
    b741 PSP: a camera that rested 3 frames at a turn recorded every big guarded piece in one frame (worst 199 ms);
    b772 field 20 on the shipped pack: 7.9 ms of recording a frame, worst frame 28 ms.
-   b775 default 2000 with p4_sl_guard_still 3 (PSP, shipped pack, field 20 entered from field 6, A/B/A): the entry
+   b775 default 2000 with p4_sl_guard_still 3 (now p4_list_still; PSP, shipped pack, field 20 entered from field 6, A/B/A): the entry
    window's recording 490 -> 362 ms, its worst frame 274 -> 46 ms (base again: 489 / 273); steady state the same
    (s774: floor 110 run 34.0 / 33.9 ms, field 20 run 43.3 / 43.0 ms); no crash in either session. */
 int p4_sl_record_budget = 2000;
@@ -156,17 +214,30 @@ static unsigned sl_xb[SL_EXTRA];
 static int sl_nextra, sl_gbad, sl_gview_set;
 static unsigned sl_uv_slots;
 static unsigned sl_gview_rec[SL_VIEW];
-/* b741 p4_sl_guard_still 1: an entry refused because its guard result was not ready (SL_WHY_GUARD) records again only
-   after its view (model + camera + guard options, as the guard result's key) was the same in two frames in a row:
-   the result is stored on the second sighting of a key and found on the third. b740 PSP, Heaven field 28 running:
-   the camera's view changed in 254 of 256 frames, ~9.5 such recordings a frame were refused at ~127 k cycles each
-   (1.21 M a frame) and thrown away; a plain body draw costs ~64 k. 0: retry every 2 frames, as b288.
-   b742: a value N above 2 asks for N frames of the same view (b741 unprofiled: a 3-frame rest at a turn recorded the
-   big guarded pieces and dropped them when the walk went on, worst frame 199 ms). b775: 3 by default, with
-   p4_sl_record_budget (its comment has the PSP numbers). */
-int p4_sl_guard_still = 3;
-static unsigned sl_guard_still_skips;
-static unsigned sl_guard_lists, sl_guard_moved, sl_guard_refused, sl_guard_hits, sl_guard_churned, sl_guard_why[3];
+/* b900 p4_list_still N: the one rule for recording again (plain, pack, crossing packet and reflection lists): what the
+   list depends on has been the same for N frames running; until then the usual path draws, and the old list stays for
+   inputs that come back (a flash). An entry that never had a list records at once. 0: at every change.
+   Before: 3 changes within 8 frames of a recording stopped an entry for 256 frames (reflections 32), long after the
+   change was over; a guard cut's view had its own rule (b289 2 or 300 frames, b741-b742 p4_sl_guard_still 3 frames of
+   the same view). That view is one more input here. Its result is stored on the second sighting of a key and found on
+   the third, so not below 2. PSP b740, Heaven field 28 running: ~9.5 recordings a frame refused for a view still moving,
+   ~127 k cycles each against ~64 k for the body; b741: a 3-frame rest at a turn recorded pieces dropped right after,
+   worst frame 199 ms (p4_sl_record_budget has the rest). */
+int p4_list_still = 3;
+static unsigned sl_still_waits;
+/* 1: record now. key: the hash of everything the list would depend on */
+static int sl_still(StaticList *e, unsigned key)
+{
+    if (key != e->vhash || cache_frame - e->vframe > 1)
+        e->vhash = key, e->vstill = 0;
+    else if (cache_frame != e->vframe && e->vstill < 255)
+        e->vstill++;
+    e->vframe = cache_frame;
+    int wait = e->vstill < p4_list_still;
+    sl_still_waits += wait;
+    return !wait;
+}
+static unsigned sl_guard_lists, sl_guard_moved, sl_guard_refused, sl_guard_hits, sl_guard_why[3];
 /* Keep the packed vertices and only the index portion of their original cache slot. */
 static int sl_note_uv(MeshCache *slot, const void *data, unsigned bytes)
 {
@@ -240,6 +311,7 @@ static void sl_bury(void *p)
 {
     if (!p)
         return;
+    KC(kc_bury++);
     if (!sl_grave && !(sl_grave = calloc(SL_GRAVE, sizeof *sl_grave))) {
         pipe_texture_wait();
         free(p);
@@ -253,6 +325,7 @@ static void sl_bury(void *p)
             sl_grave[i].p = p, sl_grave[i].frame = cache_frame;
             return;
         }
+    KC(kc_bury_wait++);
     pipe_texture_wait(); /* full: wait for the GE, then everything buried can go */
     for (unsigned i = 0; i < SL_GRAVE; i++)
         free(sl_grave[i].p), sl_grave[i].p = 0;
@@ -262,6 +335,7 @@ static void static_pack_drop(StaticList *e);
 static void sl_drop(StaticList *e)
 {
     static_pack_drop(e);
+    free(e->live), e->live = 0;
     if (e->meshes) {
         for (int i = 0; i < e->meshes->count; i++) {
             sl_drop(&e->meshes->part[i].entry);
@@ -273,6 +347,8 @@ static void sl_drop(StaticList *e)
     free(e->parts), e->parts = 0, e->nparts = 0; /* CPU only */
     free(e->gview), e->gview = 0;
     free(e->tex), e->tex = 0, e->ntex = 0;
+    if (e->uvp)
+        sl_uv_unreg(e); /* b848 */
     if (e->list) {
         sl_bytes -= e->bytes;
         sl_bury(e->list), sl_bury(e->data);
@@ -289,13 +365,15 @@ static unsigned sl_release_all(void)
         free(sl_grave[i].p), sl_grave[i].p = 0;
     return before - sl_bytes;
 }
-P4_HOT static unsigned sl_state_key_full(void)
+/* The states a 3D list's words depend on; the fog is outside the lists (b894). b893: only what the 3D path reads. All 64 were
+   hashed before, so whatever the last 2D draw left in the texture, address and filter states (1, 3, 4, 9), which no 3D list
+   holds, refused lists (PSP b891, RUSH 578: 80% of the crossing packets' refusals). */
+P4_HOT static unsigned sl_state_key(void)
 {
-    unsigned h = hash_words(2166136261u, render_state, sizeof render_state);
-    h = hash_words(h, sky_state, sizeof sky_state);
-    return hash_words(h, &pixel_mask, 4);
+    unsigned w[11] = { render_state[RS_ZTEST], render_state[RS_ZWRITE], render_state[RS_CULLMODE], pixel_mask,
+                       sky_state[0], sky_state[1], sky_state[2], sky_state[3], sky_state[5], sky_state[6], sky_state[7] };
+    return hash_words(2166136261u, w, sizeof w);
 }
-P4_HOT static unsigned sl_state_key(void) { return sl_state_key_full(); }
 P4_HOT static unsigned sl_material_key(const Geometry *g)
 {
     const Mesh *mesh = (const Mesh *)((const char *)g->mesh + sizeof(MeshHeader) + g->mesh->firstMeshOffset);
@@ -310,7 +388,12 @@ P4_HOT static unsigned sl_material_key(const Geometry *g)
     }
     return h;
 }
-static unsigned sl_fog_key(void);
+/* the material key of a rigid list; live (live_on): its materials' RGB is outside it */
+static unsigned sl_materials(const Geometry *g, int live)
+{
+    unsigned rgb;
+    return live ? sp_material_key(g, &rgb, 0) : sl_material_key(g);
+}
 P4_HOT static unsigned sl_compile_key(void)
 {
     unsigned s8, s16;
@@ -322,25 +405,34 @@ P4_HOT static unsigned sl_compile_key(void)
 P4_HOT static unsigned sl_bits(void)
 {
     return state_bits() ^ (unsigned)p4_light_prelit << 20 ^ (unsigned)p4_light_unprelit << 21 ^ (unsigned)p4_light_char << 22 /* b633 */ ^
-           (unsigned)p4_light_world << 23 ^ sl_fog_key() ^
+           (unsigned)p4_light_world << 23 ^
            (unsigned)p4_static_uv_pack * 0x9e3779b1u ^
            (unsigned)p4_static_flat * 0xc2b2ae35u /* b393 */ ^ (unsigned)(rtt_target != 0) * 0x165667b1u /* b402 */ ^
            (unsigned)p4_static_colour16 * 0x27d4eb2fu ^ (p4_vram_lists ? (vp_epoch << 1 | 1) * 0x9e3779b9u : 0) /* b607; b627: the copies it was recorded with */ ^ sl_compile_key();
+}
+enum { SL_WAYS = 4 };
+static inline unsigned sl_set(const void *atomic) /* the first slot of the atomic's set */
+{
+    unsigned h = ((unsigned)atomic >> 4) * 2654435761u;
+    h ^= h >> 15;
+    return (h & (SL_SLOTS / SL_WAYS - 1)) * SL_WAYS;
 }
 P4_HOT static StaticList *sl_find(const void *atomic)
 {
     if (!sl_table && !(sl_table = calloc(SL_SLOTS, sizeof *sl_table)))
         return 0;
-    unsigned h = ((unsigned)atomic >> 4) * 2654435761u;
-    h ^= h >> 15;
-    StaticList *a = &sl_table[(h & (SL_SLOTS / 2 - 1)) * 2], *b = a + 1;
-    if (a->atomic == atomic)
-        return a;
-    if (b->atomic == atomic)
-        return b;
-    StaticList *e = !a->atomic ? a : !b->atomic ? b : (int)(a->stamp - b->stamp) <= 0 ? a : b;
+    StaticList *a = &sl_table[sl_set(atomic)], *e = 0;
+    for (int k = 0; k < SL_WAYS; k++) /* b858: 4 ways (2 before): Junes had atomics with no entry, both ways used that frame */
+        if (a[k].atomic == atomic)
+            return a + k;
+    for (int k = 0; k < SL_WAYS; k++)
+        if (!a[k].atomic) {
+            e = a + k;
+            break;
+        } else if (!e || (int)(a[k].stamp - e->stamp) < 0)
+            e = a + k;
     if (e->atomic && e->stamp == cache_frame)
-        return 0; /* both used this frame: leave them */
+        return 0; /* every way used this frame: leave them */
     if (e->atomic && cache_frame - e->stamp < 8)
         sl_evictions++;
     sl_drop(e);
@@ -996,17 +1088,6 @@ static int sl_keep(StaticList *e, const unsigned *from, const unsigned *to, int 
         list[4] = 0x10u<<24 | (end>>8 & 0xf0000);
         list[5] = 0x09u<<24 | (end & 0xffffff); /* BJUMP to RET when outside */
     }
-    if (check) { /* the old list against this recording, addresses aside */
-        int same = e->list && e->words == k + 1;
-        for (int i = 0; same && i < k; i++) {
-            unsigned c = list[i] >> 24;
-            if (c != 0x10 && c != 0x01 && c != 0x02 && c != 0x09 && list[i] != e->list[i])
-                same = 0;
-        }
-        sl_checks++;
-        if (!same && sl_check_diffs++ < 8)
-            p4_log("TRACE static list differs: atomic %p geometry %p words %d recorded %d\n", e->atomic, (void *)e->g, k + 1, e->words);
-    }
     for (int i = 0; i < nreg; i++)
         memcpy(data + offset[i], rp[i], rb[i]);
     int indexed = 1; /* b418 */
@@ -1020,10 +1101,41 @@ static int sl_keep(StaticList *e, const unsigned *from, const unsigned *to, int 
     float q_centre[3] = { 0, 0, 0 }, q_scale = 0;
     if (!indexed && !sl_env_base) /* b436; b616: an env-mapped atomic keeps float positions */
         sl_compile(q_centre, &q_scale, &list, &k, &data, &bytes);
+    SlUv *uvp = 0;
+    if (sl_uv_on && sl_uv_n) { /* b848 p4_uv_list: the marker words found and written now, the list registered */
+        uvp = sl_uv_room() ? sl_uv_take(list, k) : 0;
+        if (!uvp) {
+            free(list), free(data);
+            return 0;
+        }
+    }
+    int live_bad;
+    SlLive *live = live_sites(list, k, &live_bad); /* b895 */
+    if (live_bad) {
+        free(uvp), free(list), free(data);
+        sl_refused[4]++;
+        return 0;
+    }
+    if (check) { /* the old list against this recording, addresses aside; b894: both flattened and compiled (compared before that since b393, so it always differed) */
+        int at = e->list && e->words == k + 1 ? -1 : k;
+        for (int i = 0; at < 0 && i < k; i++) {
+            unsigned c = list[i] >> 24;
+            if (c != 0x10 && c != 0x01 && c != 0x02 && c != 0x09 && list[i] != e->list[i])
+                at = i;
+        }
+        sl_checks++;
+        if (at >= 0 && sl_check_diffs++ < 8)
+            p4_log("TRACE static list differs: atomic %p geometry %p words %d recorded %d, word %d %08x was %08x\n", e->atomic, (void *)e->g, k + 1,
+                   e->words, at, list[at], e->list && at < e->words ? e->list[at] : 0);
+    }
     sceKernelDcacheWritebackRange(data, bytes);
     sceKernelDcacheWritebackRange(list, (k + 1) * 4);
     sl_drop(e);
-    e->indexed = indexed;
+    if (uvp) {
+        e->uvp = uvp, sl_uv_reg[sl_uv_regn++] = e;
+        sl_uv_lists++;
+    }
+    e->indexed = indexed, e->live = live;
     e->list = list, e->data = data, e->words = k + 1, e->draws = draws, e->bytes = bytes + (k + 1) * 4;
     memcpy(e->q_centre, q_centre, sizeof q_centre), e->q_scale = q_scale;
     e->split = 0, e->slotless = 0;
@@ -1086,24 +1198,16 @@ P4_HOT static int sl_inside(const StaticList *e, const Matrix *model, const floa
     return 1;
 }
 
-/* forget the non-camera part of the state shadow: what follows sends every state again. b323: the fog parameters
-   too (a list being recorded must carry FOG1/FOG2/colour, not rely on what was sent before it), and a list called
-   may leave GU_FOG on, so leaving the 3D pass turns it off. */
+/* forget the non-camera part of the state shadow: what follows sends every state again. Not the fog and
+   the lights: no list touches them (b894, b895). */
 P4_HOT static void sl_forget(void)
 {
+    unsigned keep = 1u << GU_FOG | 3u << GU_LIGHT0, on = gs.enabled & keep, known = gs.known & keep;
+    __typeof__(gs.live) light = gs.live;
     memset(&gs, 0, CALL_CAM0);
     memset((char *)&gs + CALL_CAM1, 0, sizeof gs - CALL_CAM1);
-    fog_sent.known = 0;
-    if (p4_fog)
-        gu_fog_active = 1;
-}
-/* b323: what a recorded list's fog depends on beyond the render and Sky state of the key: the camera's fog and far
-   planes (bind_fog). 0 with fog off. */
-P4_HOT static unsigned sl_fog_key(void)
-{
-    if (!p4_fog || !current_camera)
-        return 0;
-    return hash_words(2166136261u, (const char *)current_camera + CAMERA_FAR, 2 * 4) | 1;
+    gs.enabled = on, gs.known = known;
+    gs.live = light;
 }
 
 /* b264 mesh preparation. Each header retains the source primitive and index order; only its sphere is tighter.
@@ -1227,6 +1331,7 @@ static struct {
     unsigned sky[8];
     int lit, uv_pack;
     SceneLight light;
+    unsigned lkey; /* b895: light's hash */
 } sl_memo;
 static unsigned sl_memo_hits, sl_memo_why[8]; /* b282: why the memo was not taken (same geometry only) */
 P4_HOT static void sl_memo_set(const StaticList *e, const Geometry *g, const V3 *normals)
@@ -1241,7 +1346,7 @@ P4_HOT static void sl_memo_set(const StaticList *e, const Geometry *g, const V3 
     sl_memo.uv_pack = p4_static_uv_pack;
     sl_memo.compile_key = sl_compile_key();
     if (normals) /* b282: lit instances too, while the scene's lights stay (GE lights are in the world) */
-        sl_memo.light = scene_lights();
+        sl_memo.light = scene_lights(), sl_memo.lkey = hash_words(2166136261u, &sl_memo.light, sizeof sl_memo.light);
     sl_memo.g = g, sl_memo.e = e, sl_memo.camera = current_camera, sl_memo.frame = cache_frame;
     sl_memo.texgen = texture_generation, sl_memo.mask = pixel_mask, sl_memo.list = e->list, sl_memo.draws = e->draws;
     memcpy(sl_memo.render, render_state, sizeof sl_memo.render);
@@ -1261,6 +1366,8 @@ P4_HOT static int sl_memo_try(const Geometry *g, const Matrix *model, const V3 *
     if (!why && normals) {
         SceneLight now = scene_lights();
         why = memcmp(&now, &sl_memo.light, sizeof now) ? 1 : 0;
+        if (why && live_on(normals))
+            sl_memo.light = now, sl_memo.lkey = hash_words(2166136261u, &now, sizeof now), why = 0;
     }
     if (!why && !sl_inside(sl_memo.e, model, g->morphTarget->sphere))
         why = 8;
@@ -1272,13 +1379,11 @@ P4_HOT static int sl_memo_try(const Geometry *g, const Matrix *model, const V3 *
     gu_mesh_begin();
     set_camera();
     sl_model(sl_memo.e, model);
-    unsigned *l = gu_list->current;
-    l[0] = 0x10u << 24 | ((unsigned)sl_memo.list >> 8 & 0xf0000); /* BASE */
-    l[1] = 0x0Au << 24 | ((unsigned)sl_memo.list & 0xffffff);      /* CALL */
-    gu_list->current = l + 2;
+    live_call(sl_memo.list, sl_memo.e->live, &sl_memo.light, sl_memo.lkey);
     sl_forget();
     replay.valid = 0;
     sl_memo_hits++;
+    LI(li_list(normals != 0, g->mesh->numMeshes));
     if (wd_watch)
         wd_note(sl_memo.e, sl_memo.list, sl_memo.draws, model, normals, 1);
     mesh_draw_calls += sl_memo.draws;
@@ -1304,6 +1409,17 @@ P4_HOT static int sl_tex_same(const StaticList *e, unsigned texgen)
         return e->texgen == texgen;
     return e->texkey == sl_tex_hash(e->tex, e->ntex);
 }
+/* b900 sl_still's key: the entry's inputs, its old list's rasters by their own generations (as sl_tex_same). A locked
+   geometry gets new vertices now: never still */
+static unsigned sl_inputs(const StaticList *e, const Geometry *g, const V3 *normals, int locked, unsigned state, unsigned bits, unsigned materials,
+                          unsigned light)
+{
+    int all = rgen_full || e->ntex == 255 || (e->ntex && !e->tex);
+    unsigned w[] = { (unsigned)g, (unsigned)g->morphTarget->verts, (unsigned)normals, (unsigned)g->texCoords[0], (unsigned)g->preLit, g->flags,
+                     (unsigned)current_camera, sl_env_base, state, bits, materials, light, locked ? cache_frame : 0,
+                     all ? texture_generation : sl_tex_hash(e->tex, e->ntex) };
+    return hash_words(2166136261u, w, sizeof w);
+}
 static void sl_tex_keep(StaticList *e)
 {
     free(e->tex), e->tex = 0, e->ntex = 255;
@@ -1313,6 +1429,15 @@ static void sl_tex_keep(StaticList *e)
     e->ntex = sl_ntex;
     e->texkey = sl_tex_hash(e->tex, e->ntex);
 }
+#if defined P4_HW_PROFILE || defined P4_LIGHT_PROF
+/* b889 list_audit.h: the answer of an entry that missed (key: what differs when it has a list; b900: when it changed just
+   now, else it is waiting for sl_still) */
+static int sl_audit_why(const StaticList *e, int key, int wait)
+{
+    static const unsigned char why[SL_WHY_N] = { LW_UNSEEN, LW_P_VIEW, LW_P_CHURN, LW_P_GUARD, LW_P_LATE, LW_P_KEEP, LW_NEW };
+    return e->list ? (wait && e->vstill ? LW_P_CHURN : key) : wait ? why[e->why] : LW_NEW;
+}
+#endif
 /* 1: the entry is drawn (from its list, or through the body while recording). */
 P4_HOT static int sl_draw(StaticList *e, const void *atomic, const Geometry *g, const Matrix *model, const V3 *normals)
 {
@@ -1324,6 +1449,7 @@ P4_HOT static int sl_draw(StaticList *e, const void *atomic, const Geometry *g, 
         e->stamp = cache_frame;
         sl_misses[1]++;
         (sl_in_part ? sl_nolist_parts : sl_nolist)[SL_WHY_UNSEEN]++;
+        LA(LC_BASE, LW_UNSEEN);
         return 0;
     }
     if (e->list && e->gview) { /* b288: cut for one view; another view takes the body again */
@@ -1340,12 +1466,8 @@ P4_HOT static int sl_draw(StaticList *e, const void *atomic, const Geometry *g, 
                 p4_log("TRACE guard list view: entry %p word %d was %08x now %08x; camera %08x/%08x frame %u built %u\n", (void *)e, w,
                        e->gview[w], now[w], e->gview[12], now[12], cache_frame, e->built);
             }
-            /* the guard result needs the new view still for two frames first; a view that keeps changing (a camera
-               that drifts, a moving part) goes the long way for a while instead of recording again and again */
-            e->gchurn = cache_frame - e->built < 32 ? e->gchurn + 1 : 0;
-            e->retry = cache_frame + (e->gchurn >= 2 ? 300 : 2);
-            e->why = SL_WHY_VIEW;
-            sl_guard_churned += e->gchurn >= 2;
+            e->why = SL_WHY_VIEW; /* records again once the view stands still (sl_still) */
+            LA(LC_BASE, LW_K_VIEW);
             sl_drop(e);
             e->stamp = cache_frame;
             sl_guard_moved++;
@@ -1356,28 +1478,32 @@ P4_HOT static int sl_draw(StaticList *e, const void *atomic, const Geometry *g, 
         e->split = 1, e->split_at = cache_frame;
         e->stamp = cache_frame;
         sl_misses[0]++;
+        LA(LC_BASE, LW_SPLIT);
         return 0;
     }
     prof_begin(PROF_LSTATE); /* b445: the parts of a list hit, profiled */
+    int live = live_on(normals); /* b895: light and RGB are outside the list */
     unsigned state = sl_state_key();
     prof_end(PROF_LSTATE);
     prof_begin(PROF_LMAT);
-    unsigned materials = sl_material_key(g), texgen = texture_generation;
+    unsigned materials = sl_materials(g, live), texgen = texture_generation;
     prof_end(PROF_LMAT);
     prof_begin(PROF_LBITS);
     unsigned bits = sl_bits(), light = 0;
     prof_end(PROF_LBITS);
+    SceneLight l;
     if (normals) {
         prof_begin(PROF_LLIGHT);
-        SceneLight l = scene_lights();
+        l = scene_lights();
         light = hash_words(2166136261u, &l, sizeof l);
         prof_end(PROF_LLIGHT);
     }
     int same = e->g == g && e->verts == g->morphTarget->verts && e->uv == uv && e->prelit == g->preLit && e->normals == normals &&
                e->count == g->numVertices && e->modulate == modulate && e->camera == current_camera && e->envb == sl_env_base;
+    EC(if (sl_env_base) ec_note(0, g, state, state ^ materials * 0x9e3779b1u ^ bits * 0x85ebca6bu ^ light * 0xc2b2ae35u)); /* b865 */
     prof_begin(PROF_LTEX);
     int hit = e->list && same && !g->locked && e->state == state && e->materials == materials && sl_tex_same(e, texgen) && e->bits == bits &&
-              e->light == light;
+              (live || e->light == light);
     prof_end(PROF_LTEX);
     e->stamp = cache_frame;
     if (hit && !((p4_static_list_check || p4_static_uv_check) && !(cache_frame & 63))) {
@@ -1388,13 +1514,13 @@ P4_HOT static int sl_draw(StaticList *e, const void *atomic, const Geometry *g, 
         gu_mesh_begin();
         set_camera();
         sl_model(e, model);
-        unsigned *l = gu_list->current;
-        l[0] = 0x10u << 24 | ((unsigned)e->list >> 8 & 0xf0000); /* BASE */
-        l[1] = 0x0Au << 24 | ((unsigned)e->list & 0xffffff);      /* CALL */
-        gu_list->current = l + 2;
+        live_call(e->list, e->live, &l, light);
         sl_forget(); /* the list left the GE in its own state */
         replay.valid = 0;
         sl_hits++;
+        e->vstill = 0; /* b900: other inputs in between (drawn twice a frame) are not still */
+        LA(LC_BASE, LW_HIT);
+        LI(li_list(normals != 0, g->mesh->numMeshes));
         ds_draws[e->indexed][DS_SLPLAY] += e->draws; /* b418 */
         if (e->atomic) /* a whole atomic's entry, not a mesh part's */
             sl_memo_set(e, g, normals);
@@ -1407,34 +1533,32 @@ P4_HOT static int sl_draw(StaticList *e, const void *atomic, const Geometry *g, 
     }
     if (!hit) {
         sl_misses[!e->list ? 1 : !same ? 2 : g->locked ? 3 : e->state != state ? 4 : e->materials != materials ? 5 : !sl_tex_same(e, texgen) ? 6 : 7]++;
-        if (!e->list)
-            (sl_in_part ? sl_nolist_parts : sl_nolist)[(int)(e->retry - cache_frame) > 0 ? e->why : SL_WHY_NOW]++;
-        if ((int)(e->retry - cache_frame) > 0)
-            return 0; /* refused or changing lately: the usual path for a while */
-        if (!e->list && e->why == SL_WHY_GUARD && p4_sl_guard_still) { /* b741: record only on a view seen in 3 frames running */
-            unsigned now[SL_VIEW];
-            sl_view_now(now, model);
-            unsigned h = hash_words(2166136261u, now, sizeof now);
-            if (h != e->vhash)
-                e->vhash = h, e->vstill = 0;
-            else if (e->vstill < 255)
-                e->vstill++;
-            if (e->vstill < (p4_sl_guard_still > 2 ? p4_sl_guard_still : 2)) { /* b742: N > 2 = N still frames */
-                e->retry = cache_frame + 1;
-                sl_guard_still_skips++;
-                return 0;
+        if (e->list && same && (e->state != state || e->materials != materials))
+            KC(kc_diff(2, &e->kc, g, bits, 0)); /* b862 p4_key_census */
+        if (g->locked && e->list)
+            sl_drop(e), e->why = SL_WHY_CHURN; /* a list of the old vertices */
+        int wait = (int)(e->retry - cache_frame) > 0, guard = !e->list && (e->why == SL_WHY_VIEW || e->why == SL_WHY_GUARD);
+        if (!wait && (e->list || guard || e->why == SL_WHY_CHURN)) { /* b900: it had a list for other inputs */
+            unsigned key = sl_inputs(e, g, normals, g->locked, state, bits, materials, live ? 0 : light);
+            if (guard) {
+                unsigned now[SL_VIEW];
+                sl_view_now(now, model);
+                key = hash_words(key, now, sizeof now);
             }
+            wait = !sl_still(e, key);
         }
-        if (e->list && cache_frame - e->built < 8 && ++e->churn >= 3) { /* inputs that keep changing */
-            sl_drop(e);
-            e->churn = 0, e->retry = cache_frame + 256;
-            e->why = SL_WHY_CHURN;
-            return 0;
-        }
+        if (wait || !e->list)
+            (sl_in_part ? sl_nolist_parts : sl_nolist)[!wait ? SL_WHY_NOW : e->list ? SL_WHY_CHURN : e->why]++;
+        LA(LC_BASE, sl_audit_why(e, !same ? (e->camera != current_camera ? LW_K_CAMERA : LW_K_ARRAYS) : g->locked ? LW_K_LOCK :
+                                    e->state != state ? LW_K_STATE : e->materials != materials ? LW_K_MATERIAL : !sl_tex_same(e, texgen) ? LW_K_TEX :
+                                    e->bits != bits ? LW_K_BITS : LW_K_LIGHT, wait));
+        if (wait)
+            return 0; /* refused or changing lately: the usual path */
     }
     if (!hit && p4_sl_record_budget > 0 && sl_record_frame == cache_frame && sl_record_frame_us >= (unsigned)p4_sl_record_budget) {
         e->retry = cache_frame + 1; /* b773: over this frame's recording budget */
         sl_budget_skips++;
+        LA(LC_BASE, LW_P_BUDGET);
         return 0;
     }
     /* record: the body from a forgotten state, inline */
@@ -1442,6 +1566,8 @@ P4_HOT static int sl_draw(StaticList *e, const void *atomic, const Geometry *g, 
     begin_frame();
     gu_mesh_begin();
     set_camera();
+    if (live)
+        live_dirs(&l, light);
     sl_forget();
     replay.valid = 0;
     unsigned late = late_queued;
@@ -1471,6 +1597,7 @@ P4_HOT static int sl_draw(StaticList *e, const void *atomic, const Geometry *g, 
         sl_gbad = 1;
     unsigned keep_t0 = sceKernelGetSystemTimeLow();
     int kept = late_queued == late && !sl_gbad && sl_keep(e, from, gu_list->current, hit, g);
+    sl_inline(); /* b891 */
     sl_keep_us += sceKernelGetSystemTimeLow() - keep_t0;
     if (late_queued != late)
         sl_refused[6]++;
@@ -1483,6 +1610,7 @@ P4_HOT static int sl_draw(StaticList *e, const void *atomic, const Geometry *g, 
     }
     free(gview);
     if (kept) {
+        LA_RES(LR_RECORDED);
         e->built = cache_frame;
         sl_parts(e, g); /* checked only when the atomic's own sphere is not inside */
         e->g = g, e->verts = g->morphTarget->verts, e->uv = uv, e->prelit = g->preLit, e->normals = normals, e->count = g->numVertices;
@@ -1490,6 +1618,7 @@ P4_HOT static int sl_draw(StaticList *e, const void *atomic, const Geometry *g, 
         e->envb = sl_env_base;
         sl_tex_keep(e); /* b439 */
         e->bits = bits, e->light = light;
+        KC(kc_take(&e->kc, g, bits, 0)); /* b862 p4_key_census */
         /* b590: the next instance in this frame takes the memo instead of recording its own copy. After a load every
            copy of a prop is recorded in the same frame, and from the next one the memo draws them all from the first:
            PSP b589, Junes: 27 such lists, 857 KB, never read again. Not after a texture changed while recording. */
@@ -1497,10 +1626,11 @@ P4_HOT static int sl_draw(StaticList *e, const void *atomic, const Geometry *g, 
             sl_memo_set(e, g, normals);
     } else if (!hit) {
         sl_drop(e);
-        /* try again later (a mesh not in the cache yet records on a later frame); b288: a guard result not ready yet
-           (moving camera, or the result's two frames) soon */
-        e->retry = cache_frame + (sl_gbad && late_queued == late ? 2 : 32);
+        /* try again later (a mesh not in the cache yet records on a later frame); a guard result not ready yet: once
+           the view has been still again (sl_still) */
         e->why = late_queued != late ? SL_WHY_LATE : sl_gbad ? SL_WHY_GUARD : SL_WHY_KEEP;
+        e->vstill = 0, e->retry = cache_frame + (e->why == SL_WHY_GUARD ? 1 : 32);
+        LA_RES(e->why == SL_WHY_LATE ? LR_LATE : e->why == SL_WHY_GUARD ? LR_GUARD : LR_KEEP);
     }
     sl_record_time(sceKernelGetSystemTimeLow() - record_t0);
     if (draws_since_stall >= (unsigned)p4_draw_batch && !gu_object_stack_depth)
@@ -1516,6 +1646,7 @@ P4_HOT static int sl_mesh_draw(SlMeshSet *s, const Matrix *model, const V3 *norm
         SlMeshPart *p = &s->part[i];
         const V3 *part_normals = normals;
         unsigned hits = sl_hits;
+        LA_OPEN(la, LU_PART, &p->entry, &p->geometry, model, normals != 0);
         sl_in_part = 1;
         int drawn = sl_draw(&p->entry, &p->geometry, &p->geometry, model, part_normals);
         sl_in_part = 0;
@@ -1525,6 +1656,7 @@ P4_HOT static int sl_mesh_draw(SlMeshSet *s, const Matrix *model, const V3 *norm
                         p->geometry.preLit, p->geometry.numVertices, model, p->geometry.flags & 0x40, part_normals, p->target.sphere);
             draw_geometry = 0;
         }
+        LA_CLOSE(la);
         sl_mesh_hits += sl_hits != hits;
         sl_mesh_fallback += sl_hits == hits;
     }
@@ -1562,6 +1694,8 @@ P4_HOT static int sl_try(const void *atomic, const Geometry *g, const Matrix *mo
     if (gs_slim(g))
         return 0; /* b816: no RenderWare arrays to record from; the body restores them first */
     if (e->pack)
+        LA(LC_BASE, LW_PACKBOUND);
+    if (e->pack)
         return 0; /* b531: drawn again in a state the pack refuses (battle: every frame): the plain path, so the
                      recorded pack list and its binding stay for the next frame */
     sl_rtt_hits += rtt_target != 0;
@@ -1589,6 +1723,7 @@ P4_HOT static int sl_try(const void *atomic, const Geometry *g, const Matrix *mo
         }
     }
     if (e->meshes) {
+        LA(LC_BASE, LW_SPLIT);
         e->stamp = cache_frame;
         return sl_mesh_draw(e->meshes, model, normals);
     }
@@ -1610,7 +1745,7 @@ static unsigned slo_calls[SLO_N];
 static unsigned long long slo_cyc[SLO_N];
 static unsigned slo_wait_why[SL_WHY_N];
 enum { SLO_TOP = 16 };
-static struct { const Geometry *g; unsigned calls[SLO_N]; unsigned long long cyc; int nv, nt, nm; } slo_top[SLO_TOP];
+static struct SloTop { const Geometry *g; unsigned calls[SLO_N]; unsigned long long cyc; int nv, nt, nm; } *slo_top; /* b865: heap (SLO_TOP), .bss is full */
 static inline unsigned slo_now(void)
 {
     return prof_state > 0 ? prof_regs[1 + prof_index[0]] : sceKernelGetSystemTimeLow() * 333u;
@@ -1639,7 +1774,9 @@ static int sl_try_census(const void *atomic, const Geometry *g, const Matrix *mo
             if (sl_nolist[i] + sl_nolist_parts[i] != waits[i])
                 o = SLO_WAIT, slo_wait_why[i]++;
     slo_calls[o]++, slo_cyc[o] += dt;
-    if (o != SLO_HIT && o != SLO_NONE) { /* the costly ones by geometry */
+    if (!slo_top)
+        slo_top = calloc(SLO_TOP, sizeof *slo_top);
+    if (o != SLO_HIT && o != SLO_NONE && slo_top) { /* the costly ones by geometry */
         int k = 0, low = 0;
         for (; k < SLO_TOP && slo_top[k].g != g; k++)
             if (slo_top[k].cyc < slo_top[low].cyc)
@@ -1666,7 +1803,7 @@ __attribute__((noinline, cold)) static void slo_report(unsigned frames)
 #undef SLO_K
     p4_log("move census asl waiting by why: unseen %u view %u churn %u guard %u late %u keep %u now %u\n", slo_wait_why[0], slo_wait_why[1],
            slo_wait_why[2], slo_wait_why[3], slo_wait_why[4], slo_wait_why[5], slo_wait_why[6]);
-    for (int k = 0; k < SLO_TOP; k++) {
+    for (int k = 0; slo_top && k < SLO_TOP; k++) {
         if (!slo_top[k].g || slo_top[k].cyc < 100000)
             continue;
         p4_log("move census asl geometry %p v%d t%d meshes %d: %uk cycles; kept %u refused-guard %u refused-other %u view %u inside %u unseen %u wait %u other %u\n",
@@ -1675,7 +1812,8 @@ __attribute__((noinline, cold)) static void slo_report(unsigned frames)
                slo_top[k].calls[SLO_UNSEEN], slo_top[k].calls[SLO_WAIT], slo_top[k].calls[SLO_OTHER]);
     }
     memset(slo_calls, 0, sizeof slo_calls), memset(slo_cyc, 0, sizeof slo_cyc), memset(slo_wait_why, 0, sizeof slo_wait_why);
-    memset(slo_top, 0, sizeof slo_top);
+    if (slo_top)
+        memset(slo_top, 0, SLO_TOP * sizeof *slo_top);
 }
 #else
 #define sl_try_census sl_try
@@ -1735,9 +1873,12 @@ static void sl_audit(void)
 static void sl_report(void)
 {
 #ifdef P4_HW_PROFILE
-    { extern int p4_mem_audit; if (p4_mem_audit) sl_audit(); }
+    if (p4_mem_audit) sl_audit();
 #endif
     static_pack_report();
+    p4_log("uv lists %d: live %d, kept %u refused %u dropped (rotation) %u, frame writes %u, world keep copies %u, offsets moved %u per 256 frames\n",
+           p4_uv_list, sl_uv_regn, sl_uv_lists, sl_uv_refused, sl_uv_dropped, sl_uv_patched, sl_uv_keeps, sl_uv_moved); /* b848 */
+    sl_uv_lists = sl_uv_refused = sl_uv_dropped = sl_uv_patched = sl_uv_keeps = sl_uv_moved = 0;
     p4_log("static UV pack %d check %d: vertices %u vertex_bytes_saved %u temp_bytes %u refused %u checks %u diffs %u per 256 frames\n",
            p4_static_uv_pack, p4_static_uv_check, static_uv_vertices, static_uv_bytes, static_uv_temp_bytes, static_uv_refused, static_uv_checks, static_uv_diffs);
     p4_log("static UV kept float: small %u translucent %u matfx %u format %u range %u memory %u (lists retried %u) per 256 frames\n",
@@ -1765,11 +1906,11 @@ static void sl_report(void)
     sl_reserve_refused = 0;
     p4_log("static record size reasons: empty %u words %u no_slots %u many_slots %u per 256 frames\n",
            sl_size_why[0], sl_size_why[1], sl_size_why[2], sl_size_why[3]);
-    p4_log("static guard lists %d per 256 frames: hits %u records %u view changed %u (model %u camera %u options %u) held %u not ready %u; still %d skipped %u\n",
+    p4_log("static guard lists %d per 256 frames: hits %u records %u view changed %u (model %u camera %u options %u) not ready %u; still %d waits %u\n",
            p4_static_guard_lists, sl_guard_hits, sl_guard_lists, sl_guard_moved, sl_guard_why[0], sl_guard_why[1], sl_guard_why[2],
-           sl_guard_churned, sl_guard_refused, p4_sl_guard_still, sl_guard_still_skips);
-    sl_guard_still_skips = 0;
-    sl_guard_hits = sl_guard_lists = sl_guard_moved = sl_guard_refused = sl_guard_churned = 0;
+           sl_guard_refused, p4_list_still, sl_still_waits);
+    sl_still_waits = 0;
+    sl_guard_hits = sl_guard_lists = sl_guard_moved = sl_guard_refused = 0;
     memset(sl_guard_why, 0, sizeof sl_guard_why);
 #ifdef P4_HW_PROFILE
     slo_report(256); /* b740 */
@@ -1782,6 +1923,10 @@ static void sl_report(void)
     sl_memo_hits = 0;
     memset(sl_memo_why, 0, sizeof sl_memo_why);
     p4_log("static mesh lists %d per 256 frames: hits %u fallback %u builds %u\n", p4_static_mesh_lists, sl_mesh_hits, sl_mesh_fallback, sl_mesh_builds);
+    p4_log("fog per 256 frames: values sent %u, sent into a recorded list %u\n", fog_sends, fog_stray); /* b894 */
+    fog_sends = fog_stray = 0;
+    p4_log("light per 256 frames: lights sent %u, material words %u, cuts in the lists recorded %u\n", live_dirs_sent, live_words_sent, live_cuts); /* b895 */
+    live_dirs_sent = live_words_sent = live_cuts = 0;
     p4_log("static split retry %d: %u\n", p4_static_split_retry, sl_split_retries), sl_split_retries = 0; /* b581 */
     sl_mesh_hits = sl_mesh_fallback = sl_mesh_builds = 0;
     p4_log("static no-list draws (whole/parts) per 256 frames: unseen %u/%u view %u/%u churn %u/%u guard %u/%u late %u/%u keep %u/%u now %u/%u\n",

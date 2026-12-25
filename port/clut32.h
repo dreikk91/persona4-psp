@@ -382,7 +382,7 @@ static Raster *clut32_find(Raster *r)
    in the clut32 slots, so a texel write into the raster (tmxDmaCopy, a lock) drops it for good, as with clut32.
    0: the rows, as before. */
 int p4_swz_copy = 1;
-static unsigned swz_made, swz_binds;
+static unsigned swz_made, swz_binds, swz_epoch; /* swz_epoch: as swz_made, never reset by a report (mask_tiles.h) */
 /* b491 p4_swz_prescale: an 8-bit copy is resampled once to the size the PSP shows it at: the game draws 2D for the PS2's
    640x448, the PSP screen is 480x272, so an image drawn 1:1 there lands at 0.75 x 0.607 of its texels here. The copy
    holds the image at that size (each texel the area average of the texels it covers, mapped back to the nearest entry
@@ -493,7 +493,9 @@ static int swz_step(const Raster *r, SwzJob *j, unsigned budget_us)
     const unsigned *pal = (const unsigned *)r->palette;
     int W = r->width, H = r->height, stride = r->stride, pw = j->pw, ph = j->ph;
     unsigned t0 = sceKernelGetSystemTimeLow();
-    static float pre[256][4]; /* premultiplied palette */
+    static float (*pre)[4]; /* premultiplied palette; b860: heap at the first job (4 KB of .bss) */
+    if (!pre && !(pre = malloc(256 * sizeof *pre)))
+        return 0; /* not done: the next step tries again */
     for (int i = 0; i < 256; i++) {
         unsigned c = pal[i];
         float al = (c >> 24) / 255.0f;
@@ -595,7 +597,7 @@ static Raster *swz_install(Clut32 *slot, Raster *r, unsigned char *indices, int 
         return r;
     }
     slot->copy = copy;
-    swz_made++;
+    swz_made++, swz_epoch++;
     return &slot->copy;
 }
 /* b512 p4_sprite_pack: the prescaled image made offline (tools/psp_sprites.py -> p4sprite.bin: Lanczos-3, whole-palette

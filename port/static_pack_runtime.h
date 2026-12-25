@@ -19,7 +19,12 @@ static Sp15 sp15[4];
    b533-b534: the cause was the entries' index buffers (the GE's scattered vertex reads); P4ST v3 entries are flat
    with 5650 colour. PSP, Heaven, full v3 pack: GE 24.5 ms a frame (off 24.4), 33.6 ms frames, picture the same. On
    again by default (b534). */
-int p4_static_pack = 1, p4_static_pack_check = 0;
+int p4_static_pack = 1;
+#ifdef P4_HW_PROFILE
+int p4_static_pack_check = 0;
+#else
+#define p4_static_pack_check 0
+#endif
 /* 1: b451 rule, a world box reaching the near plane goes to the CPU clip; 0: the GE clips it (ICO). b454: 1 again,
    0 showed bright cloud bands on the PSP (b453 Heaven bridge: 65 ms vs 79 ms, both far above the 40 ms base) */
 int p4_static_near = 1;
@@ -30,14 +35,6 @@ int p4_exp_no_world = 0;
 #else
 #define p4_exp_no_world 0
 #endif
-/* b771 (docs/flat_render_device.md, Junes): 1 = a world packet whose atomic is wholly inside the guard band this call
-   (sl_inside) is not drawn as a packet; its atomic takes the static list and world direct learns it as a recorded CALL.
-   Packets stay for atomics crossing the band. Junes b770 (every packet inside, runs 0): packets +3.7 ms CPU standing,
-   world direct 2x cycles, 4x i-cache misses against the lists (p4_exp_no_world). 0 = b770 (off until measured).
-   b775: 2 = the same atomics keep their packet but draw it whole (one CALL into the group's templates, no vertex
-   copy): mode 1 recorded a second copy of every such atomic from the body (+350 KB static lists a field, b772 r3on
-   1613 arena refusals on the all-field pack, against 6 without it). */
-int p4_world_inside_list = 0;
 /* SG_IDLE: frames a group must go undrawn before it may be freed for room; past the GE's lag (lists run at most two
    frames late), so its block goes at once. ponytail: an evicted group comes back only when the game opens its file
    again; its geometry meanwhile takes the static lists. A key -> group index would bring it back if that shows. */
@@ -67,7 +64,6 @@ static unsigned sg_loads, sg_load_bytes, sg_load_us, sg_freed, sg_refused, sg_li
 static unsigned static_pack_hits, static_pack_misses, static_pack_bad, static_pack_checks, static_pack_diffs;
 static unsigned static_pack_s8, static_pack_s16;
 static unsigned static_world_out, static_world_calls, static_world_clips, static_world_words;
-static unsigned static_world_upgraded; /* b775: crossing boxes drawn whole (p4_world_inside_list 2) */
 static int static_pack_tried;
 typedef struct {
     const Geometry *g;
@@ -99,13 +95,32 @@ typedef struct {
     short at[64]; /* each run-list CALL: the index of its BASE word (a mesh may CALL twice: the GS alpha passes) */
     unsigned char mesh[64];
     int patches;
-    unsigned state, bits, materials, light, draws, frame, built, churn, retry;
+    unsigned state, bits, materials, light, draws, frame;
     StaticList k; /* raster keys only (sl_tex_keep / sl_tex_same) */
     /* b811 p4_world_fast: armed by a replay whose run lists came from world still (sp_fast_key: world direct's camera key) */
     const void *fws;
     unsigned farm, fcam, fepoch, fdelta, fopts;
     unsigned tepoch; /* b815: texture_epoch when k.texgen was last confirmed (wk_tex_same) */
+    unsigned barm, bcam; /* b843 p4_world_batch: the words were confirmed by a full replay; the camera key of the last draw */
+    SlUv *uv; /* b852 p4_uv_list: the copies' UV words, written at each replay */
+    SlLive *live; /* b895 */
 } WorldKeep;
+/* b852: this frame's UV words into a world keep copy (cached; the caller writes the copy back) */
+static void wk_uv(const WorldKeep *x, unsigned *c)
+{
+    for (int j = 0; x->uv && j < x->uv->n; j++) {
+        unsigned *w = c + x->uv->mesh[j].at, o2 = w[2], o3 = w[3];
+        sl_uv_write(w, &x->uv->mesh[j]);
+        sl_uv_moved += w[2] != o2 || w[3] != o3, sl_uv_keeps++;
+    }
+}
+/* b852: the UV sites of a recorded packet's words (pack list or world keep); 0 none or refused */
+static SlUv *sp_uv_take(unsigned *list, int n, int *bad)
+{
+    SlUv *u = sl_uv_on && sl_uv_n ? sl_uv_take(list, n) : 0;
+    *bad = !u && sl_uv_on && sl_uv_n;
+    return u;
+}
 /* b811 p4_world_fast 1: a WD_PACK entry (world packet crossing the guard band, world direct) whose last draw replayed its
    world keep copy with world still lists, while world direct's camera key, the model matrix (checked by world direct)
    and every kept list stay the same: the copy is replayed straight from world_direct.h (static_pack_fast), without
@@ -120,8 +135,15 @@ typedef struct {
    instead of flushing them before it. */
 int p4_world_fast = 1;
 static unsigned sp_fast_key; /* world_direct.h: wd_camkey around its WD_PACK static_pack_try; 0: no arming */
+/* b843 p4_world_batch 1: while the camera moves, every WD_PACK entry flushed world direct's queue and ran static_pack_try
+   in place: decision, emission, run classification and key code evicted each other once a packet (s819: 3.8 ms a frame).
+   An entry whose kept words are still valid is queued instead, and wd_flush works in phases: first the run lists of
+   every queued packet (static_pack_batch_lists), then all emission in the game's order. Only when the camera key differs
+   from the entry's last draw: a still view takes the full path, which makes the still lists. 0: as b842. */
+int p4_world_batch = 1;
+static unsigned wk_batch, wk_batch_body;
 static unsigned ws_epoch = 1, wk_fast, wk_fast_miss;
-static unsigned wk_hits, wk_records, wk_refused, wk_second, wk_churned;
+static unsigned wk_hits, wk_records, wk_refused, wk_second, wk_waits;
 static unsigned wk_ret[32][4] __attribute__((aligned(16))); /* a RET per mesh: its CALLs stay told apart */
 static void wk_ret_init(void)
 {
@@ -146,6 +168,8 @@ static void wk_drop(StaticList *e)
 #endif
     for (int i = 0; i < 3; i++)
         sl_bury(x->copy[i]); /* the GE may still read them for a few frames */
+    free(x->uv);
+    free(x->live);
     free(x->k.tex);
     sl_bytes -= x->bytes * 3 + sizeof *x;
     free(x);
@@ -156,6 +180,9 @@ static void static_pack_list_drop(StaticList *e)
     if (!e->pack)
         return;
     static_pack_list_drops[static_pack_drop_why]++;
+    if (e->uvp)
+        sl_uv_unreg(e); /* b852 */
+    free(e->live), e->live = 0;
     sl_bytes -= e->bytes;
     sl_bury(e->list);
     free(e->tex), e->tex = 0, e->ntex = 0;
@@ -176,18 +203,22 @@ static void static_pack_list_drop(StaticList *e)
    their entry (static_pack_drop: group freed, pressure flush, field load). p4_world_still_check 1: on a hit the lists
    are computed as well, compared word for word (cut vertex addresses by offset, cut vertex bytes by memcmp) and the
    computed ones drawn. */
-int p4_world_still = 2, p4_world_still_check = 0, p4_world_still_gate_test = 0;
+int p4_world_still = 2;
+#ifdef P4_HW_PROFILE
+int p4_world_still_check = 0, p4_world_still_gate_test = 0;
+#else
+#define p4_world_still_check 0
+#define p4_world_still_gate_test 0
+#endif
 extern unsigned p4_heap_short_total, p4_arena_fail_total;
 extern int p4_world_inplace, p4_world_raw, p4_world_codes, p4_world_box_vfpu, p4_world_raw_vfpu; /* static_world.h */
 static unsigned static_world_delta;
 typedef struct {
     float m[16], near;
     unsigned delta, tw, th, opts;
-    float wide; /* b821: screen margin (pixels) the lists were classified with; 0: exact views only */
 } WsKey;
-/* b821: the run boxes' and codes' screen planes (static_world.h), 1.001 w as before b821; wider by the kept list's
-   tolerance while a still list is being classified (ws_wide) */
-static float sw_sx = 1.001f, sw_sy = 1.001f;
+/* the run boxes' and codes' screen planes (static_world.h): 1.001 w */
+static const float sw_sx = 1.001f, sw_sy = 1.001f;
 typedef struct {
     unsigned magic; /* b755: WS_MAGIC while alive */
     const void *h;
@@ -297,54 +328,13 @@ static void ws_key(WsKey *k, Mat4 projection, float near)
     memcpy(k->m, projection, sizeof k->m);
     k->near = near, k->delta = static_world_delta, k->tw = target_w, k->th = target_h;
     k->opts = ws_opts();
-    k->wide = 0;
 }
-/* b820 p4_world_still_tol N (pixels; 0: exact views only, as b819). s819b (PSP, b819 p4_still_why): standing in Heaven and
-   at the school the camera moves a little every frame (Heaven: every packet's view changed by < 1e-3 each frame, the
-   camera key changed, 0 copies stored), so no kept list was ever used. A kept list depends on the view only through its
-   classification: the cut vertices are in model space and the GE draws every list under the current matrices. Two
-   views are close enough when (1) under both, the packet's whole box is in front of the raw path's near (near x 1.001),
-   so no run or triangle was or would be classified against the near plane, and (2) no point within the guard band moves
-   more than N pixels between them (bound from the matrix difference over the box). Then only guard band decisions are
-   shared, and the band (8 x the view: 1920 x 1088 pixels from the centre) leaves 128 x 960 pixels before the GE's
-   2048-pixel window. Runs culled off the screen are the third decision: b821 classifies a list that may be kept with
-   the screen planes N pixels wider (ws_wide), and the kept list serves only views within that N. N <= 64. Off (0) until
-   measured on the PSP: s820 ran without world packets (ms0 held a ship-sized p4static.bin). */
-int p4_world_still_tol = 0;
-static unsigned ws_tol_hits;
-/* the packet's box (h->lo..hi, model space as the matrix takes it): its centre and half sizes */
-static float ws_min_w(const float *c, const float *e, const float *m)
+/* the same view: a kept list depends on the view through its classification (b820-b821 kept lists across close views:
+   p4_world_still_tol, removed, no gain on the PSP) */
+static int ws_same(const WsKey *a, const WsKey *b)
 {
-    return m[15] + c[0] * m[3] + c[1] * m[7] + c[2] * m[11] - (e[0] * fabsf(m[3]) + e[1] * fabsf(m[7]) + e[2] * fabsf(m[11]));
-}
-static int ws_close(const P4StaticHeader *h, const WsKey *a, const WsKey *b, float tol)
-{
-    if (!memcmp(a->m, b->m, sizeof a->m) && a->near == b->near && a->delta == b->delta && a->tw == b->tw && a->th == b->th &&
-        a->opts == b->opts)
-        return 1;
-    if (tol > 64)
-        tol = 64;
-    if (!(tol > 0) || a->near != b->near || a->delta != b->delta || a->tw != b->tw || a->th != b->th || a->opts != b->opts)
-        return 0;
-    float c[3], e[3];
-    for (int k = 0; k < 3; k++)
-        c[k] = (h->lo[k] + h->hi[k]) * 0.5f, e[k] = (h->hi[k] - h->lo[k]) * 0.5f + h->scale / 32768; /* + the lattice step */
-    float lim = a->near * 1.001f, wa = ws_min_w(c, e, a->m), wb = ws_min_w(c, e, b->m);
-    if (!(wa >= lim && wb >= lim) || !(lim > 0))
-        return 0;
-    float d[4];
-    for (int j = 0; j < 4; j++) {
-        float t = b->m[12 + j] - a->m[12 + j], r = 0;
-        for (int k = 0; k < 3; k++) {
-            float dk = b->m[k * 4 + j] - a->m[k * 4 + j];
-            t += c[k] * dk;
-            r += e[k] * fabsf(dk);
-        }
-        d[j] = r + fabsf(t);
-    }
-    float wmin = wa < wb ? wa : wb, edge = GUARD + 0.5f;
-    float px = (d[0] + edge * d[3]) / wmin * (float)(a->tw / 2), py = (d[1] + edge * d[3]) / wmin * (float)(a->th / 2);
-    return px <= tol && py <= tol; /* NaN: no */
+    return !memcmp(a->m, b->m, sizeof a->m) && a->near == b->near && a->delta == b->delta && a->tw == b->tw && a->th == b->th &&
+           a->opts == b->opts;
 }
 /* 1: lists[] taken from the kept copy */
 static int ws_take(StaticList *e, const P4StaticHeader *h, const WsKey *k, const unsigned **lists)
@@ -352,30 +342,12 @@ static int ws_take(StaticList *e, const P4StaticHeader *h, const WsKey *k, const
     WorldStill *w = e->wstill;
     if (!w || w->h != h || !w->block)
         return 0;
-    if (memcmp(&w->key, k, sizeof *k)) {
-        if (!ws_close(h, &w->key, k, w->key.wide)) /* b821: only within the margin the kept lists were classified with */
-            return 0;
-        ws_tol_hits += memcmp(w->key.m, k->m, sizeof k->m) != 0;
-    }
+    if (!ws_same(&w->key, k))
+        return 0;
     for (unsigned i = 0; i < h->meshes; i++)
         lists[i] = w->list[i];
     ws_hits++;
     return 1;
-}
-/* b821: a list kept under one view and taken under another within p4_world_still_tol pixels must not miss a run its
-   view culled off the screen (run boxes and code words test the screen planes at 1.001 w; only the band planes keep a
-   margin). When the last view was close to this one (the lists may be kept), the runs are classified with the screen
-   planes moved out by the tolerance; the key records it and ws_take accepts a later view only within it. Runs up to N
-   pixels past the screen edge are drawn (the GE scissors them) while standing; moving views keep 1.001. */
-static void ws_wide(const StaticList *e, const P4StaticHeader *h, WsKey *k)
-{
-    const WorldStill *w = e->wstill;
-    float tol = p4_world_still_tol > 64 ? 64 : (float)p4_world_still_tol;
-    if (!(tol > 0) || !w || w->h != h || !w->has_prev || !p4_world_raw || p4_world_codes != 1 || p4_world_box_vfpu != 1 ||
-        !p4_static_near || p4_static_pack == 2 || !ws_close(h, &w->prev, k, tol))
-        return;
-    k->wide = tol;
-    sw_sx = 1.001f + tol / (float)(k->tw / 2), sw_sy = 1.001f + tol / (float)(k->th / 2);
 }
 /* after static_world_lists: keep this frame's lists when the same view was seen last frame */
 static void ws_note(StaticList *e, const P4StaticHeader *h, const WsKey *k, const unsigned **lists, const char *v0, const char *v1)
@@ -392,7 +364,7 @@ static void ws_note(StaticList *e, const P4StaticHeader *h, const WsKey *k, cons
         sl_bytes += sizeof *w;
         ws_entries++;
     }
-    int same = w->has_prev && ws_close(h, &w->prev, k, (float)p4_world_still_tol); /* b820: within p4_world_still_tol */
+    int same = w->has_prev && ws_same(&w->prev, k);
 #ifdef P4_HW_PROFILE
     if (p4_still_why) {
         const WsKey *q = &w->prev;
@@ -556,14 +528,21 @@ static void static_pack_drop_group(int group)
         if (r && r->h && r->group == group)
             static_pack_drop(&sl_table[k]);
     }
+    if (group < SG_SLOTS)
+        skin_pack_drop(group); /* b883 */
 }
 
+static volatile unsigned sg_asked, sg_lost, sg_deepest; /* b882: does the queue overflow? */
+static unsigned sg_held_peak, sg_live_peak; /* b883: slots and bytes */
 /* files.c ADXF_Open, on whichever thread opens the file; field: a field pack part (field/pack/*.p0x) */
 void p4_static_group_request(unsigned path, int field)
 {
     if (!p4_static_pack)
         return;
     int intr = pspSdkDisableInterrupts();
+    sg_asked++, sg_lost += sg_tail - sg_head >= SG_QUEUE;
+    if (sg_tail - sg_head + 1 > sg_deepest)
+        sg_deepest = sg_tail - sg_head + 1;
     if (sg_tail - sg_head < SG_QUEUE)
         sg_qfield[sg_tail % SG_QUEUE] = field != 0, sg_queue[sg_tail++ % SG_QUEUE] = path;
     pspSdkEnableInterrupts(intr);
@@ -826,7 +805,12 @@ static void static_group_trim(void)
    copy and VRAM copy into the block (as room eviction, static_group_room). p4_group_scene_check: the block is filled
    with 0x7f bytes before it is freed, so a late reader draws spikes. A returning scene opens its files again and the
    groups load again (the load screen pays for it). */
-int p4_group_scene = 30, p4_group_scene_all = 0, p4_group_scene_check = 0; /* b773: 30 by default (see p4_static_group_trim) */
+int p4_group_scene = 30, p4_group_scene_all = 0; /* b773: 30 by default (see p4_static_group_trim) */
+#ifdef P4_HW_PROFILE
+int p4_group_scene_check = 0;
+#else
+#define p4_group_scene_check 0
+#endif
 static volatile int sg_scene_signal; /* 1: a chain may start; 2: extend only */
 static unsigned sg_scene_mark, sg_scene_due, sg_scene_events, sg_scene_bytes;
 void p4_render_scene_boundary(int starts) /* any thread */
@@ -888,14 +872,7 @@ static int static_group_check(char *block, unsigned bytes, unsigned count, unsig
         if (!x->bytes)
             continue; /* a geometry the packet cannot hold (static_build.h): known, not tried again */
         int fine = x->offset >= start && !(x->offset & 15) && x->offset <= bytes && x->bytes <= bytes - x->offset;
-        if (fine) {
-            uint32_t hash[2] = { 2166136261u, 5381 };
-            p4_static_hash(hash, block + x->offset, x->bytes);
-            fine = hash[0] == x->hash && p4_static_validate(block + x->offset, x->bytes);
-        }
-        if (fine)
-            p4_static_relocate(block + x->offset, (unsigned)(block + x->offset));
-        else
+        if (!fine || !p4_static_accept(block + x->offset, x->bytes, x->hash))
             x->bytes = 0, bad++;
     }
     if (ok)
@@ -919,6 +896,10 @@ static int static_group_publish(int slot, unsigned path, unsigned part, char *bl
     sg[slot] = (StaticGroupSlot){ path, part, bytes, count, cache_frame, block, 0 };
     sg[slot].field = field, sg[slot].req = req ? req : cache_frame;
     sg_live_bytes += bytes;
+    unsigned held = 0;
+    for (int i = 0; i < SG_SLOTS; i++)
+        held += sg[i].block != 0;
+    sg_held_peak = held > sg_held_peak ? held : sg_held_peak, sg_live_peak = sg_live_bytes > sg_live_peak ? sg_live_bytes : sg_live_peak;
     sg_generation++;
     static_pack_bad += bad;
     sg_loads++, sg_load_bytes += bytes, sg_load_us += us;
@@ -1119,13 +1100,7 @@ static void sg_chunked_work(void *arg)
         const SgChunk *c = &q->chunk[lo];
         char *packet = c->p + (x->offset - c->from);
         int fine = x->offset >= c->from && x->bytes <= c->bytes - (x->offset - c->from);
-        if (fine) {
-            uint32_t hash[2] = { 2166136261u, 5381 };
-            p4_static_hash(hash, packet, x->bytes);
-            fine = hash[0] == x->hash && p4_static_validate(packet, x->bytes);
-        }
-        if (fine) {
-            p4_static_relocate(packet, (unsigned)packet);
+        if (fine && p4_static_accept(packet, x->bytes, x->hash)) {
             x->offset = (unsigned)packet - (unsigned)q->block; /* block + offset: the packet (wraps when below the block) */
         } else
             x->bytes = 0, q->bad++;
@@ -1313,6 +1288,94 @@ static void static_group_service(void)
     }
 }
 
+/* b883 skin_pack.h: the skin packet of the geometry at `offset` of file `path`, its group in *slot (its last use is now);
+   0: *why. The group was asked for when the game opened the file; one still on its way is waited for, one released
+   meanwhile is read again. Drawing thread. */
+static int skin_pack_slot(unsigned path)
+{
+    for (int i = 0; i < SG_SLOTS; i++)
+        if ((sg[i].block || sg[i].loading) && sg[i].path == path && !sg[i].part)
+            return i;
+    return -1;
+}
+static const P4SkinHeader *skin_pack_find(unsigned path, unsigned offset, int *slot, int *why)
+{
+    *why = SPK_NO_PACK;
+    if (!p4_static_pack || !p4_arena_active() || !static_pack_load_index())
+        return 0;
+    int i = skin_pack_slot(path);
+    if (i < 0) {
+        static_group_service(); /* asked for this frame: not started yet */
+        i = skin_pack_slot(path);
+    }
+    if (i < 0) {
+        unsigned lo = 0, hi = sg_rows;
+        while (lo < hi) {
+            unsigned mid = lo + (hi - lo) / 2;
+            if (sg_table[mid].path < path) lo = mid + 1;
+            else hi = mid;
+        }
+        *why = SPK_NO_FILE;
+        if (lo >= sg_rows || sg_table[lo].path != path)
+            return 0;
+        skin_pack_again++;
+        static_group_load(path, 0);
+        i = skin_pack_slot(path);
+    }
+    unsigned t0 = sceKernelGetSystemTimeLow(), waited = 0;
+    while (i >= 0 && sg[i].loading) {
+        if (dj_finished == dj_worked)
+            sceKernelDelayThread(300);
+        disk_jobs_reap();
+        if (sg_plan_n)
+            sg_chunked_service();
+        i = skin_pack_slot(path), waited = 1;
+    }
+    if (waited) {
+        t0 = sceKernelGetSystemTimeLow() - t0;
+        skin_pack_waits++, skin_pack_wait_us += t0;
+        if (t0 > skin_pack_wait_max)
+            skin_pack_wait_max = t0;
+    }
+    *why = SPK_NO_ROOM;
+    if (i < 0)
+        return 0;
+    const P4StaticIndex *index = (const void *)sg[i].block;
+    unsigned lo = 0, hi = sg[i].count;
+    while (lo < hi) {
+        unsigned mid = lo + (hi - lo) / 2;
+        if (index[mid].key < offset || (index[mid].key == offset && index[mid].check < P4ST_SKIN_ROW)) lo = mid + 1;
+        else hi = mid;
+    }
+    *why = SPK_NO_ROW;
+    if (lo >= sg[i].count || index[lo].key != offset || index[lo].check != P4ST_SKIN_ROW)
+        return 0;
+    *why = SPK_BAD;
+    if (!index[lo].bytes)
+        return 0;
+    sg[i].used = cache_frame;
+    *slot = i;
+    return (const void *)((unsigned)sg[i].block + index[lo].offset); /* wraps for a chunked group */
+}
+static void skin_pack_touch(int slot) { sg[slot].used = cache_frame; }
+void skin_pack_report(void) /* every 256 frames, and the reasons since boot */
+{
+    unsigned entries = 0, held = 0, builds = 0;
+    for (int i = 0; skin_cache && i < SKIN_GEOMETRIES; i++)
+        entries += skin_cache[i].off != 0;
+    for (int i = 0; i < SG_SLOTS; i++)
+        held += sg[i].block != 0;
+    for (int i = 0; i < SPK_REASONS; i++)
+        builds += skin_pack_why[i];
+    p4_log("skin pack %d: %u entries, %u bound, %u not from the pack; waits %u, %u us, longest %u; groups read again %u; sources %u, lost %u\n",
+           p4_skin_static, entries, skin_pack_binds, builds, skin_pack_waits, skin_pack_wait_us, skin_pack_wait_max, skin_pack_again, spk_rows, spk_full);
+    if (builds)
+        p4_log("skin pack, built here: source %u pack %u file %u room %u row %u packet %u shape %u far %u\n", skin_pack_why[SPK_NO_SOURCE], skin_pack_why[SPK_NO_PACK], skin_pack_why[SPK_NO_FILE], skin_pack_why[SPK_NO_ROOM],
+           skin_pack_why[SPK_NO_ROW], skin_pack_why[SPK_BAD], skin_pack_why[SPK_SHAPE], skin_pack_why[SPK_FAR]);
+    p4_log("static groups: %u of %u slots (peak %u), %u KB (peak %u); asked %u, queue deepest %u of %u, lost %u\n", held, SG_SLOTS,
+           sg_held_peak, sg_live_bytes >> 10, sg_live_peak >> 10, sg_asked, sg_deepest, SG_QUEUE, sg_lost);
+}
+
 /* before a movie, with the GE idle: every group and made entry goes, and is queued again for when the 3D comes back */
 static unsigned static_group_release_all(void)
 {
@@ -1479,6 +1542,29 @@ static StaticPackRef *static_pack_bind(StaticList *e, const Geometry *g, const V
    CALL two deep: RADR1/RADR2, so a template may not CALL again); the caller sets the model, the frame the camera.
    1: kept. */
 static unsigned static_pack_list_hits, static_pack_lists, static_pack_list_refused, static_pack_list_churn, static_pack_list_why[6];
+/* b860: sl_material_key with each colour's alpha only; the RGB colours hashed into *rgb (outside
+   every list, live_call). alpha (b865 p4_skin_alpha_patch, else 0): their alpha apart too */
+static unsigned sp_material_key(const Geometry *g, unsigned *rgb, unsigned *alpha)
+{
+    const Mesh *mesh = (const Mesh *)((const char *)g->mesh + sizeof(MeshHeader) + g->mesh->firstMeshOffset);
+    unsigned h = 2166136261u, c = 2166136261u, a = 2166136261u;
+    for (int m = 0; m < g->mesh->numMeshes; m++) {
+        const Material *mat = mesh[m].material;
+        Raster *r = mat->texture ? *(Raster **)mat->texture : 0;
+        unsigned w[8] = { (unsigned)mat, alpha ? 0 : mat->colour & 0xff000000u, 0, 0, (unsigned)r, r ? (unsigned)r->originalPixels : 0,
+                          r ? (unsigned)r->palette : 0, (unsigned)mesh[m].indices };
+        memcpy(&w[2], &mat->ambient, 4), memcpy(&w[3], &mat->diffuse, 4);
+        h = hash_words(h, w, sizeof w);
+        unsigned rgbw = mat->colour & 0xffffff;
+        c = hash_words(c, &rgbw, 4); /* b862: mixed as hash_words does (the top bits folded down) */
+        unsigned aw = mat->colour >> 24;
+        a = hash_words(a, &aw, 4);
+    }
+    *rgb = c;
+    if (alpha)
+        *alpha = a;
+    return h;
+}
 static int static_pack_keep(StaticList *e, const P4StaticHeader *h, const unsigned *from, const unsigned *m0, const unsigned *m1,
                             const unsigned *to, unsigned draws)
 {
@@ -1502,9 +1588,23 @@ static int static_pack_keep(StaticList *e, const P4StaticHeader *h, const unsign
         return 0;
     }
     list[n] = 0x0Bu << 24; /* RET */
-    sceKernelDcacheWritebackRange(list, bytes);
+    int uvbad;
+    SlUv *uv = sp_uv_take(list, n, &uvbad); /* b852 */
+    int live_bad;
+    SlLive *live = live_sites(list, n, &live_bad); /* b895 */
+    if (uvbad || live_bad || (uv && !sl_uv_room())) {
+        free(live), free(uv), free(list);
+        static_pack_list_refused++;
+        return 0;
+    }
+    KC_WB(list, bytes);
+    KC((kc_rec[0]++, kc_rec_bytes[0] += bytes));
     static_pack_list_drop(e);
-    e->list = list, e->words = n + 1, e->bytes = bytes, e->draws = draws, e->built = cache_frame, e->pack = h;
+    if (e->uvp)
+        sl_uv_unreg(e);
+    if (uv)
+        e->uvp = uv, sl_uv_reg[sl_uv_regn++] = e, sl_uv_lists++;
+    e->list = list, e->words = n + 1, e->bytes = bytes, e->draws = draws, e->built = cache_frame, e->pack = h, e->live = live;
     e->q_scale = h->scale;
     memcpy(e->q_centre, h->centre, sizeof e->q_centre);
     sl_bytes += bytes;
@@ -1519,13 +1619,6 @@ static void wk_keep(StaticList *e, const P4StaticHeader *h, const unsigned *from
                     unsigned light, const V3 *normals, const Geometry *g)
 {
     int a = m0 - from, n = a + (to - m1);
-    WorldKeep *old = e->wkeep;
-    unsigned retry = 0, churn = 0;
-    if (old) { /* keys that keep changing: the plain path a while (as the whole path's churn) */
-        churn = cache_frame - old->built < 8 ? old->churn + 1 : 0;
-        if (churn >= 3)
-            retry = cache_frame + 256, churn = 0, wk_churned++;
-    }
     wk_drop(e);
     unsigned bytes = (n + 1) * 4;
     if (!(from <= m0 && m0 <= m1 && m1 <= to && n > 0 && n <= 4096 && h->meshes <= 32) ||
@@ -1571,11 +1664,21 @@ static void wk_keep(StaticList *e, const P4StaticHeader *h, const unsigned *from
         return;
     }
     w[n] = 0x0Bu << 24; /* RET */
+    int uvbad;
+    x->uv = sp_uv_take(w, n, &uvbad); /* b852 */
+    int live_bad;
+    x->live = live_sites(w, n, &live_bad); /* b895 */
+    if (uvbad || live_bad) {
+        free(x->live), free(x->uv), free(w), free(x);
+        wk_refused++;
+        return;
+    }
     x->copy[0] = w;
     for (int i = 1; i < 3; i++) {
         if (!(x->copy[i] = memalign(16, bytes))) {
             for (int j = 0; j < i; j++)
                 free(x->copy[j]);
+            free(x->uv), free(x->live);
             free(x);
             wk_refused++;
             return;
@@ -1584,7 +1687,7 @@ static void wk_keep(StaticList *e, const P4StaticHeader *h, const unsigned *from
     }
     x->h = h, x->g = g, x->normals = normals, x->camera = current_camera, x->words = n + 1, x->bytes = bytes, x->draws = draws;
     x->state = state, x->bits = bits, x->materials = materials, x->light = light;
-    x->frame = cache_frame, x->built = cache_frame, x->churn = churn, x->retry = retry;
+    x->frame = cache_frame;
     x->k.texgen = texture_generation, x->tepoch = texture_epoch;
     sl_tex_keep(&x->k);
     e->wkeep = x;
@@ -1604,13 +1707,18 @@ static int static_pack_try_inner(StaticList *e, const Geometry *g, const Matrix 
     if (g->locked) { static_pack_drop(e); sp_why = 1; return 0; }
     if (!p4_static_pack || g->locked || g->numMorphTargets != 1 || g->numVertices < 1 || g->numVertices > 65535 ||
         !g->mesh->numMeshes || g->mesh->numMeshes > 32 || (g->flags & GEOMETRY_NATIVE) || p4_alpha_x2) { sp_why = 2; return 0; }
+    /* b849 p4_uv_list: a UV-transformed geometry is drawn from its packet (draw_mesh_vertices composes the transform
+       with the packet's UV decode). b852: its recorded pack list or world keep copies hold marker words for the UV
+       scale/offset (sp_uv_take), written each frame (sl_uv_frame, wk_uv). Rotating transforms: RenderWare's body. */
+    int uvg = !cutin_fits && matfx_geometry_uv(g);
+    if (uvg && (!p4_uv_list || !matfx_geometry_uv_flat(g))) { sp_why = 17; return 0; }
     static_pack_load_index();
     StaticPackRef *r = static_pack_bind(e, g, normals);
     cull_atomic_field = r && r->group >= 0 && r->group < SG_SLOTS && sg[r->group].field; /* b818 rwsky.c cull_class */
     if (!r || (!r->h && !r->want)) { sp_why = !r ? 3 : 4; return 0; } /* 4: no packet (a refused row, or a miss) */
     int world = r->h && r->h->magic == P4ST_WORLD; /* made here: never a world packet */
-    if (world && (p4_exp_no_world || (p4_world_inside_list == 1 && sl_inside(e, model, g->morphTarget->sphere)))) {
-        /* b760: as without the packet (static lists, guard), for an A/B in one boot; b771: per call when inside */
+    if (world && p4_exp_no_world) {
+        /* b760: as without the packet (static lists, guard), for an A/B in one boot (b771-b776 p4_world_inside_list: removed) */
         wk_drop(e);
         static_pack_list_drop(e);
         sp_why = 4;
@@ -1624,7 +1732,7 @@ static int static_pack_try_inner(StaticList *e, const Geometry *g, const Matrix 
     for (unsigned i = 0; i < g->mesh->numMeshes; i++) {
         int no = (!m[i].indices && !slim) || m[i].numIndices < 3 || m[i].numIndices > 65535 || !m[i].material ? 7 :
                  !world && m[i].material->colour >> 24 != 255 ? 8 : !normals && modulate && m[i].material->colour != 0xffffffff ? 9 :
-                 matfx_env_entry(m[i].material) || matfx_uv_matrix(m[i].material) ? 10 : (!world || !normals) && translucent_material(m[i].material, modulate) ? 11 : 0;
+                 matfx_env_entry(m[i].material) || (matfx_uv_matrix(m[i].material) && !uvg) ? 10 : /* b850: UV ones drawn live (uvg) */ (!world || !normals) && translucent_material(m[i].material, modulate) ? 11 : 0;
         if (no) { sp_why = no; return 0; }
     }
     if (!r->h) { /* drawable from a packet: make it, if this frame's budget allows */
@@ -1650,21 +1758,9 @@ static int static_pack_try_inner(StaticList *e, const Geometry *g, const Matrix 
             static_pack_touch(r);
             static_world_out++;
             sp_why = 60; /* b555: culled by the packet's box */
+            if (wd_watch) /* b854: the direct path tests the box itself next frames (WD_PACK), not RenderWare's body */
+                wd_note(e, (const unsigned *)h, 0, model, normals, 2);
             return 1;
-        }
-        /* b775 p4_world_inside_list 2: the packet's box crosses the screen or the guard band, but every SL_PART-triangle
-           sphere of the atomic is inside the guard band (sl_inside, the test world direct repeats on a camera change):
-           the packet is drawn whole from its own templates (one recorded CALL world direct learns), not per run and not
-           from a second, body-recorded copy of the vertices as mode 1 does (b772 r3on: +350 KB of static lists a
-           field, 1613 arena refusals on the all-field pack). */
-        if (p4_world_inside_list == 2 && (verdict == P4ST_EDGE || verdict == P4ST_CLIP)) {
-            if (!e->parts && e->nparts >= 0) {
-                sl_parts(e, g);
-                if (!e->parts)
-                    e->nparts = -1; /* more than SL_PARTS runs: not again until the entry is dropped */
-            }
-            if (e->parts && sl_inside(e, model, g->morphTarget->sphere))
-                verdict = P4ST_INSIDE, static_world_upgraded++;
         }
         begin_frame();
         wp_mark(WP_CLASSIFY);
@@ -1679,10 +1775,10 @@ static int static_pack_try_inner(StaticList *e, const Geometry *g, const Matrix 
             }
             if (!hit || p4_world_still_check) {
                 const char *v0 = (const char *)(vertex_pool + vertex_used);
-                if (still && !hit)
-                    ws_wide(e, h, &wsk);
+                LA_OPEN(la, LU_RUNS, e->atomic, g, model, normals != 0);
+                LA(LC_RUNS, still ? LW_K_VIEW : LW_NEW);
                 int ok = static_world_lists(h, p, projection, near, lists);
-                sw_sx = sw_sy = 1.001f;
+                LA_CLOSE(la);
                 if (!ok) { sp_why = 14; return 0; }
                 const char *v1 = (const char *)(vertex_pool + vertex_used);
                 if (hit)
@@ -1691,6 +1787,8 @@ static int static_pack_try_inner(StaticList *e, const Geometry *g, const Matrix 
                     ws_note(e, h, &wsk, lists, v0, v1);
             }
             still_hit = hit && !p4_world_still_check;
+            if (still_hit)
+                LA_COUNT(LC_RUNS, LW_HIT);
         }
         wp_mark(WP_RUNS);
     } else {
@@ -1743,36 +1841,38 @@ static int static_pack_try_inner(StaticList *e, const Geometry *g, const Matrix 
         sl_drop(e);
         e->offline = r;
     }
-    unsigned state = 0, bits = 0, materials = 0, lkey = 0;
+    unsigned state = 0, bits = 0, materials = 0, lkey = 0, lhash = 0;
+    int wait = 0; /* b900 sl_still */
+    int live = live_on(normals); /* b895 */
+    SceneLight now = {0};
+    if (normals)
+        now = scene_lights(), lhash = hash_words(2166136261u, &now, sizeof now);
     if (whole) {
-        state = sl_state_key(), bits = sl_bits(), materials = sl_material_key(g);
-        if (normals) {
-            SceneLight l = scene_lights();
-            lkey = hash_words(2166136261u, &l, sizeof l);
-        }
+        state = sl_state_key(), bits = sl_bits(), materials = sl_materials(g, live);
+        if (!live && normals) /* b895: else outside the list */
+            lkey = lhash;
         int why = !e->list || e->pack != h ? -1 : e->g != g || e->normals != normals ? 0 : e->camera != current_camera ? 1 :
                   e->state != state || e->bits != bits ? 2 : e->materials != materials ? 3 : e->light != lkey ? 4 :
                   !sl_tex_same(e, texture_generation) ? 5 : 6;
+        if (why == 2 || why == 3)
+            KC(kc_diff(0, &e->kc, g, bits, 0));
         sp_why = 40 + (why < 0 ? 7 : why); /* b554: 46 list hit, 40-45 the key that changed, 47 no list */
         if (why >= 0 && why < 6) {
             static_pack_list_why[why]++;
-            if (cache_frame - e->built < 8 && ++e->churn >= 3) { /* inputs that keep changing: the plain path a while */
-                static_pack_list_drop(e);
-                e->churn = 0, e->retry = cache_frame + 256;
-                static_pack_list_churn++;
-            }
+            wait = !sl_still(e, sl_inputs(e, g, normals, 0, state, bits, materials, lkey));
+            static_pack_list_churn += wait;
         }
+        LA(LC_PACK, why < 0 ? ((int)(e->retry - cache_frame) > 0 ? LW_P_CHURN : LW_NEW) : wait && e->vstill ? LW_P_CHURN : why == 0 ? LW_K_ARRAYS : why == 1 ? LW_K_CAMERA :
+                    why == 2 ? (e->state != state ? LW_K_STATE : LW_K_BITS) : why == 3 ? LW_K_MATERIAL : why == 4 ? LW_K_LIGHT : why == 5 ? LW_K_TEX : LW_HIT);
         if (why == 6) {
+            e->vstill = 0;
             if (wd_watch)
                 wd_note(e, e->list, e->draws, model, normals, 0);
             begin_frame();
             gu_mesh_begin();
             set_camera();
             sl_model(e, model);
-            unsigned *l = gu_list->current;
-            l[0] = 0x10u << 24 | ((unsigned)e->list >> 8 & 0xf0000); /* BASE */
-            l[1] = 0x0Au << 24 | ((unsigned)e->list & 0xffffff);      /* CALL */
-            gu_list->current = l + 2;
+            live_call(e->list, e->live, &now, lhash);
             sl_forget();
             replay.valid = 0;
             mesh_draw_calls += e->draws;
@@ -1782,6 +1882,7 @@ static int static_pack_try_inner(StaticList *e, const Geometry *g, const Matrix 
             e->stamp = cache_frame;
             static_pack_touch(r);
             static_pack_hits++, static_pack_list_hits++;
+            LI(li_list(normals != 0, g->mesh->numMeshes));
             if (h->bits == 8) static_pack_s8++; else static_pack_s16++;
             return 1;
         }
@@ -1789,16 +1890,27 @@ static int static_pack_try_inner(StaticList *e, const Geometry *g, const Matrix 
     unsigned wk_state = 0, wk_bits = 0, wk_materials = 0, wk_light = 0;
     int wk_rec = 0;
     if (world && !whole && p4_world_keep) {
-        wk_state = sl_state_key(), wk_bits = sl_bits(), wk_materials = sl_material_key(g);
-        if (normals) {
-            SceneLight l = scene_lights();
-            wk_light = hash_words(2166136261u, &l, sizeof l);
-        }
+        wk_state = sl_state_key(), wk_bits = sl_bits(), wk_materials = sl_materials(g, live);
+        wk_light = live ? 0 : lhash;
         WorldKeep *x = e->wkeep;
         int same = x && x->h == h && x->g == g && x->normals == normals && x->camera == current_camera && x->state == wk_state &&
                    x->bits == wk_bits && x->materials == wk_materials && x->light == wk_light && sl_tex_same(&x->k, texture_generation);
         if (same && x->frame == cache_frame)
             wk_second++; /* drawn twice in a frame: the copy for this frame is taken */
+        if (same)
+            e->vstill = 0;
+        else if (x) { /* b900; other keys now: the fast replays (static_pack_fast_ok, static_pack_batch_ok) do not look at the materials */
+            wait = !sl_still(e, sl_inputs(&x->k, g, normals, 0, wk_state, wk_bits, wk_materials, wk_light));
+            wk_waits += wait, x->farm = 0, x->barm = 0;
+        }
+        if (same)
+            LA(LC_KEEP, x->frame == cache_frame ? LW_TWICE : LW_HIT);
+        else
+            LA(LC_KEEP, !x ? LW_NEW : wait && e->vstill ? LW_P_CHURN : x->camera != current_camera ? LW_K_CAMERA :
+                        x->h != h || x->g != g || x->normals != normals ? LW_K_ARRAYS : x->state != wk_state ? LW_K_STATE : x->bits != wk_bits ? LW_K_BITS :
+                        x->materials != wk_materials ? LW_K_MATERIAL : x->light != wk_light ? LW_K_LIGHT : LW_K_TEX);
+        if (same && x->frame == cache_frame)
+            ;
         else if (same) { /* replay: model, then the copy with this frame's run lists */
             x->frame = cache_frame;
             begin_frame();
@@ -1814,11 +1926,9 @@ static int static_pack_try_inner(StaticList *e, const Geometry *g, const Matrix 
                 c[x->at[q]] = 0x10u << 24 | (t >> 8 & 0xf0000);
                 c[x->at[q] + 1] = 0x0Au << 24 | (t & 0xffffff);
             }
+            wk_uv(x, c); /* b852 */
             sceKernelDcacheWritebackRange(c, x->words * 4);
-            unsigned *l = gu_list->current;
-            l[0] = 0x10u << 24 | ((unsigned)c >> 8 & 0xf0000);
-            l[1] = 0x0Au << 24 | ((unsigned)c & 0xffffff);
-            gu_list->current = l + 2;
+            live_call(c, x->live, &now, lhash);
             sl_forget();
             replay.valid = 0;
             mesh_draw_calls += x->draws;
@@ -1831,37 +1941,50 @@ static int static_pack_try_inner(StaticList *e, const Geometry *g, const Matrix 
             if (h->bits == 8) static_pack_s8++; else static_pack_s16++;
             wk_hits++;
             sp_why = 63; /* b556: replayed */
+            LI(li_list(normals != 0, g->mesh->numMeshes));
             if (sp_fast_key && still_hit && e->wstill) { /* b811: arm static_pack_fast */
                 x->fws = e->wstill, x->fcam = sp_fast_key, x->fepoch = ws_epoch, x->fdelta = static_world_delta;
                 x->fopts = ws_opts(), x->farm = 1;
             } else
                 x->farm = 0;
+            x->barm = sp_fast_key != 0, x->bcam = sp_fast_key;
             if (wd_watch)
                 wd_note(e, (const unsigned *)h, x->draws, model, normals, 2);
             wp_mark(WP_MESHES);
             return 1;
         } else
-            wk_rec = (!x || (int)(x->retry - cache_frame) <= 0) && list_room_id(LK_WORLD, e->atomic, g, 0);
+            wk_rec = !wait && list_room_id(LK_WORLD, e->atomic, g, 0);
     }
     unsigned *from = 0, late = late_queued, calls = mesh_draw_calls;
-    if (whole && (int)(e->retry - cache_frame) <= 0 && list_room_id(LK_WORLD, e->atomic, g, 0)) { /* record from a forgotten state, as sl_draw; the camera stays outside */
+    int uv_on_saved = sl_uv_on; /* b852 */
+    if (whole && !wait && (int)(e->retry - cache_frame) <= 0 && list_room_id(LK_WORLD, e->atomic, g, 0)) { /* record from a forgotten state, as sl_draw; the camera and the fog stay outside */
+        begin_frame();
+        gu_mesh_begin();
         set_camera();
+        if (live)
+            live_dirs(&now, lhash);
         sl_forget();
         replay.valid = 0;
         from = gu_list->current;
         sl_recording = 1, sl_ntex = 0;
+        sl_uv_on = uvg, sl_uv_n = 0; /* b852: UV marker words in the record */
         gu_object_stack_depth++; /* no stall-address update inside the words */
         sp_why = 50; /* b554: recorded now */
     } else if (wk_rec) { /* b556: a crossing packet's words, recorded as the whole path does */
         wk_ret_init();
+        begin_frame();
+        gu_mesh_begin();
         set_camera();
+        if (live)
+            live_dirs(&now, lhash);
         sl_forget();
         replay.valid = 0;
         from = gu_list->current;
         sl_recording = 1, sl_ntex = 0;
+        sl_uv_on = uvg, sl_uv_n = 0; /* b852: UV marker words in the record */
         gu_object_stack_depth++;
     } else if (whole)
-        sp_why = (int)(e->retry - cache_frame) > 0 ? 51 : 52; /* 51: churn wait, 52: no list room */
+        sp_why = wait || (int)(e->retry - cache_frame) > 0 ? 51 : 52; /* 51: churn wait, 52: no list room */
     mesh_model_begin = 0;
     SceneLight light = mesh_state(model, normals != 0);
     unsigned *m0 = mesh_model_begin;
@@ -1870,6 +1993,7 @@ static int static_pack_try_inner(StaticList *e, const Geometry *g, const Matrix 
     sl_model(&decode, model);
     unsigned *m1 = gu_list->current;
     bind_texscale(h->uv);
+    draw_uv_decode = h->uv; /* b849 */
     wp_mark(WP_STATE);
     draw_prelit = g->preLit, draw_count = g->numVertices, draw_alpha_known = 1, draw_prelit_min = r->alpha[0];
     draw_fixed_alpha = r->alpha;
@@ -1898,11 +2022,14 @@ static int static_pack_try_inner(StaticList *e, const Geometry *g, const Matrix 
     draw_fixed_alpha = 0;
     draw_site = DS_OTHER;
     wp_mark(WP_MESHES);
+    draw_uv_decode = 0;
     bind_texscale(0);
     if (from && wk_rec) {
         gu_object_stack_depth--;
         sl_recording = 0;
         wk_keep(e, h, from, m0 ? m0 : m1, m1, gu_list->current, lists, mesh_draw_calls - calls, wk_state, wk_bits, wk_materials, wk_light, normals, g);
+        sl_inline(); /* b891 */
+        LA_RES(e->wkeep ? LR_RECORDED : LR_KEEP);
         from = 0;
         if (draws_since_stall >= (unsigned)p4_draw_batch && !gu_object_stack_depth)
             stall_flush();
@@ -1917,14 +2044,18 @@ static int static_pack_try_inner(StaticList *e, const Geometry *g, const Matrix 
             static_pack_keep(e, h, from, m0 ? m0 : m1, m1, gu_list->current, mesh_draw_calls - calls);
         else
             static_pack_list_refused++, sp_why = 53; /* b554: recorded, refused (a late draw inside) */
+        sl_inline(); /* b891 */
         if (e->pack == h) {
+            LA_RES(LR_RECORDED);
             e->g = g, e->normals = normals, e->camera = current_camera, e->state = state, e->bits = bits;
             e->materials = materials, e->light = lkey, e->texgen = texture_generation;
+            KC(kc_take(&e->kc, g, bits, 0));
             sl_tex_keep(e);
         }
         if (draws_since_stall >= (unsigned)p4_draw_batch && !gu_object_stack_depth)
             stall_flush();
     }
+    sl_uv_on = uv_on_saved;
     replay.valid = 0;
     e->stamp = cache_frame;
     static_pack_touch(r);
@@ -1932,7 +2063,7 @@ static int static_pack_try_inner(StaticList *e, const Geometry *g, const Matrix 
     if (h->bits == 8) static_pack_s8++; else static_pack_s16++;
     if (world)
         sp_why = whole ? 62 : 61; /* b555: drawn from the packet (61: crossing) */
-    if (wd_watch && world && !whole) /* b538: world_direct.h keeps this atomic as WD_PACK (list: the header) */
+    if (wd_watch && world && (!whole || !(e->list && e->pack == h))) /* b538: world_direct.h keeps this atomic as WD_PACK (list: the header); b854: also a whole one left without a pack list (no list room, refused) */
         wd_note(e, (const unsigned *)h, mesh_draw_calls - calls, model, normals, 2);
     wp_mark(WP_TAIL);
     return 1;
@@ -1988,7 +2119,7 @@ static int static_pack_fast_ok(StaticList *e, const Geometry *g, const V3 *norma
               x->h != h || x->g != g ? 5 : x->normals != normals ? 6 : x->camera != current_camera ? 7 : x->frame == cache_frame ? 8 :
               x->fdelta != delta ? 9 : x->fopts != ws_opts() ? 10 : !p4_world_keep || p4_world_still <= 0 || p4_world_still_check ? 11 :
               rtt_target ? 12 : sg_head != sg_tail ? 13 : sg_retry_n ? 14 : g->locked ? 15 :
-              !p4_static_pack || p4_exp_no_world || p4_world_inside_list ? 16 : x->state != state ? 17 : /* b812: the recorded state words */
+              !p4_static_pack || p4_exp_no_world ? 16 : x->state != state ? 17 : /* b812: the recorded state words */
               x->bits != slbits ? 18 : !wk_tex_same(x) ? 19 : 0;
     if (why) {
         SY(sy_fast[why]++);
@@ -1999,8 +2130,64 @@ static int static_pack_fast_ok(StaticList *e, const Geometry *g, const V3 *norma
     return 1;
 }
 
-/* the copy said yes to by static_pack_fast_ok, replayed (in the same frame, no body drawn since) */
-static void static_pack_fast_emit(StaticList *e, const Matrix *model)
+/* b843 p4_world_batch: 1 the kept words may be drawn this frame with run lists made by static_pack_batch_lists. As
+   static_pack_fast_ok without the still copy; the light key is world direct's. Pending group work: the full path. */
+static int static_pack_batch_ok(StaticList *e, const Geometry *g, const V3 *normals, unsigned camkey, unsigned state, unsigned slbits)
+{
+    const StaticPackRef *r = e->offline;
+    WorldKeep *x = e->wkeep;
+    if (!p4_world_batch || !x || !x->barm || x->bcam == camkey || !r || !r->h || !in_frame || !p4_arena_active())
+        return 0;
+    if (x->h != r->h || x->g != g || x->normals != normals || x->camera != current_camera || x->frame == cache_frame || x->state != state ||
+        x->bits != slbits || g->locked || !p4_world_keep || p4_static_pack != 1 || p4_exp_no_world || p4_alpha_x2 || p4_world_still_check ||
+        rtt_target || sg_head != sg_tail || sg_retry_n || sg_plan_n || disk_jobs_busy() || !wk_tex_same(x))
+        return 0;
+    x->bcam = camkey;
+    return 1;
+}
+
+/* this frame's run lists of a packet static_pack_batch_ok took, patched into its copy. 1: ready for
+   static_pack_fast_emit, 0: wholly outside, -1: no room (the caller draws the body) */
+static int static_pack_batch_lists(StaticList *e, const Matrix *model)
+{
+    StaticPackRef *r = e->offline;
+    WorldKeep *x = e->wkeep;
+    const P4StaticHeader *h = r->h;
+    const unsigned *lists[32];
+    float near = *(const float *)((const char *)current_camera + CAMERA_NEAR);
+    Mat4 projection;
+    guard_matrix_cached(projection, model);
+    int verdict = p4_static_screen(h->lo, h->hi, projection, near, GUARD, 0, p4_static_near);
+    if (verdict == P4ST_OUT) {
+        e->stamp = cache_frame;
+        static_pack_touch(r);
+        static_world_out++;
+        return 0;
+    }
+    if (verdict == P4ST_INSIDE)
+        x->barm = 0; /* right this way too; the next frame's full path takes the recorded whole list */
+    static_world_delta = r->group < SG_SLOTS && sg[r->group].vlive ? sg[r->group].vram - (unsigned)sg[r->group].block : 0;
+    if (!static_world_lists(h, (const void *)((const char *)h + h->mesh_offset), projection, near, lists)) {
+        x->barm = 0;
+        return -1;
+    }
+    unsigned *c = x->copy[cache_frame % 3];
+    for (int q = 0; q < x->patches; q++) {
+        unsigned t = (unsigned)(lists[x->mesh[q]] ? lists[x->mesh[q]] : wk_ret[x->mesh[q]]);
+        c[x->at[q]] = 0x10u << 24 | (t >> 8 & 0xf0000);
+        c[x->at[q] + 1] = 0x0Au << 24 | (t & 0xffffff);
+    }
+    wk_uv(x, c); /* b852 */
+    sceKernelDcacheWritebackRange(c, x->words * 4);
+    x->frame = cache_frame;
+    x->farm = 0; /* the still copy is not this view's */
+    wk_batch++;
+    return 1;
+}
+
+/* the copy said yes to by static_pack_fast_ok, replayed (in the same frame, no body drawn since); b843 patched: its run
+   lists are already in (static_pack_batch_lists) */
+static void static_pack_fast_emit(StaticList *e, const Matrix *model, int patched, const SceneLight *light, unsigned lkey)
 {
     gs_exercise_tick();
     StaticPackRef *r = e->offline;
@@ -2016,19 +2203,18 @@ static void static_pack_fast_emit(StaticList *e, const Matrix *model)
     sl_model(&decode, model);
     unsigned *c = x->copy[cache_frame % 3];
     int dirty = 0;
-    for (int q = 0; q < x->patches; q++) {
+    for (int q = 0; !patched && q < x->patches; q++) {
         int i = x->mesh[q];
         unsigned t = (unsigned)(ws->list[i] ? ws->list[i] : wk_ret[i]);
         unsigned w0 = 0x10u << 24 | (t >> 8 & 0xf0000), w1 = 0x0Au << 24 | (t & 0xffffff);
         if (c[x->at[q]] != w0 || c[x->at[q] + 1] != w1)
             c[x->at[q]] = w0, c[x->at[q] + 1] = w1, dirty = 1;
     }
+    if (x->uv && !patched)
+        wk_uv(x, c), dirty = 1; /* b852 */
     if (dirty)
         sceKernelDcacheWritebackRange(c, x->words * 4);
-    unsigned *l = gu_list->current;
-    l[0] = 0x10u << 24 | ((unsigned)c >> 8 & 0xf0000);
-    l[1] = 0x0Au << 24 | ((unsigned)c & 0xffffff);
-    gu_list->current = l + 2;
+    live_call(c, x->live, light, lkey);
     sl_forget();
     replay.valid = 0;
     mesh_draw_calls += x->draws;
@@ -2039,7 +2225,9 @@ static void static_pack_fast_emit(StaticList *e, const Matrix *model)
     static_pack_touch(r);
     static_pack_hits++;
     if (h->bits == 8) static_pack_s8++; else static_pack_s16++;
-    wk_hits++, wk_fast++;
+    wk_hits++, wk_fast += !patched;
+    LI_DRAW((const Geometry *)x->g, x->normals != 0); /* b892 */
+    LI(li_list(x->normals != 0, ((const Geometry *)x->g)->mesh->numMeshes));
     sp_why = 64; /* b811: replayed by static_pack_fast */
     if (p4_rw_slim && r->g && !r->slim_tried)
         gs_try((Geometry *)r->g, r, 0); /* b817: geometry the fast replay met first */
@@ -2050,16 +2238,23 @@ static void static_pack_report(void)
     vram_pool_report();
     gs_report(); /* b816 */
     if (p4_world_still || ws_hits || ws_stores)
-        p4_log("world still %d per 256 frames: hits %u misses %u stores %u refused %u gated %u checks %u diffs %u; held %u entries %u bytes, peak %u, accounting %u; tol %d hits %u\n",
-               p4_world_still, ws_hits, ws_misses, ws_stores, ws_refused, ws_gated, ws_checks, ws_diffs, ws_entries, ws_held_bytes, ws_peak, ws_acct_bad, p4_world_still_tol, ws_tol_hits);
+        p4_log("world still %d per 256 frames: hits %u misses %u stores %u refused %u gated %u checks %u diffs %u; held %u entries %u bytes, peak %u, accounting %u\n",
+               p4_world_still, ws_hits, ws_misses, ws_stores, ws_refused, ws_gated, ws_checks, ws_diffs, ws_entries, ws_held_bytes, ws_peak, ws_acct_bad);
     ws_hits = ws_misses = ws_stores = ws_refused = ws_gated = ws_checks = ws_diffs = ws_diff_logged = 0;
-    ws_tol_hits = 0;
     if (p4_static_pack || static_pack_hits || static_pack_bad)
         p4_log("static pack %d hits %u (list %u) s8 %u s16 %u misses %u bad %u checks %u diffs %u per 256; lists %u refused %u churn %u drops %u/%u/%u why g/cam/st/mat/l/tex %u/%u/%u/%u/%u/%u\n",
             p4_static_pack, static_pack_hits, static_pack_list_hits, static_pack_s8, static_pack_s16, static_pack_misses, static_pack_bad,
             static_pack_checks, static_pack_diffs, static_pack_lists, static_pack_list_refused, static_pack_list_churn, static_pack_list_drops[0], static_pack_list_drops[1], static_pack_list_drops[2],
             static_pack_list_why[0], static_pack_list_why[1], static_pack_list_why[2], static_pack_list_why[3], static_pack_list_why[4],
             static_pack_list_why[5]);
+    if (static_pack_list_churn) /* b859: the why counters, cut off the line above */
+        p4_log("pack list keys g/cam/st/mat/l/tex %u/%u/%u/%u/%u/%u\n",
+               static_pack_list_why[0], static_pack_list_why[1], static_pack_list_why[2], static_pack_list_why[3], static_pack_list_why[4],
+               static_pack_list_why[5]);
+    if (lt_checks)
+        p4_log("list check %u lists, %u differ\n", lt_checks, lt_diffs);
+    lt_checks = lt_diffs = 0;
+    kc_report();
     static_pack_list_hits = static_pack_lists = static_pack_list_refused = static_pack_list_churn = 0;
     memset(static_pack_list_why, 0, sizeof static_pack_list_why);
     memset(static_pack_list_drops, 0, sizeof static_pack_list_drops);
@@ -2088,15 +2283,14 @@ static void static_pack_report(void)
     memset(sp15, 0, sizeof sp15);
     static_local_report();
     if (p4_static_pack && (static_world_out || static_world_calls || static_world_words))
-        p4_log("static world per 256 frames: culled %u whole calls %u runs %u ranges %u merged %u CPU clip runs %u cut tris %u list words %u inplace %d bad %u; inside list %d upgraded %u\n",
-               static_world_out, static_world_calls, static_world_runs, static_world_ranges, static_world_merged, static_world_clips, static_world_cut_tris,
-               static_world_words, p4_world_inplace, static_world_inplace_bad, p4_world_inside_list, static_world_upgraded);
-    static_world_upgraded = 0;
-    static_world_out = static_world_calls = static_world_clips = static_world_words = static_world_inplace_bad = 0;
+        p4_log("static world per 256 frames: culled %u whole calls %u runs %u ranges %u merged %u CPU clip runs %u (short edges spared %u) cut tris %u list words %u inplace %d bad %u\n",
+               static_world_out, static_world_calls, static_world_runs, static_world_ranges, static_world_merged, static_world_clips, sw_short, static_world_cut_tris,
+               static_world_words, p4_world_inplace, static_world_inplace_bad);
+    static_world_out = static_world_calls = static_world_clips = static_world_words = static_world_inplace_bad = sw_short = 0;
     if (p4_world_keep)
-        p4_log("world keep per 256 frames: replays %u recorded %u refused %u second draws %u churned %u; fast %d %u missed %u\n", wk_hits,
-               wk_records, wk_refused, wk_second, wk_churned, p4_world_fast, wk_fast, wk_fast_miss);
-    wk_hits = wk_records = wk_refused = wk_second = wk_churned = wk_fast = wk_fast_miss = 0;
+        p4_log("world keep per 256 frames: replays %u recorded %u refused %u second draws %u waits %u; fast %d %u missed %u; batch %d %u body %u\n", wk_hits,
+               wk_records, wk_refused, wk_second, wk_waits, p4_world_fast, wk_fast, wk_fast_miss, p4_world_batch, wk_batch, wk_batch_body);
+    wk_hits = wk_records = wk_refused = wk_second = wk_waits = wk_fast = wk_fast_miss = wk_batch = wk_batch_body = 0;
 #ifdef P4_HW_PROFILE
     if (p4_still_why) {
         unsigned *f = sy_fast;

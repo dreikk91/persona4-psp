@@ -11,7 +11,11 @@ typedef struct { Row right, up, at, pos; } Matrix; /* 64 bytes, rows like RwMatr
 } while (0)
 
 /* out = a * b. RenderWare keeps two words of flags: the result has lost identity and may have lost orthonormality. */
+#ifdef P4_HW_PROFILE
 extern int p4_frame_census;
+#else
+#define p4_frame_census 0
+#endif
 void p4_fc_matrix_note(const void *out, const void *a, const void *b, unsigned ra); /* hanim.h, b358 census */
 unsigned char *RwMatrixMultiply(unsigned char *out_, unsigned char *a_, unsigned char *b_)
 {
@@ -154,7 +158,12 @@ int func_0044e3b8(int x, int y) { return wrap(unwrap(x) / unwrap(y)); }    /* di
 #include "particle_psp.h"
 #include "particle_animated.h"
 #include "effect_math.h"
-int p4_particle_vfpu = 1, p4_particle_vfpu_check = 0;
+int p4_particle_vfpu = 1;
+#ifdef P4_HW_PROFILE
+int p4_particle_vfpu_check = 0;
+#else
+#define p4_particle_vfpu_check 0
+#endif
 int p4_particle_psp = 1;
 int p4_particle_animated = 1;
 int p4_effect_math = 1;
@@ -354,7 +363,9 @@ void p4_particle_selftest(void)
                 !(fabsf(acc.f[j]-p4vu.acc.f[j])<=1e-4f*(1+fabsf(p4vu.acc.f[j])))) bad++;
     }
     int on=p4_particle_vfpu, check=p4_particle_vfpu_check;
+#ifdef P4_HW_PROFILE
     p4_particle_vfpu_check=0;
+#endif
     unsigned us[2];
     for (int mode=0;mode<2;mode++) {
         p4_particle_vfpu=mode;
@@ -363,7 +374,12 @@ void p4_particle_selftest(void)
         us[mode]=sceKernelGetSystemTimeLow()-start;
     }
     p4vu=saved;
-    p4_particle_vfpu=bad ? 0 : on; p4_particle_vfpu_check=check;
+    p4_particle_vfpu=bad ? 0 : on;
+#ifdef P4_HW_PROFILE
+    p4_particle_vfpu_check=check;
+#else
+    (void)check;
+#endif
     particle_native=particle_reference=particle_checks=particle_diffs=0;
     p4_log("particle VFPU selftest: 512 vectors bad %u; 8192 transforms reference %u us native %u us; enabled %d\n",bad,us[0],us[1],p4_particle_vfpu);
 }

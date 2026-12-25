@@ -63,8 +63,16 @@ static int translucent_defer(int prim,int vtype,int count,const void *indices,co
     e->count=count;e->vertices=copy;late_bytes+=bytes;++late_queued;
     return 1;
 }
+static int translucent_pending(void) /* b845: would translucent_flush do anything */
+{
+#ifdef TP_PENDING
+    if(TP_PENDING)return 1;
+#endif
+    return late_count!=0;
+}
 static void translucent_flush(void)
 {
+    if(uiq_n)uiq_flush(); /* b845: quads queued before whatever waits here */
 #ifdef TP_BOUNDARY
     { int timed=late_flushing?0:ge_time_begin();
     TP_BOUNDARY(); /* rwsky.c: a pending instance batch (far_lod.h) is drawn first */

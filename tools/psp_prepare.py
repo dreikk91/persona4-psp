@@ -67,7 +67,7 @@ import sys
 import threading
 import traceback
 
-from psp_disc import CONTAINERS, CVM_BASE, PART, SECTOR, path_hash, root, walk
+from psp_disc import CONTAINERS, CVM_BASE, PART, SECTOR, SKIP_CVM_EXTENSIONS, path_hash, plan_repack, root, walk
 
 BUNDLE = Path(sys.executable).parent if getattr(sys, 'frozen', False) else Path(__file__).resolve().parent.parent
 
@@ -142,35 +142,104 @@ def inspect_disc(iso, recipe=None):
 def extract_containers(iso, containers, destination, state, state_path):
     rows, files = {}, {}
     with iso.open('rb') as src:
+        iso_size = src.seek(0, 2)
         for number, (name, offset, size) in enumerate(containers):
-            for part, relative in enumerate(range(0, size, PART)):
-                filename = f'{name}.{part}'
-                target = destination / filename
-                count = min(PART, size - relative)
-                previous = state.get('files', {}).get(filename)
-                if previous and target.is_file() and target.stat().st_size == count and sha256(target) == previous:
-                    print(f'{filename}: verified, keeping existing file', flush=True)
-                    files[filename] = previous
-                    continue
-                print(f'Extracting {filename} ({count / (1 << 20):.0f} MiB)', flush=True)
-                temporary = target.with_name(filename + '.tmp')
-                h = hashlib.sha256()
-                src.seek(offset + relative)
-                with temporary.open('wb') as dst:
-                    left = count
-                    while left:
-                        chunk = read_range(src, src.tell(), min(left, 4 << 20))
-                        dst.write(chunk); h.update(chunk); left -= len(chunk)
-                os.replace(temporary, target)
-                files[filename] = h.hexdigest()
-                state.setdefault('files', {})[filename] = files[filename]
-                save_json(state_path, state)
+            if offset + size > iso_size:
+                raise ValueError('The ISO is truncated or unreadable.')
             base = offset + CVM_BASE
-            for path, lba, length in walk(src, base, *root(src, base)):
-                key = path_hash(path)
-                if key in rows and rows[key][0] != path:
-                    raise ValueError('Game file path hash collision: ' + path)
-                rows.setdefault(key, (path, number + (lba + CVM_BASE // SECTOR) * 8, length))
+            entries = list(walk(src, base, *root(src, base)))
+            if any(path.upper().endswith(SKIP_CVM_EXTENSIONS) for path, _, _ in entries):
+                kept, total_bytes = plan_repack(entries, base, SKIP_CVM_EXTENSIONS)
+                part_specs = [(part, min(PART, total_bytes - rel)) for part, rel in enumerate(range(0, total_bytes, PART))]
+                all_verified = bool(part_specs)
+                for part, count in part_specs:
+                    filename = f'{name}.{part}'
+                    target = destination / filename
+                    previous = state.get('files', {}).get(filename)
+                    if not (previous and target.is_file() and target.stat().st_size == count and sha256(target) == previous):
+                        all_verified = False
+                        break
+                if all_verified:
+                    for part, _ in part_specs:
+                        filename = f'{name}.{part}'
+                        print(f'{filename}: verified, keeping existing file', flush=True)
+                        files[filename] = state['files'][filename]
+                else:
+                    part, part_pos, part_count = 0, 0, 0
+                    dst = tmp = target = filename = h = None
+
+                    def write_bytes(buf):
+                        nonlocal part, part_pos, part_count, dst, tmp, target, filename, h
+                        view = memoryview(buf)
+                        while view:
+                            if dst is None:
+                                filename = f'{name}.{part}'
+                                target = destination / filename
+                                part_count = min(PART, total_bytes - part * PART)
+                                print(f'Extracting {filename} ({part_count / (1 << 20):.0f} MiB)', flush=True)
+                                tmp = target.with_name(filename + '.tmp')
+                                dst = tmp.open('wb')
+                                h = hashlib.sha256()
+                                part_pos = 0
+                            take = min(len(view), part_count - part_pos)
+                            chunk = view[:take]
+                            dst.write(chunk); h.update(chunk); part_pos += take
+                            view = view[take:]
+                            if part_pos == part_count:
+                                dst.close(); dst = None
+                                os.replace(tmp, target)
+                                files[filename] = h.hexdigest()
+                                state.setdefault('files', {})[filename] = files[filename]
+                                save_json(state_path, state)
+                                part += 1
+
+                    try:
+                        for _, src_off, length, _ in kept:
+                            left = length
+                            pos = src_off
+                            while left:
+                                chunk = read_range(src, pos, min(left, 4 << 20))
+                                write_bytes(chunk)
+                                pos += len(chunk); left -= len(chunk)
+                            pad = (-length) % SECTOR
+                            if pad:
+                                write_bytes(bytes(pad))
+                    finally:
+                        if dst is not None:
+                            dst.close()
+                for path, _, length, sec in kept:
+                    key = path_hash(path)
+                    if key in rows and rows[key][0] != path:
+                        raise ValueError('Game file path hash collision: ' + path)
+                    rows.setdefault(key, (path, number + sec * 8, length))
+            else:
+                for part, relative in enumerate(range(0, size, PART)):
+                    filename = f'{name}.{part}'
+                    target = destination / filename
+                    count = min(PART, size - relative)
+                    previous = state.get('files', {}).get(filename)
+                    if previous and target.is_file() and target.stat().st_size == count and sha256(target) == previous:
+                        print(f'{filename}: verified, keeping existing file', flush=True)
+                        files[filename] = previous
+                        continue
+                    print(f'Extracting {filename} ({count / (1 << 20):.0f} MiB)', flush=True)
+                    temporary = target.with_name(filename + '.tmp')
+                    h = hashlib.sha256()
+                    src.seek(offset + relative)
+                    with temporary.open('wb') as dst:
+                        left = count
+                        while left:
+                            chunk = read_range(src, src.tell(), min(left, 4 << 20))
+                            dst.write(chunk); h.update(chunk); left -= len(chunk)
+                    os.replace(temporary, target)
+                    files[filename] = h.hexdigest()
+                    state.setdefault('files', {})[filename] = files[filename]
+                    save_json(state_path, state)
+                for path, lba, length in entries:
+                    key = path_hash(path)
+                    if key in rows and rows[key][0] != path:
+                        raise ValueError('Game file path hash collision: ' + path)
+                    rows.setdefault(key, (path, number + (lba + CVM_BASE // SECTOR) * 8, length))
     index = b''.join(struct.pack('<3I', key, where, size) for key, (_, where, size) in sorted(rows.items()))
     (destination / 'p4files.idx').write_bytes(index)
     files['p4files.idx'] = hashlib.sha256(index).hexdigest()

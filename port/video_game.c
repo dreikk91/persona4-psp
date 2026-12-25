@@ -14,8 +14,11 @@ extern int iGpffffbaf8;
 extern volatile unsigned p4_pad_press, p4_pad_reads;
 static void movie_frame(unsigned frame) { iGpffffbaf8 = frame; }
 unsigned p4_route_buttons(void);
+extern volatile unsigned video_shown;
+static unsigned movie_stop_at; /* b840 p4_video_test_stem: START after this many shown frames */
 static unsigned movie_buttons(void)
 {
+    if (movie_stop_at && video_shown >= movie_stop_at) return 0x8;
     unsigned route = p4_route_buttons();
     if (!p4_pad_reads) return route;
     p4_pad_reads--;
@@ -79,6 +82,15 @@ static int watched(const char *name, int (*fn)(SceSize, void *), volatile int *d
     return 1;
 }
 
+int p4_video_task_stem(int index, const char *stem);
+/* b840 test (poked p4_me_movie_test, me_bones.h): a game movie between two frames, stopped after frames shown */
+int p4_video_test_stem(const char *stem, unsigned frames)
+{
+    movie_stop_at = frames;
+    int r = p4_video_task_stem(-1, stem);
+    movie_stop_at = 0;
+    return r;
+}
 int mwPlayerUpdate(unsigned char *owner)
 {
     unsigned char *work = *(unsigned char **)(owner + 0x38);
@@ -97,10 +109,13 @@ int mwPlayerUpdate(unsigned char *owner)
     if (sceIoGetstat(converted, &stat) < 0) {
         p4_log("video missing %s; continuing\n", converted); return -1;
     }
+    return p4_video_task_stem(index, stem);
+}
+/* the movie task proper (b840: split from mwPlayerUpdate so a test can start a movie by name) */
+int p4_video_task_stem(int index, const char *stem)
+{
     p4_log("video task begin index %d %s\n", index, stem);
     if (p4_video_renderer_begin() < 0) { p4_log("video GE did not drain\n"); return -1; }
-    void p4_lists_park(void), p4_lists_unpark(void);
-    p4_lists_park(); /* b499: the frame lists give the volatile block to the decoder */
     void *display = NULL; int stride = 0, format = 0;
     sceDisplayGetFrameBuf(&display, &stride, &format, PSP_DISPLAY_SETBUF_IMMEDIATE);
     p4_video_on_frame = movie_frame;
@@ -148,7 +163,6 @@ int mwPlayerUpdate(unsigned char *owner)
     p4_video_on_frame = NULL; p4_video_buttons = NULL;
     if (display && stride > 0)
         sceDisplaySetFrameBuf(display, stride, format, PSP_DISPLAY_SETBUF_IMMEDIATE);
-    p4_lists_unpark();
     p4_video_renderer_end();
     p4_log("video task end %s result %d; returning to game\n", stem, result);
     return -1;

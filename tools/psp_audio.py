@@ -95,6 +95,15 @@ def audit_signatures(rows, iso):
     return rows
 
 
+# Leftover Persona 3 FES soundtrack tracks in BGM.CVM that Persona 4 never plays (issue #70).
+# Tracks 61, 63, 92, 93, 108, 109, 110 are kept (used during the Tatsumi Port Island school trip).
+UNUSED_BGM = frozenset(
+    {f'{i:02d}.ADX' for i in (
+        37, 38, *range(50, 57), 60, 62, *range(70, 92), *range(94, 108), *range(111, 116)
+    )} | {'THEME.ADX'}
+)
+
+
 def catalogue(iso):
     """Absolute byte ranges; AFS indices and ACX indices preserve game numbering."""
     rows = []
@@ -107,6 +116,8 @@ def catalogue(iso):
             for path, lba, size in walk(f, base, *root(f, base)):
                 offset = base + lba * SECTOR
                 if path.endswith(('.ADX', '.AHX')):
+                    if container == 'BGM' and path.upper() in UNUSED_BGM:
+                        continue
                     key = container + '/' + path if container in ('BGM', 'ENV') else path
                     rows.append(dict(path=key, offset=offset, size=size))
                 elif path.endswith(('.AFS', '.ACX')):

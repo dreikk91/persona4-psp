@@ -48,6 +48,33 @@ def pgo_order(binpath, obj):
 
 
 
+def sample_order(binpath, layout, renderer, objects):
+    """b845 P4_LAYOUT=FILE ("weight function" lines, tools/pc_sample.py order): linker script lines that put the sampled
+    renderer functions and the game objects holding sampled functions first, hottest per KB first, so the code a frame
+    runs lies together (16 KB i-cache, 2 ways, 128 sets). Game objects move whole: they have one .text each."""
+    weight = {f: float(w) for w, f in (line.split() for line in Path(layout).read_text().splitlines() if line.strip())}
+    items = []
+    size = {}
+    for line in run(binpath / "psp-objdump.exe", "-h", renderer).splitlines():
+        f = line.split()
+        if len(f) > 3 and f[0].isdigit() and f[1].startswith(".text."):
+            size[f[1][6:]] = int(f[2], 16)
+    items += [(weight[n] / max(64, s), s, f"*{renderer.name}(.text.{n})") for n, s in size.items() if n in weight]
+    for i in range(0, len(objects), 100):
+        name, total = None, {}
+        for line in run(binpath / "psp-nm.exe", "-A", "-S", "--defined-only", *objects[i:i + 100]).splitlines():
+            head, _, rest = line.rpartition(".o:")
+            f = rest.split()
+            if len(f) == 4 and f[2] in "tTwW":
+                t = total.setdefault(Path(head + ".o").name, [0, 0])
+                t[0] += int(f[1], 16)
+                t[1] += weight.get(f[3], 0) if f[3] not in size else 0
+        items += [(w / max(64, s), s, f"*{n}(.text)") for n, (s, w) in total.items() if w]
+    items.sort(reverse=True)
+    print(f"layout: {len(items)} sampled functions and objects, {sum(i[1] for i in items) >> 10} KB, put first", flush=True)
+    return "".join(f"    {i[2]}\n" for i in items)
+
+
 def check_static_pack(path):
     """b771: refuse a p4static.bin the runtime would reject (b764-b769 ship folders carried a v2 pack, so the PSP ran
     with no pack and nobody noticed). The version must match P4ST_VERSION in port/static_pack.h."""
@@ -63,8 +90,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, default=ROOT / "build" / "psplink_diag")
     parser.add_argument("--release", action="store_true", help="Build an XMB release without hardware profiling")
+    parser.add_argument("--light", action="store_true", help="b868: the release code with frame / field pass counters (port/light_prof.h), for PSPLink")
     parser.add_argument("--asset-packs", type=Path, help="Directory containing p4strips.bin, p4clut.bin, p4static.bin and optional p4sprite.bin")
     args = parser.parse_args()
+    args.release |= args.light
     if args.asset_packs and not all((args.asset_packs / name).is_file() for name in ("p4strips.bin", "p4clut.bin", "p4static.bin")):
         parser.error("--asset-packs requires p4strips.bin, p4clut.bin and p4static.bin")
     sdkroot = Path(os.environ["PSPDEV"])
@@ -89,6 +118,8 @@ def main():
              f"-I{sdk / 'include'}", f"-I{ROOT / 'port'}"]
     if not args.release:
         flags.append("-DP4_HW_PROFILE=1")
+    if args.light:
+        flags.append("-DP4_LIGHT_PROF=1")
     # b606 P4_PGO: the renderer (rwsky.c) laid out from an execution profile. gen: counters (poke p4_pgo_dump on the PSP
     # writes ms0 rwsky.gcda); use: compile with tools/pgo/rwsky.gcda (or P4_PGO_FILE). Unset: as before. Growing
     # transformations stay off: the instruction cache is 16 KB and the frame's misses are its size.
@@ -112,6 +143,11 @@ def main():
                      "-fno-ipa-cp-clone", "-fno-split-loops", "-fno-unswitch-loops", "-fno-tree-vectorize", "-fno-tree-loop-distribute-patterns"]
     elif pgo:
         raise SystemExit("P4_PGO is gen or use")
+    layout = os.environ.get("P4_LAYOUT", "")  # b845: see sample_order
+    if layout and pgo:
+        raise SystemExit("P4_LAYOUT and P4_PGO are two ways to order the renderer: choose one")
+    if layout:
+        pgo_flags = ["-DP4_PGO_USE=1", "-ffunction-sections"]  # the define: P4_HOT names no section
     source_hashes = {}
     for name in PORT:
         source_path = ROOT / "port" / f"{name}.c"
@@ -145,10 +181,25 @@ def main():
         script = "    *(.text .stub .text.* .gnu.linkonce.t.*)"
         assert link_script.count(script) == 1
         link_script = link_script.replace(script, pgo_order(binpath, out / "rwsky.o") + script)
+    if layout:
+        from psp_reloc_pairs import orphans
+        total, bad, _ = orphans(out / "rwsky.o")
+        if bad:
+            raise SystemExit(f"{bad} of {total} HI16 relocations lost their LO16 (psp_reloc_pairs.py)")
+        script = "    *(.text .stub .text.* .gnu.linkonce.t.*)"
+        assert link_script.count(script) == 1
+        link_script = link_script.replace(script, sample_order(binpath, layout, out / "rwsky.o", [stage / path.name for path in original_objects]) + script)
     (stage / "linkfile.prx").write_text(link_script)
     symbols = correct_retail_data_symbols((stage / "symbols.ld").read_text())  # Rush/Stop anchor (persona4-portable 1d0ceec)
     symbols = re.sub(r"= (0x[0-9a-f]+);", lambda m: f"= {int(m[1], 16) - LOAD_BASE:#x};", symbols)
     (stage / "symbols.ld").write_text(symbols)
+    # b883 skin_pack.h overrides RpGeometryStreamRead and calls the retail body. A reasm.o from before it calls its own body
+    # under the name p4r_: the calls go to the port's, the body keeps the name (psp_link.py does it for a new reasm.o).
+    reasm = run(binpath / "psp-nm.exe", stage / "reasm.o")
+    if not re.search(r" U func_003c30b0$", reasm, re.M):
+        at = re.search(r"^(\w+) T p4r_003c30b0$", reasm, re.M)[1]
+        run(binpath / "psp-objcopy.exe", "--redefine-sym", "p4r_003c30b0=func_003c30b0", "--weaken-symbol=func_003c30b0", stage / "reasm.o")
+        run(binpath / "psp-objcopy.exe", "--add-symbol", f"p4r_003c30b0=.text:0x{at},global,function", stage / "reasm.o")
     objects = [stage / path.name for path in original_objects]
     for path in objects:
         if not path.is_file():
@@ -160,7 +211,12 @@ def main():
     wraps = ["sdkSpriteRequestLoad", "sceGuGetMemory", "sceGuDrawArray", "sceGeListUpdateStallAddr", "func_00397c40",
              "malloc", "calloc", "realloc", "memalign", "free",  # b166 memory census (main.c), as psp_link
              "func_003e22c0", "func_003e1ff0",  # b587 RenderWare resource arena (rwsky.c)
-             "sceKernelSleepThread", "sceKernelSleepThreadCB"]  # b416 ee.c: every sleep in the watchdog's ring
+             "sceKernelSleepThread", "sceKernelSleepThreadCB",  # b416 ee.c: every sleep in the watchdog's ring
+             "sdkClumpCreateBuckets"]  # b880 a model is ready (skin_fetch.h)
+    if args.light:
+        wraps += ["sceIoRead",  # b878 every read (frame_log.h)
+                  "H_Cdvd_AcquireDirectory", "mdlCreateModelObjectFromResource", "mdlAdvanceAuxLoad", "func_003c2630",
+                  "func_003c00e0", "btlUnitReleaseModel", "mdlDestroyModelObject"]  # b879 a model's life (skin_trace.h)
     if not args.release:
         wraps += ["mdlQueueModelForDraw", "mdlComputeIndexedAttachMatrix", "qsort",
                   "mdlEffectFlushWithTable", "mdlEffectAdvanceAndFlushWithTable",
@@ -196,7 +252,7 @@ def main():
     assert image + LOAD_BASE == PSP_IMAGE, f"data image moved: {image:#x}"
     run(binpath / "psp-prxgen.exe", elf, out / "p4.prx")
     data, strings = build(elf=elf, load_base=LOAD_BASE)
-    data_name = "p4data.bin" if args.release else "p4data.hwdbg.bin"
+    data_name = "p4data.bin" if args.release and not args.light else "p4data.hwdbg.bin"
     (out / data_name).write_bytes(data)
     (out / "p4str.bin").write_bytes(struct.pack(f"<{len(strings)}I", *strings))
     assert (out / "p4str.bin").read_bytes() == (base / "p4str.bin").read_bytes()

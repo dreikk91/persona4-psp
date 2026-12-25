@@ -62,6 +62,7 @@ class AddressCasts(unittest.TestCase):
         rel = 'src/promoted/code1_004b.c'
         source = (root / 'ext/Persona4-Decompilation' / rel).read_text(encoding='utf-8')
         converted = shim(source, rel)
+        self.assertIn('if (p4_skipping()) return 0;', converted)
         self.assertIn('p4_display_front(1);', converted)
         self.assertIn('p4_display_front(0);', converted)
 
@@ -71,7 +72,8 @@ class AddressCasts(unittest.TestCase):
         rel = 'src/Graphics/Model/mdlEffect_inferred_004acb50.c'
         source = (root / 'ext/Persona4-Decompilation' / rel).read_text(encoding='utf-8')
         converted = shim(source, rel)
-        self.assertIn('width = near_height * (4.0f / 3.0f);', converted)
+        self.assertIn('temp = ((near_height * (4.0f / 3.0f)) / 640.0f) * scale;', converted)
+        self.assertIn('frame.scale.x = (width / 640.0f) * scale;', converted)
 
     def test_named_stack_colour_output(self):
         asm = r'''void f(void) { __asm__ volatile("qmfc2.ni $2, $vf10\n" "ppach $2, $0, $2\n" "ppacb $2, $0, $2\n" "sw $2, 0x64($sp)\n" : : : "$2", "memory");'''
@@ -98,6 +100,25 @@ class AddressCasts(unittest.TestCase):
         self.assertIn("p4_display_front(1);", text)
         self.assertIn("RpSkyGetDisplayBufferRaster(), NULL);", text)
         self.assertIn("p4_display_front(0);", text)
+
+    def test_help_popup_text_is_centered(self):
+        from pathlib import Path
+        rel = "src/itfMsgProcedure_Window.c"
+        path = Path(__file__).resolve().parents[1] / "ext/Persona4-Decompilation" / rel
+        text = shim(path.read_text(encoding="utf-8"), rel)
+        self.assertNotIn("frFontMoveListToFloat(textList, 57.0f, 169.0f);", text)
+        self.assertIn("frFontMoveListToFloat(textList, p4_x, 169.0f);", text)
+        self.assertIn("320.0f - (p4_max - p4_min) * 0.5f", text)
+
+    def test_calendar_hud_unsquished_right_anchored(self):
+        from pathlib import Path
+        rel = "src/datCalendar_inferred_001228c0.c"
+        path = Path(__file__).resolve().parents[1] / "ext/Persona4-Decompilation" / rel
+        text = shim(path.read_text(encoding="utf-8"), rel)
+        self.assertIn("signedScaleX = 0xFF6;", text)
+        self.assertNotIn("signedScaleX = 0xBF6;", text)
+        self.assertIn("p4_ui_aspect_right(1);", text)
+        self.assertIn("p4_ui_aspect_right(0);", text)
 
     def test_non_address_values(self):
         for source in ("mask = 0x00887310;", "(void *)0x10000000", "(void *)0x08873100"):

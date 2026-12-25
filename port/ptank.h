@@ -106,6 +106,8 @@ static int ptank_submit(Vertex3D *vertices, int count, int pooled)
     if (!count) return 0;
     sceKernelDcacheWritebackRange(vertices, count * sizeof *vertices);
     sceGuDrawArray(GU_TRIANGLES, GU_TEXTURE_32BITF | GU_COLOR_8888 | GU_VERTEX_32BITF | GU_TRANSFORM_3D, count, 0, vertices);
+    if (feedback_captured && !rtt_target && pixel_mask != 0x00ffffff)
+        feedback_dirty = 2;
     if (pooled) vertex_used += count;
     return 1;
 }

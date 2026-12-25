@@ -136,11 +136,27 @@ def parse_geometry(d, o, size):
             elif ek == 0x116:  # skin
                 bones, used, maxw = d[eo], d[eo + 1], d[eo + 2]
                 q = eo + 4 + used
-                g['skin'] = dict(bones=bones, maxw=maxw, indices=d[q:q + nv * 4], weights=d[q + nv * 4:q + nv * 20])
+                g['skin'] = dict(bones=bones, maxw=maxw, indices=d[q:q + nv * 4], weights=d[q + nv * 4:q + nv * 20],
+                                 matrices=d[q + nv * 20:q + nv * 20 + bones * 64], remap=None)  # skinToBone
+                q += nv * 20 + bones * 64
+                if q + 12 <= eo + es and struct.unpack_from('<I', d, q + 4)[0]:  # split for a bone limit: each bone's slot
+                    g['skin']['remap'] = d[q + 12:q + 12 + bones]
     return g if g['meshes'] is not None else None
 
 
 # ---- triangles, as skin_geometry sees them --------------------------------------------------------------------------
+
+def weights_in_memory(skin, nv):
+    """the weights as the game holds them: when a skin is attached to its geometry (retail 003B85E0) RenderWare puts
+    (bone + 1) * 4 into the low 10 bits of each weight, for the PS2's vector unit (a split skin: its slot);
+    the first weight always, the others when they are not zero. Equal to the PSP's arrays by CRC (b882)"""
+    remap = skin.get('remap')
+    index = bytes(remap[i] if i < len(remap) else 0 for i in skin['indices']) if remap else skin['indices']
+    word = list(struct.unpack('<%dI' % (nv * 4), skin['weights']))
+    for i, w in enumerate(word):
+        word[i] = 0 if i & 3 and not w & 0x7fffffff else w & ~0x3ff | (index[i] + 1) << 2
+    return struct.pack('<%dI' % (nv * 4), *word)
+
 
 def mesh_triangles(indices, strip):
     """the mesh's triangles: strips unrolled (odd ones wound the other way), degenerate ones left out"""

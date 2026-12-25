@@ -1,5 +1,74 @@
 # Changelog
 
+## b958 pre-release (2026-12-25)
+
+Issue fixes reported against b829 and b830, and faster battles, fields and title screen. Host validation:
+[docs/build_validation_b958.md](docs/build_validation_b958.md).
+
+**The packs changed: prepare them again.** To update an older installation use **Build EBOOT only** with **Also prepare
+strips and other resource packs** on. `p4static.bin` grows from about 105 to 145 MB.
+
+### Issues
+
+- Battle: shadows are translucent as on the PS2 and lose the static ball beside each character (#51); the short fade between
+  attacks of one character no longer flashes white (#62); the All-Out Attack screen and the cut-ins fill 16:9 without cropping
+  or stretched faces (#52, #67); Enemy/Player Advantage is no longer stretched (#79); the Shadow Mitsuo arena is lit
+  instead of black (#77); the portrait in the All-Out Attack prompt no longer flickers.
+- TV World: the CRT effect is back (#71), and reads the previous frame as the PS2 does; the area lighten and blur effect is back
+  (#76); the heat shimmer of the Steamy Bathhouse, many layers on one screen, costs less (#80).
+- Fields: the main character's shadow no longer disappears outdoors (#73); baked shadows no longer flicker against the ground (#68).
+- Interface: the date, weather and time of day have their proportions and line up (#72); the Help pop-up's text is centred
+  (#75); the 6th floor's name in dungeons (#63).
+- Social Links: points given by a message were lost, so the Devil and Temperance links stopped advancing (#83). Not checked with a save
+  from the report yet.
+- Title screen: 12 -> 20 FPS on the PSP (#82). Still below 30.
+- The confirm button follows the PSP's system setting, X or O (#20).
+- **Prepare P4**: a full installation is about 1.9 GB smaller. Two unused movies (#69), 53 unused Persona 3 FES tracks (#70) and
+  the second copy of the converted audio and video inside the game archives are left out (`DATA` 2862 -> 1151 MB). After an
+  update of an older installation the files `ENV.0`, `BGM.0` and `ZZZZZ.BIN*` can be deleted; `DATA.*` shrinks only with a
+  full preparation in a new output folder.
+- Still open: missing sound effects on the title logo (#74), the Shiroku Store's delayed entering animation (#78),
+  weather effects (#10). Teddie's missing portrait and late spell textures from #63 were not looked into separately.
+
+### Speed and details
+
+PSP at 333 MHz: RUSH in the tank battle 17 -> about 23 FPS (b884 -> b898, light builds). Newest first:
+
+- Title screen: 12 -> 20 FPS on the PSP. The light through the windows is masked only where its picture has something to show
+  (`p4_mask_tiles`), with 32 levels instead of 256 (`p4_mask_title_low`).
+- HUD sprites and letters that follow each other are drawn together (`p4_ui_defer 2`, now on). PSP: 0.5 ms less a drawn tick in
+  RUSH in the tank battle, 1.0 ms in its command menu, 0.35 ms standing in Heaven.
+- Preparing the packs is faster and gives the same files byte for byte (6 cores): 2D images 5:48 -> about 10 s (the palette match
+  in C, `p4meshopt.dll`), the static pack 119 -> 59 s with the new order of triangles (all cores). Fixed before
+  release: in the players' package the static pack step missed a module (since b883) and hung at its end (b898).
+- The static pack's runs carry the box of what they show and their longest edge, so the PSP looks at far fewer vertices beside
+  the screen, and triangles are grouped by place where the order cannot be seen. PSP: tank battle in RUSH -1.5 ms a drawn tick,
+  Heaven -0.7. **Prepare the packs again**; the old pack still works without the gain.
+- Fog, scene light and material colour are sent with the draw, not held by the prepared lists of scenery, props and characters, so skill
+  flashes, dimming and fog fades no longer refuse or copy them. PPSSPP, tank battle
+  in RUSH: draws waiting out a pause 1780-2210 -> 160-520 a window, arena scenery 1750-3300 -> 0. PSP: -3.5 ms a drawn tick there.
+- Fixed: eyes and mouths of characters that are an animated texture offset stood still while the character was drawn from its
+  prepared list. Characters with a reflection (glasses, some Shadows) are drawn from a prepared list too.
+- One rule for when a prepared list is made again: its inputs have been the same for 3 frames (`p4_list_still`). Before, a short
+  flash or fade could switch an object's list off for 256 frames. PPSSPP: draws waiting without a list, first ~17 s of the tank
+  battle 3,749 -> 689.
+- Characters keep their prepared lists through fades (`p4_skin_alpha_patch`) and through texture changes elsewhere
+  (`p4_skin_tex`), and are drawn without RenderWare's walk (`p4_skin_direct`). PPSSPP, tank battle in RUSH: character lists
+  recorded again 74-108 -> 0-1 a window. PSP: -1.0 ms a drawn tick there, Heaven the same.
+
+- Fixed: list keys missed changes in the top bits of a word (a material's alpha, a float's sign): a fading character
+  could replay the previous step's alpha. `hash_words` now mixes them down.
+
+- In battles, the characters keep their prepared lists through skill flashes and material colour changes. PPSSPP counts, Mitsuo
+  battle: character re-records 435 -> 164. `p4_list_check` (light and profiling builds) compares kept lists with fresh ones.
+- `p4_uv_list` (on): scenery with animated texture coordinates (Heaven's ground, the TV World patterns) is drawn from
+  prepared lists and world packets instead of RenderWare's per-frame path; only the UV scale/offset words change each
+  frame. Heaven running about 4.5 ms less CPU a frame, tank battle about 1.2 ms (PSP, 333 MHz).
+- The static pack (`p4static.bin`) holds every field in world form, not only the battle arenas: running in Heaven costs
+  about 2.3 ms less CPU a frame (PSP, 333 MHz). The file grows from about 105 to 144 MB. **The packs changed: prepare them
+  again, an EBOOT-only update keeps the old pack.** `--battle-world-only` builds the old set.
+- `p4_world_batch` (on): scenery crossing the guard band is classified together, then drawn; Heaven -0.6..-0.8 ms CPU.
+
 ## b830 pre-release (2026-12-15)
 
 Issue fixes reported against b829. Host validation: [docs/build_validation_b830.md](docs/build_validation_b830.md).

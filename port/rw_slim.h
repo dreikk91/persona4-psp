@@ -391,8 +391,13 @@ int func_003c2a80(void *geometry)
         gs_forget(s);
         gs_gone++, gs_all_gone++;
     }
+    if ((short)g->refCount - 1 <= 0)
+        spk_forget(g); /* b883 */
     if (g == gs_ex_locked && (short)g->refCount - 1 <= 0)
         gs_ex_locked = 0;
+#ifdef P4_LIGHT_PROF
+    lc_geometry_gone(g, (short)g->refCount); /* b879 */
+#endif
     int result = p4r_003c2a80(geometry);
     free(rest);
     return result;

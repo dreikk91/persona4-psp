@@ -88,6 +88,20 @@ class WindowPointers(unittest.TestCase):
             self.assertNotIn(address, proven)
             self.assertNotIn(address, rebased)
 
+    def test_floor_name_table_is_never_rebased(self):
+        from pathlib import Path
+        image, _, _ = load()
+        proven, candidates = collect(image, {0x00463620}, [])
+        # D_005F4090: 27-byte dungeon floor strings; " 6F\0" (0x00463620) in Yukiko's Castle 6F & Marukyu Striptease 6F.
+        for address in (0x5F41C8, 0x5F457C):
+            self.assertEqual(word(image, address), 0x00463620)
+            self.assertNotIn(address, proven)
+            self.assertNotIn(address, candidates)
+        rebased = {int(line.split('\t')[0], 16)
+                   for line in (Path(__file__).resolve().parent.parent / 'build/rebase_table.tsv').read_text().splitlines()}
+        for address in range(0x5F4090, 0x5F51E0, 4):
+            self.assertNotIn(address, rebased)
+
 
 if __name__ == "__main__":
     unittest.main()

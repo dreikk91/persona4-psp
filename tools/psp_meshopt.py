@@ -15,22 +15,27 @@ def build_library():
     output.parent.mkdir(exist_ok=True)
     files = [source / (n + '.cpp') for n in
              ('allocator', 'indexgenerator', 'vcacheoptimizer', 'vfetchoptimizer', 'stripifier', 'simplifier')]
-    # The audio encoder rides in the same DLL: a separate tiny unsigned .exe trips antivirus heuristics.
-    files.append(ROOT / 'tools/audio_vag_encoder.c')
+    # Our own helpers ride in the same DLL: a separate tiny unsigned .exe trips antivirus heuristics.
+    files += [ROOT / 'tools' / name for name in ('audio_vag_encoder.c', 'sprite_match.c', 'order_pairs.c')]
     compiler = shutil.which('g++')
     if not compiler:
         raise RuntimeError('Packaging needs a host g++ compiler; the frozen utility includes the compiled helper.')
     if not output.exists() or any(p.stat().st_mtime > output.stat().st_mtime for p in [*files, source / 'meshoptimizer.h']):
         subprocess.run([compiler, '-x', 'c++', '-std=c++11', '-O2', '-shared', '-static',
-                        '-DMESHOPTIMIZER_API=__declspec(dllexport)', *map(str, files), '-o', str(output)], check=True)
+                        '-DMESHOPTIMIZER_API=__declspec(dllexport)', *(str(p.relative_to(ROOT)) for p in files), '-o', str(output)],
+                       cwd=ROOT, check=True)  # relative: asserts put the source path into the DLL
     return output
+
+
+def load(library=None):
+    bundled = Path(sys.executable).parent / 'helpers/p4meshopt.dll'
+    path = library or os.environ.get('P4_MESHOPT') or (bundled if bundled.is_file() else build_library())
+    return C.CDLL(str(Path(path).resolve()))
 
 
 class Meshopt:
     def __init__(self, library=None):
-        bundled = Path(sys.executable).parent / 'helpers/p4meshopt.dll'
-        path = library or os.environ.get('P4_MESHOPT') or (bundled if bundled.is_file() else build_library())
-        self.lib = C.CDLL(str(Path(path).resolve()))
+        self.lib = load(library)
         u, f, b, z = C.POINTER(C.c_uint), C.POINTER(C.c_float), C.POINTER(C.c_ubyte), C.c_size_t
         self.lib.meshopt_optimizeVertexCacheStrip.argtypes = [u, u, z, z]
         self.lib.meshopt_stripifyBound.argtypes = [z]

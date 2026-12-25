@@ -12,7 +12,8 @@ python tools/psp_audio.py --all --vgmstream <vgmstream-cli.exe> --pack build/aud
 ```
 
 Inputs come from the user's own USA ISO. Do not distribute generated assets.
-The catalogue has 17,375 streams: 17,363 ADX and 12 AHX entries, including AFS
+The catalogue has 17,322 streams: 17,310 ADX and 12 AHX entries (53 leftover
+unused Persona 3 FES tracks in `BGM.CVM` are skipped; issue #70), including AFS
 and ACX members with their original ordinal numbers. AHX decoding uses the
 upstream vgmstream CLI; the tested Windows x64 tool was release r2168 from
 https://github.com/vgmstream/vgmstream/releases/tag/r2168.

@@ -102,7 +102,11 @@ static int fx_set_reg(void *atomic, int which, unsigned value)
 
 /* p4_fx_trace N: log the next N effect geometries not seen before, one line each on first draw (a skill cast makes
    new ones). Poke it again to re-arm. */
+#ifdef P4_HW_PROFILE
 int p4_fx_trace = 48;
+#else
+#define p4_fx_trace 0
+#endif
 static const void *fx_seen[64];
 static unsigned fx_seen_at;
 static int fx_trace_new(const void *g)
@@ -113,7 +117,9 @@ static int fx_trace_new(const void *g)
         if (fx_seen[i] == g)
             return 0;
     fx_seen[fx_seen_at++ & 63] = g;
+#ifdef P4_HW_PROFILE
     p4_fx_trace--;
+#endif
     return 1;
 }
 

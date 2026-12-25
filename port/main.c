@@ -17,11 +17,11 @@ PSP_HEAP_SIZE_KB(-1); /* the heap is claimed before main */
    at every movie (MPEG library in the low hole, SAS and AVCODEC loaded), PPSSPP's lowest 4128 KB; no utility dialogs */
 PSP_HEAP_THRESHOLD_SIZE_KB(2048);
 
-#define BUILD 830
+#define BUILD 958
 #define P4_IMAGE_SIZE 0x40B000 /* retail 0x52da00..0x938a00: data and bss */
 #include "paths.h"
 #define GAME_DIR "ms0:/PSP/GAME/P4/" /* only until p4_paths_init: the log before it */
-#ifdef P4_HW_PROFILE
+#if defined P4_HW_PROFILE || defined P4_LIGHT_PROF /* never the installed release's files */
 #define DATA_FILE "p4data.hwdbg.bin"
 #define LOG_FILE "p4_hwdbg.log"
 #else
@@ -44,7 +44,7 @@ int p4_quiet; /* the game owns the screen once the GE is up */
    sceIoOpen on hardware, so the game's threads only copy lines into a ring and a writer thread commits it every
    100 ms. Before the writer starts (boot) and with p4_log_sync set, lines are committed at once as before.
    A crash loses at most the last 100 ms; the ring (p4_log_ring) can still be read with savemem. */
-#define LOG_RING (64 * 1024)
+#define LOG_RING (60 * 1024) /* b866: 64 -> 60 KB, room for the benchmark histograms (profiling .bss is full) */
 void p4_log(const char *fmt, ...);
 char p4_log_ring[LOG_RING];
 static volatile unsigned log_head, log_tail, log_dropped;
@@ -70,7 +70,7 @@ static void log_commit(const char *a, int n, const char *b, int m)
         if (m) sceIoWrite(fd, b, m);
         sceIoClose(fd);
     }
-#ifdef P4_HW_PROFILE
+#if defined P4_HW_PROFILE || defined P4_LIGHT_PROF
     if (n) sceIoWrite(1, a, n);
     if (m) sceIoWrite(1, b, m);
 #endif
@@ -134,7 +134,11 @@ void p4_log_flush(void)
    wrapper, the port's from its own functions. Blocks libc allocates internally are not seen. */
 #include <malloc.h>
 #include <unistd.h>
+#ifdef P4_HW_PROFILE
 int p4_memstat = 0; /* b372-b376 census builds had it on; 1 for a census build: it must be on from boot, the table takes 768 KB of heap */
+#else
+#define p4_memstat 0
+#endif
 void *__real_malloc(size_t); void *__real_calloc(size_t, size_t); void *__real_realloc(void *, size_t);
 void *__real_memalign(size_t, size_t); void __real_free(void *);
 enum { MS_SLOTS = 1 << 16, MS_SITES = 1024 };
@@ -160,9 +164,12 @@ static void ms_add(void *p, unsigned size, unsigned ra)
     if (!ms_table) { /* not under the interrupt lock: malloc may wait */
         MsSite *sites = __real_calloc(MS_SITES, sizeof *sites);
         MsBlock *table = sites ? __real_calloc(MS_SLOTS, sizeof *table) : 0;
-        if (!table)
-            __real_free(sites), p4_memstat = 0;
-        else
+        if (!table) {
+            __real_free(sites);
+#ifdef P4_HW_PROFILE
+            p4_memstat = 0;
+#endif
+        } else
             ms_site = sites, ms_table = table;
     }
     int intr = pspSdkDisableInterrupts();
@@ -773,18 +780,14 @@ static int exit_callback(int a, int b, void *c)
     return 0;
 }
 
-/* b499: sleep needs the volatile block the frame lists hold (rwsky.c p4_lists_volatile) */
-extern volatile int p4_power_switch, p4_power_resumed, p4_edram_lost;
+extern volatile int p4_edram_lost;
 /* Incremented on every PSP resume so long-lived ms0: file descriptors (files.c, audio.c,
    static_pack_runtime.h) close and reopen instead of failing permanently after sleep (#31). */
 volatile unsigned p4_io_epoch;
 static int power_callback(int unknown, int flags, void *arg)
 {
     (void)unknown; (void)arg;
-    if (flags & (PSP_POWER_CB_POWER_SWITCH | PSP_POWER_CB_SUSPENDING | PSP_POWER_CB_STANDBY))
-        p4_power_switch = 1;
     if (flags & PSP_POWER_CB_RESUME_COMPLETE) {
-        p4_power_resumed = 1;
         p4_edram_lost = 1;
         p4_io_epoch++;
     }
@@ -893,7 +896,7 @@ int main(int argc, char **argv)
         }
     }
 #endif
-#ifdef P4_HW_PROFILE
+#if defined P4_HW_PROFILE || defined P4_LIGHT_PROF /* psp_press.py and psp_scene.py choose their ELF by the "PRX image" line */
     extern char p4_image[];
     if ((unsigned)p4_image != P4_IMAGE) {
         p4_log("hwdbg wrong load base: image=%08x expected=%08x\n", (unsigned)p4_image, P4_IMAGE);

@@ -9,6 +9,73 @@ Distance-based simplification (LOD, stand-ins) is fine where the PSP screen cann
 a real PSP at 333 MHz. Never compare profiled (`profmode t`, ~10 ms CPU a frame) with unprofiled numbers. The
 b170-b176 numbers (2026-11-10) were taken at 423 MHz by mistake.
 
+**List audit (b889-b891, light, PSP, 2026-12-24): [list_audit.md](list_audit.md).** In RUSH 578 the list caches refuse
+~6,270 draws a window, 5.4 ms a frame, practically none for changed geometry: 256-frame pauses after light, fog colour and
+RGB changes, and render states no 3D list reads. Other locations: 0 to 1.0 ms. b893-b895 took the needless states, the fog,
+the light and the RGB out of those lists: **-3.5 ms a drawn tick in RUSH (PSP, median)**. The static pack's new order (b898: compact
+groups, the old order kept where it shows): **-1.5 ms in RUSH, -0.7 in Heaven** ([guard_offline.md](guard_offline.md), last section).
+RUSH 578 with both: 37.75 ms a drawn tick, about 23.3 FPS (20.0 without the first); b899 with skins in the pack 36.75, Junes 27.75 (29.9 FPS).
+What the lists hold of the light and what is copied for it: the same document, b892 (`p4_light_audit`, PPSSPP counts).
+
+**Battle in RUSH (2026-12-24, b884 light, PSP, 333 MHz, tank 578, stage 1 skin pack):** menu 29.4 FPS, RUSH 18.3 (700
+frames, longest 133 ms). CPU-bound: 33.1 -> 54.0 ms a frame, GE busy 24.9 -> 28.5 ms and never waited for. The game's
+clock does not speed up (30 ticks a second in both). Per-frame rows (`p4_lsec 1`), ms a shown frame:
+
+| | menu | RUSH | why |
+|---|---|---|---|
+| node 5, arena scenery | 3.8 | 10.7 | camera moves: world-keep replays 3840 -> 1041 a window, runs culled, clipped and emitted again |
+| node 0x109, the tank | 2.4 | 8.0 | static lists refused after churn (0 -> 5934), reflection lists refused (0 -> 2662): 1,668 reflected vertices a frame on the CPU |
+| undrawn ticks | 0.2 | 6.1 | 0.63 a frame, ~10 ms each: the frame is over 33 ms, so the game catches up |
+| node 0xa, world sectors | 4.3 | 5.5 | guard results 7680 hits -> 830 |
+| effects, damage numbers, node 0x15 | 0 | ~2.5 | |
+| node 0x1c, draw state | 7.1 | 5.1 | |
+
+Inner sections, each over its own ~9 s of RUSH: `ENVP` 2.3 ms, `WEMIT` 4.8, `GCLIP` 2.1. Node 0x109 swings between 5 and
+13 ms by the second. Candidate (not tried): a list whose key changes 3 times within 8 frames of a build is not recorded for
+256 frames (`el_record`, `sl_try`), 14 s at this rate; [reject_audit.md](reject_audit.md) (b865) found those keys to be
+short colour fades and light flashes.
+
+**MatFX in RUSH (2026-12-24, b884 light, PSP, tank 578, stage 2 skin pack, order ABCD DCBA, ~20 s an arm, rows on):**
+
+| | frame ms (two runs) | FPS | drawn tick rows | reflections (`ENVP`) | node 0x109 with it | GE busy |
+|---|---|---|---|---|---|---|
+| A defaults | 60.4 / 58.0 | 16.9 | 46.7 | 5.0 | 11.0 | 28.2 |
+| B `p4_matfx_env 0` | 48.4 / 48.6 | 20.6 | 39.7 | 0 | 4.1 | 26.0 |
+| C `p4_matfx_env_skin 0` | 57.5 / 57.5 | 17.4 | 45.4 | 4.3 | 10.0 | 27.9 |
+| D `p4_env_list 0` | 58.7 / 58.9 | 17.0 | 46.5 | 5.3 | 10.9 | 28.1 |
+
+MatFX costs 10.6 ms a frame: 7.0 in the drawn tick, 3.0 in the catch-up ticks it causes. D is about A: in RUSH the
+reflection lists hardly serve (2,400-2,700 of 2,840 vertices a frame still go through the CPU). CPU-skinned atomics: 0 in
+every arm, so C has nothing to change here. `matfx_env_pass` fills all of the geometry's vertices for each reflecting mesh:
+the tank's 14 rigid geometries (`EM08D.PAC`) have 18 such meshes, 2,734 vertices filled, 1,472 used.
+
+**MatFX lists kept through attacks (b885-b888, light, PSP, 2026-12-24, tank 578 in RUSH, order o n n o, ~20 s an arm):**
+
+| | frame ms | FPS | reflections (`ENVP`) | node 0x109 with it | reflection vertices filled by the CPU a window |
+|---|---|---|---|---|---|
+| o as b884 | 58.5 / 58.4 | 17.1 | 4.1 | 10.2 | 471,644-514,740 |
+| n b887 defaults | 50.0 / 49.3 | 20.1 | 0.2 | 4.7 | 0 (89,250 in the window after the switch) |
+| `p4_matfx_env 0` (b886, another run) | 48.9 / 49.0 | 20.4 | 0 | 4.0 | 0 |
+
+- Cause (`p4_env_why 1`): the fog colour (`render_state[15]`) was the only list input that changed on the tank's atomics,
+  29 of ~230 draws a window; vertices, normals, materials and coefficients stood still, nothing was locked, no light was
+  refused. Three changes within 8 frames refused the list for 256 frames: 2,368 of 2,909 refusals had nothing changed.
+- Pause alone (`p4_env_pause`, `p4_env_live 0`): 256 58.7 ms, 32 54.2, 8 53.8, 0 53.7. Default 32 until b900,
+  which replaced every such pause by one rule (`p4_list_still`, [list_audit.md](list_audit.md), "Pauses").
+- `p4_env_live` (on): 53.0 ms. Fog, material colour and coefficient are sent with each draw, out of the list and its key.
+- `p4_env_base_patch` (replaced by b895, removed in b899): a further -2.5 ms. The base draw's list had the scene light in its key and was refused the same
+  way (6,000-7,000 draws a window through the mesh path); its light and fog words are now patched, as `p4_light_patch`
+  does for pack lists. The atomics then also qualify for the direct replay (atomics through the callback 4,500 -> 1,400).
+  This was the rest of what MatFX cost beyond its own pass.
+- Left in RUSH: ~2,800 "churn" draws a window of atomics without MatFX, not broken down.
+
+**Latest (2026-12-21, b848-b855):** `p4_uv_list` (on): atomics with animated texture UVs (RpMatFX/RpUVAnim scale and
+offset) no longer take RenderWare's body every frame. Their world packets, pack lists and world-keep copies carry the
+GE's UV scale/offset words, rewritten each frame from the live matrix. PSP, 333 MHz, unprofiled CPU: Heaven bridge run
+40.9 -> 36.2 ms (frame 41.7 -> 37.0), Heaven standing -0.8, tank battle 578 -1.2, Junes neutral. Profiled drawn tick
+41.5 -> 37.7 ms, guard/plain meshes 5.2 -> 1.4 ms. Left on the body in Heaven: 4 GE-skinned scenery atomics (1.7 ms).
+See [uv_lists.md](uv_lists.md).
+
 **Latest (2026-12-03, b621-b628):** tank battle 34.1 ms (29 FPS; b571: 44.0), 33.9 ms with the profile-guided build;
 Heaven 30 FPS; Junes 35.6-36 ms, now GE-bound. [cpu_frame_b616.md](cpu_frame_b616.md), [pgo.md](pgo.md).
 
@@ -252,6 +319,16 @@ session folder. These are machine-specific environment variables; paths below ar
 
 - Edit sources on the share. Build with `python tools/local_build.py` with `PSPDEV` set, and add `--census` after
   any change to the FIXES in `tools/psp_census.py`. Game objects come from `build/obj`, not from `psp_hw_debug.py`.
+- `python tools/local_build.py --light` builds the release code with one counter reading per frame and per world pass
+  (`port/light_prof.h`), for PSPLink. Never compare its numbers with the full profiling build.
+- TV-world CRT effect (`port/tv_crt.h`), b873, PSP, light build: the edge zoom reads the previous finished frame, as five
+  PCSX2 GS dumps show the PS2 does, so it needs no screen copy. Margaret (E440_004) 50.0 -> 33.6 ms, entrance (floor 1)
+  43.9 -> 33.5 ms, both equal to the effect off; Heaven standing 33.6 ms either way.
+- Battle blur (`battle_blur`, `port/im2d.h`), b875, PSP, light build: the additive pass of a Persona summon and of the big
+  skills reads the previous finished frame, as nine PCSX2 GS dumps show. No screen copy (Megidolaon made 47 of them, 24 MB).
+  One cast per setting pair, order new/old/old/new: Megidolaon 18.0 against 16.8 FPS during the blur, Foolish Whisper no
+  measurable FPS change (GE -2.3 ms). Quads that sample past the screen edge, fusion and the haze keep the copy.
+- `port/frame_log.h` (profile and light builds): one record a frame of the last 1024; poke `p4_flog` 2 to print it.
 - Bump `#define BUILD` in `port/main.c` for every build that goes to the device.
 - Deploy through the PSPLink queue (`${P4_SESSION}/commands.txt`): copy the PRX and data, copy them back and compare
   sha256, `reset`, then `ldstart` in a separate step. `profmode t` survives `reset`.

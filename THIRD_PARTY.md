@@ -24,6 +24,14 @@ Retain upstream authorship and any file-level notices. Obtain applicable permiss
 
 See the fork's [LICENSE](https://github.com/MeMeNT0xMoRii/persona4-portable/blob/main/LICENSE) and this repository's MIT license text. This credit covers adapted port contributions, not the underlying game or upstream decompilation.
 
+## Izanagi
+
+The 16:9 fit of the All-Out Attack and cut-in panels (`port/cutin_fit.h`) and the idea of the per-queue 16:9 interface layout (`port/ui_layout.h`) are adapted from the renderer of [Raikaru/Izanagi](https://github.com/Raikaru/Izanagi) (`src/render/`), which is MIT-licensed:
+
+> Copyright (c) 2026 Izanagi contributors
+
+See Izanagi's [LICENSE](https://github.com/Raikaru/Izanagi/blob/main/LICENSE) and this repository's MIT license text. Izanagi's `overrides/` carry no license grant; the rule here is to use them only as a reading reference for the retail routines.
+
 ## Other tools and references
 
 | Component | Use | Upstream |

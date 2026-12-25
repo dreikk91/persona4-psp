@@ -4,7 +4,7 @@
 #include <string.h>
 #include <math.h>
 
-enum { P4ST_MAGIC = 0x54533450, P4ST_ENTRY = 0x31534750, P4ST_WORLD = 0x32534750,
+enum { P4ST_MAGIC = 0x54533450, P4ST_ENTRY = 0x31534750, P4ST_WORLD = 0x32534750, P4ST_SKIN = 0x33534750,
        P4ST_MAX_BYTES = 1 << 20, P4ST_BATCH_TRIANGLES = 64 };
 typedef struct { uint32_t key, check, offset, bytes, hash; } P4StaticIndex;
 /* b530 v2: one row a disc file (tools/psp_static_pack.py): its entries, read in one go when the game opens the file */
@@ -45,7 +45,11 @@ static int p4_static_range(unsigned offset, unsigned count, unsigned stride, uns
 static unsigned p4_static_align(unsigned bytes) { return (bytes + 15) & ~15u; }
 
 /* b538 world v3: per mesh, runs of plain vertices back to back (a strip or a list each, no index buffer), a batch row
-   per run (box, the run's vertex offset, its PRIM), and one prepared list VTYPE, BASE, VADDR, the PRIMs, RET */
+   per run (box, the run's vertex offset, its PRIM), and one prepared list VTYPE, BASE, VADDR, the PRIMs, RET.
+   b896: the box holds the run's triangles that have an area (a strip's joins draw nothing), and the command word's top 13
+   bits the longest edge of those triangles, rounded up (0: not known, as in the packs before) */
+static unsigned p4_static_prim(const P4StaticBatch *b) { return b->command >> 16 & 7; }
+static unsigned p4_static_edge(const P4StaticBatch *b) { return b->command >> 19; }
 static int p4_static_validate_world(const P4StaticHeader *h, unsigned bytes, const P4StaticMesh *m, unsigned start)
 {
     const char *base = (const void *)h;
@@ -65,24 +69,29 @@ static int p4_static_validate_world(const P4StaticHeader *h, unsigned bytes, con
             return 0;
         /* b812: the mesh list as one PRIM (VTYPE, BASE, VADDR, PRIM, RET, zeros, RET); strip runs are then windows of one
            strip, each starting on an even vertex 2 vertices before the one before it ends */
-        int merged = runs > 1 && w[3] == (0x04000000 | (b->command >> 16) << 16 | m->vertices) && w[4] == 0x0b000000;
-        int windows = merged && b->command >> 16 == 4;
+        int merged = runs > 1 && w[3] == (0x04000000 | p4_static_prim(b) << 16 | m->vertices) && w[4] == 0x0b000000;
+        int windows = merged && p4_static_prim(b) == 4;
         for (unsigned k = 5; merged && k + 1 < m->words; k++)
             if (w[k]) return 0;
         unsigned vertex = m->vertex;
         for (unsigned j = 0; j < runs; j++, b++, first++) {
-            unsigned prim = b->command >> 16, count = b->command & 0xffff;
+            unsigned prim = p4_static_prim(b), count = b->command & 0xffff;
             if (b->index != vertex || count < 3 || count > P4ST_BATCH_TRIANGLES * 3 || (prim != 4 && (prim != 3 || count % 3)) ||
                 (merged ? prim != (w[3] >> 16 & 7) || (windows && (vertex - m->vertex) / h->stride % 2)
-                        : w[3 + j] != (0x04000000 | b->command))) return 0;
+                        : w[3 + j] != (0x04000000 | (b->command & 0x7ffff)))) return 0;
             for (int k = 0; k < 3; k++)
                 if (!(b->lo[k] >= h->lo[k] && b->hi[k] <= h->hi[k] && b->lo[k] <= b->hi[k])) return 0;
-            for (unsigned k = 0; k < count; k++) {
-                const int16_t *q = (const void *)(base + vertex + k * h->stride + at);
+            unsigned in = 0; /* bit 0: this vertex is in the box, bits 1, 2: the two before it */
+            const int16_t *q = 0, *q1 = 0, *q2 = 0;
+            for (unsigned k = 0; k < count; k++, q2 = q1, q1 = q) {
+                q = (const void *)(base + vertex + k * h->stride + at);
+                in = in << 1 | 1;
                 for (int axis = 0; axis < 3; axis++) {
                     float x = h->centre[axis] + q[axis] * step;
-                    if (x < b->lo[axis] || x > b->hi[axis]) return 0;
+                    if (x < b->lo[axis] || x > b->hi[axis]) in &= ~1u;
                 }
+                if (k >= 2 && (prim == 4 || k % 3 == 2) && (in & 7) != 7 && memcmp(q, q1, 6) && memcmp(q, q2, 6) && memcmp(q1, q2, 6))
+                    return 0;
             }
             vertex += (windows ? count - 2 : count) * h->stride;
         }
@@ -90,6 +99,82 @@ static int p4_static_validate_world(const P4StaticHeader *h, unsigned bytes, con
         next = p4_static_align(m->commands + m->words * 4);
     }
     return first == h->batches && next == p4_static_align(bytes);
+}
+
+/* b883: a skinned geometry as skin_geometry (skin.h) builds it, in its file's group. Its row: key = the offset of the
+   geometry's chunk in the disc file, check = P4ST_SKIN_ROW; hash = p4_skin_sum. Header, bone radii, bone boxes, batches,
+   weight groups, then every group's vertices at a 16-byte offset. P4SkinBatch and P4SkinGroup are skin.h's SkinBatch and
+   SkinGroup with 32-bit pointers: offsets in the file, addresses after p4_skin_relocate, used where they lie. */
+enum { P4ST_SKIN_ROW = 0x4e494b53, P4ST_SKIN_VERSION = 1 };
+typedef struct { uint32_t magic, version, bytes, vertices, meshes, bones, lit, packed, batches, groups, radius, box, batch, group, batch_size, group_size, used[8]; float pack[4]; } P4SkinHeader;
+typedef struct { int32_t vtype, count, prim, nocol; uint32_t colour, v, idx; } P4SkinGroup;
+typedef struct { int32_t mesh, bones, vtype, indices, vertices, wreal, rigid, strip_count; uint8_t palette[8]; uint32_t v, idx, src, strip;
+                 int32_t alpha[2]; uint32_t call[12]; float uvs[4]; int32_t ngroups, wslotv; uint32_t grp; } P4SkinBatch;
+_Static_assert(sizeof(P4SkinHeader) == 112 && sizeof(P4SkinGroup) == 28 && sizeof(P4SkinBatch) == 140, "skin packet layout");
+
+/* by words, each with its own odd factor: any changed or moved word shows; a quarter of the byte hash's loads */
+static uint32_t p4_skin_sum(const void *data, unsigned bytes)
+{
+    const uint32_t *w = data;
+    uint32_t h = bytes;
+    for (unsigned i = 0; i < bytes / 4; i++)
+        h += w[i] * (2 * i + 1);
+    return h;
+}
+/* the GE's vertex size: each part aligned to its own component, the vertex to the largest one; 0: not a skin's format */
+static unsigned p4_skin_stride(unsigned vtype)
+{
+    unsigned uv = vtype & 3, colour = vtype >> 2 & 7, normal = vtype >> 5 & 3, position = vtype >> 7 & 3;
+    if (vtype & ~0x1ffffu || (vtype >> 9 & 3) != 1 || vtype >> 11 & 7 || uv < 2 || position < 2 || normal > 1 || (colour && colour < 4))
+        return 0;
+    unsigned at = (vtype >> 14 & 7) + 1, u = uv == 3 ? 4 : 2, c = !colour ? 1 : colour == 7 ? 4 : 2, p = position == 3 ? 4 : 2, most = u;
+    at = ((at + u - 1) & ~(u - 1)) + 2 * u;
+    if (colour)
+        at = ((at + c - 1) & ~(c - 1)) + c;
+    at = ((at + 3 * normal + p - 1) & ~(p - 1)) + 3 * p;
+    most = c > most ? c : most, most = p > most ? p : most;
+    return (at + most - 1) & ~(most - 1);
+}
+static int p4_skin_validate(const void *data, unsigned bytes)
+{
+    const P4SkinHeader *h = data;
+    if (bytes < sizeof *h || h->version != P4ST_SKIN_VERSION || h->bytes != bytes || (bytes & 15) || h->batch_size != sizeof(P4SkinBatch) ||
+        h->group_size != sizeof(P4SkinGroup) || !h->vertices || h->vertices > 65535 || !h->meshes || h->meshes > 32 || !h->bones || h->bones > 256 ||
+        h->lit > 1 || h->packed > 1 || !h->batches || h->batches >= 4096 || !h->groups || (h->radius | h->box | h->batch | h->group) & 3 ||
+        h->radius < sizeof *h || h->box < sizeof *h || h->batch < sizeof *h || h->group < sizeof *h ||
+        !p4_static_range(h->radius, h->bones, 4, bytes) || !p4_static_range(h->box, h->bones, 24, bytes) ||
+        !p4_static_range(h->batch, h->batches, sizeof(P4SkinBatch), bytes) || !p4_static_range(h->group, h->groups, sizeof(P4SkinGroup), bytes))
+        return 0;
+    for (int i = 0; i < 4; i++)
+        if (!isfinite(h->pack[i])) return 0;
+    const P4SkinBatch *b = (const void *)((const char *)data + h->batch);
+    const P4SkinGroup *g = (const void *)((const char *)data + h->group);
+    unsigned first = 0, start = h->group + h->groups * sizeof *g;
+    for (unsigned i = 0; i < h->batches; i++, b++) {
+        if (b->mesh < 0 || (unsigned)b->mesh >= h->meshes || b->bones < 1 || b->bones > 8 || b->v || b->idx || b->src || b->strip || b->ngroups < 1 ||
+            b->ngroups > 63 || (unsigned)b->ngroups > h->groups - first || b->grp != h->group + first * sizeof *g) return 0;
+        for (int k = 0; k < b->bones; k++)
+            if (b->palette[k] >= h->bones) return 0;
+        for (int k = 0; k < 12; k++)
+            if (b->call[k]) return 0;
+        for (int k = 0; k < b->ngroups; k++, g++, first++) {
+            unsigned stride = p4_skin_stride(g->vtype);
+            if (!stride || (g->vtype >> 7 & 3) != (h->packed ? 2 : 3) || (g->vtype >> 5 & 3) != h->lit || (g->vtype >> 14 & 7) >= (unsigned)b->bones ||
+                (g->prim != 3 && g->prim != 4) || g->count < 3 || g->count > 65535 || (g->prim == 3 && g->count % 3) || g->idx || (g->v & 15) ||
+                g->v < start || !p4_static_range(g->v, g->count, stride, bytes)) return 0;
+        }
+    }
+    return first == h->groups;
+}
+static void p4_skin_relocate(void *data, uint32_t address)
+{
+    P4SkinHeader *h = data;
+    P4SkinBatch *b = (void *)((char *)data + h->batch);
+    P4SkinGroup *g = (void *)((char *)data + h->group);
+    for (unsigned i = 0; i < h->batches; i++)
+        b[i].grp += address;
+    for (unsigned i = 0; i < h->groups; i++)
+        g[i].v += address;
 }
 
 /* Validate the entire command language before relocating or publishing data to the GE. */
@@ -204,6 +289,20 @@ static void p4_static_relocate(void *data, uint32_t address)
         p4_static_address(w + 7, w + 8, address + m->vertex);
         if (m->index) p4_static_address(w + 9, w + 10, address + m->index);
     }
+}
+/* a packet read from a pack: its row's hash and its contents checked, then relocated to where it lies; 0: refused */
+static int p4_static_accept(void *data, unsigned bytes, uint32_t hash)
+{
+    if (bytes >= 4 && *(const uint32_t *)data == P4ST_SKIN) {
+        if (bytes > P4ST_MAX_BYTES || p4_skin_sum(data, bytes) != hash || !p4_skin_validate(data, bytes)) return 0;
+        p4_skin_relocate(data, (uint32_t)(uintptr_t)data);
+        return 1;
+    }
+    uint32_t got[2] = { 2166136261u, 5381 };
+    p4_static_hash(got, data, bytes);
+    if (got[0] != hash || !p4_static_validate(data, bytes)) return 0;
+    p4_static_relocate(data, (uint32_t)(uintptr_t)data);
+    return 1;
 }
 /* b530: p4_static_relocate undone (a P4ST_ENTRY packet relocated at address back to offsets), to save a copy */
 static void p4_static_unrelocate(void *data, uint32_t address)

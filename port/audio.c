@@ -87,6 +87,13 @@ static SceUID audio_thread=-1, loader_thread=-1;
 /* Exposed to PSPLink. Times are cumulative microseconds of CPU execution. */
 volatile unsigned p4_audio_cpu_us, p4_audio_loader_us, p4_audio_commands;
 volatile unsigned p4_audio_underruns, p4_audio_errors, p4_audio_dropped;
+/* __sceSasCore is a Media Engine RPC on 6.xx: a build that runs its own ME jobs (port/me_mist.h) serializes them
+ * with the SAS call by defining these. No-ops otherwise (weak: never inlined). */
+void __attribute__((weak)) p4_me_sas_enter(void) {}
+void __attribute__((weak)) p4_me_sas_leave(void) {}
+/* b840 me_bones.h: movies recycle the audio firmware (and with it the ME): ME work stops before, is checked after */
+void __attribute__((weak)) p4_me_video_begin(void) {}
+void __attribute__((weak)) p4_me_video_end(void) {}
 volatile unsigned p4_audio_blocks, p4_audio_started, p4_audio_finished;
 /* 1 SAS mix, 2 Output2, 3 pause commit, 4 output drain, 5 paused, 6 resume. */
 volatile unsigned p4_audio_step;
@@ -641,7 +648,7 @@ static int audio_main(SceSize size,void *arg)
                 /* SetPause updates the context. Submit one silent grain before
                  * acknowledging so the last SAS operation has completed before AVC. */
                 p4_audio_step=3;
-                r=__sceSasCore(&sas,output[counter&1]);
+                p4_me_sas_enter();r=__sceSasCore(&sas,output[counter&1]);p4_me_sas_leave();
                 if(r<0){audio_failure("SAS pause commit",r);break;}
                 if(release_output()<0)break;
                 p4_audio_step=5;BARRIER();pause_ack=1;
@@ -665,7 +672,7 @@ static int audio_main(SceSize size,void *arg)
             sequence_step(i);
         }
         p4_audio_step=1;
-        int r=__sceSasCore(&sas,output[counter&1]);
+        p4_me_sas_enter();int r=__sceSasCore(&sas,output[counter&1]);p4_me_sas_leave();
         if(r<0){audio_failure("SAS core",r);break;}
         p4_audio_step=2;
         r=sceAudioOutput2OutputBlocking(PSP_AUDIO_VOLUME_MAX,output[counter&1]);
@@ -780,6 +787,7 @@ int p4_audio_suspend_for_video(void)
 {
     if(!initialized)return 0;
     if(suspended)return 1;
+    p4_me_video_begin();
     if(p4_audio_pause(1)<0)return -1;
     unsigned ids[STREAMS],blocks[STREAMS];
     for(int i=0;i<STREAMS;++i){
@@ -814,7 +822,7 @@ int p4_audio_resume_after_video(void)
     int r=audio_modules_start();
     if(r>=0)r=audio_workers_start();
     if(r<0){audio_failure("restart after video",r);return r;}
-    suspended=0;p4_log("audio resumed: firmware and workers restarted\n");return 0;
+    suspended=0;p4_me_video_end();p4_log("audio resumed: firmware and workers restarted\n");return 0;
 }
 void p4_audio_shutdown(void)
 {

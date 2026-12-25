@@ -105,15 +105,16 @@ def build(broken=0, elf=None, load_base=0):
     assert any(a <= place["VU_BASE"] and place["VU_END"] <= b for a, b in vu), f"vu_place.h range is not VU microcode: {place}"
     strings = []
     native = native_functions(elf, load_base) if elf is not None else native_functions()
-    unlinked = 0
+    unlinked = []
     for line in (ROOT / "build" / "rebase_table.tsv").read_text(encoding="utf-8").splitlines():
         va, v, kind = line.split("\t")
         va, v = int(va, 16), int(v, 16)
         assert struct.unpack_from("<I", data, va - START)[0] == v, f"{va:x} is not {v:x}"
         if kind == "func":
             target = native.get(v)
-            unlinked += target is None
-            if target is not None:
+            if target is None:
+                unlinked.append(f"{v:08x}")
+            else:
                 struct.pack_into("<I", data, va - START, target)
             continue
         if kind == "string":
@@ -127,7 +128,9 @@ def build(broken=0, elf=None, load_base=0):
         struct.pack_into("<I", data, int(va, 16) - START, native[int(v, 16)])
     # PCSX2's Persona 4 widescreen patch: horizontal view window follows the original vertical FOV.
     struct.pack_into("<f", data, 0x76111C - START, 16.0 / 9.0)
-    print(f"function pointers with no native target: {unlinked}")
+    print(f"function pointers with no native target: {len(unlinked)} {' '.join(unlinked[:8])}")
+    if elf is not None and unlinked:  # b903: a copy of the tree without config/symbols_recovered.txt linked, and the battle AI jumped to a PS2 address
+        raise SystemExit("the image would hold PS2 code addresses: are all of the decomp's config/symbol*.txt here?")
     return bytes(data), strings
 
 

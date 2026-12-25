@@ -42,12 +42,13 @@ from psp_static_pack import key_for, source_bytes  # noqa: E402
 GUARD = 8.0
 ATOM = struct.Struct('<I2I4I16f4f')
 FRAME = struct.Struct('<If16f')
+STATE = struct.Struct('<2I2B2x')
 
 
 def load_camlog(path):
     data = Path(path).read_bytes()
     magic, version, natoms, nframes = struct.unpack_from('<4I', data)
-    assert magic == 0x4c433450 and version == 1, 'not a camlog.bin v1'
+    assert magic == 0x4c433450 and version in (1, 2), 'not a camlog.bin'
     at = 16
     atoms = []
     for i in range(natoms):
@@ -55,6 +56,9 @@ def load_camlog(path):
         at += ATOM.size
         atoms.append(dict(index=i, atomic=v[0], key=(v[1], v[2]), nv=v[3], nm=v[4], lit=v[5], first=v[6],
                           model=np.array(v[7:23], np.float64).reshape(4, 4), sphere=np.array(v[23:27])))
+        if version == 2:  # b898: the draw's states (port/camlog.h)
+            atoms[-1].update(zip(('state', 'test', 'alpha_lo', 'alpha_hi'), STATE.unpack_from(data, at)))
+            at += STATE.size
     frames = []
     for i in range(nframes):
         v = FRAME.unpack_from(data, at)

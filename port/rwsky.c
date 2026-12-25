@@ -59,7 +59,19 @@ int kwlnTaskRunUpdate(KwlnTask *task);
 int p4_shuffle_force_bonus = 0;
 #include "ge_prof.h" /* b711 p4_ge_prof: the GE's own time (its hooks sit in prof.h's sections) */
 #include "prof.h" /* the profiler and the task runner */
+#include "light_prof.h" /* b868: a release build's frame and field pass counters */
 #include "arena.h" /* b376: the caches' own memory */
+/* b840 p4_me_bones (me_bones.h, included after hanim.h): bone matrices on the Media Engine, readers wait here */
+static int mb_any, mb_mode, mb_video, mb_dead;
+static void mb_frame_begin(void);
+static void mb_present(void);
+static void mb_report(void);
+void p4_me_bones_need(const void *h);
+void p4_me_bones_need_why(const void *h, int why);
+void p4_me_bones_flush(int why);
+void p4_me_bones_update_begin(const unsigned *h);
+int p4_me_bones_take(unsigned *h, const void *parent, const char *key, int stride, int n, void *k2m, int lazy);
+#define MB_NEED(h) do { if (mb_any) p4_me_bones_need(h); } while (0)
 static void disk_jobs_reap(void); /* b535 disk_jobs.h */
 void p4_backtrace(void);
 
@@ -69,9 +81,6 @@ int func_0042ba70(void) { return 0; }
 
 /* The shadow pass has no vblank interrupt to hang off here. */
 int FldShadow_InstallIntcHandler(void) { return 1; }
-
-/* shortcut: omit TV-world noise/vignette; restore when the GE path supports its interpolated alpha mask cheaply. */
-int FldNoiseUpdate(void *task) { return 0; }
 
 /* Everything RenderWare reads from a raster, at its retail offsets. */
 typedef struct {
@@ -116,79 +125,50 @@ static unsigned (*list_store)[LIST_WORDS];
 static unsigned *list;
 static unsigned list_refused_draws;
 static void *draw_buffer;
-/* b499 p4_lists_volatile: the two frame lists (1 MB) live in the volatile block (0x08400000, 4 MB), which was idle
-   outside movies; the heap keeps that 1 MB. The block goes back before every movie (video.c locks it for the decoder;
-   p4_lists_park / p4_lists_unpark around the movie, the GE idle) and before sleep: the system uses the block then,
-   so it is held with scePowerLock, and a power-switch callback (main.c) makes the drawing thread drain the GE, give
-   the block and the lock back, wait for the resume and take both again. 0: lists on the heap as before. */
-int p4_lists_volatile = 0; /* b502: off. b500 on the PSP: PSPLink reset (LoadExec) took a bus error in sceGE_Manager reading 0x083FFFFC, the word before the lists at 0x08400000; and the living-room curtain was missing (A/B pending) */
-static int lists_volatile, lists_parked;
-volatile int p4_power_switch, p4_power_resumed;
-static void *lists_volatile_take(void)
-{
-    void *base = NULL;
-    int size = 0;
-    if (!p4_lists_volatile)
-        return NULL;
-    int r = sceKernelVolatileMemTryLock(0, &base, &size);
-    if (r < 0 || size < (int)(2 * LIST_WORDS * sizeof(unsigned))) {
-        if (r >= 0)
-            sceKernelVolatileMemUnlock(0);
-        p4_log("lists: volatile block not taken (%08x, %d bytes), heap\n", r, size);
-        return NULL;
-    }
-    int lock = scePowerLock(0);
-    lists_volatile = 1;
-    p4_log("lists: in the volatile block at %p (%d KB), power lock %08x\n", base, size / 1024, lock);
-    return base;
-}
-/* the GE must be idle and no list open */
-void p4_lists_park(void)
-{
-    if (!lists_volatile || lists_parked)
-        return;
-    int r = sceKernelVolatileMemUnlock(0);
-    scePowerUnlock(0);
-    lists_parked = 1;
-    p4_log("lists: volatile block given back (%08x)\n", r);
-}
-void p4_lists_unpark(void)
-{
-    if (!lists_parked)
-        return;
-    void *base = NULL;
-    int size = 0, r = -1;
-    for (int i = 0; i < 100 && (r = sceKernelVolatileMemTryLock(0, &base, &size)) < 0; i++)
-        sceKernelDelayThread(20000);
-    if (r >= 0 && base == (void *)list_store) {
-        scePowerLock(0);
-        lists_parked = 0;
-        p4_log("lists: volatile block taken again\n");
-        return;
-    }
-    if (r >= 0)
-        sceKernelVolatileMemUnlock(0);
-    void *heap = memalign(64, 2 * LIST_WORDS * sizeof(unsigned));
-    p4_log("lists: volatile block lost (%08x at %p), heap %p\n", r, base, heap);
-    if (heap) /* the next frame starts at list_store[pipe_set] (present set it before the park) */
-        list = (unsigned *)heap + (list - (unsigned *)list_store), list_store = heap;
-    lists_volatile = lists_parked = 0;
-}
 /* Frameskip (b147). The game advances a fixed 1/30 s a frame (iGpffff8040 = 0x3D088889): at 15 FPS it ran at half
    speed. When the game falls behind real time by more than half a tick, the next frame runs its logic and draws
    nothing: camera begin and clear, 2D, atomics, world sectors and Im3D return at once, and present neither waits nor
    flips. p4_frameskip: 0 off, else on; p4_frameskip_max: skipped frames in a row. */
 int p4_frameskip = 1, p4_frameskip_max = 2; /* b147 Heaven: off 15 FPS at 50% speed; on 11-14 FPS at ~98% speed */
+#ifdef P4_HW_PROFILE
 int p4_frameskip_force = 0; /* b407: 1 skips every other tick whatever the time (to profile undrawn ticks in PPSSPP) */
+#else
+#define p4_frameskip_force 0
+#endif
+#ifdef P4_HW_PROFILE
 int p4_slow_us = 0; /* b408: each drawn tick waits this long (PPSSPP at PSP speed: about 35000 gives 15 FPS with frameskip) */
+#else
+#define p4_slow_us 0
+#endif
 static int skip_frame, skip_run, skip_cap = 2;
 static int skip_debt_us;
 static unsigned skip_last_us, skipped_frames, skip_ticks;
 #define SKIPPING (skip_frame)
-static int p4_skipping(void) { return skip_frame; }
+int p4_skipping(void) { return skip_frame; }
 /* Skip preparation only after the shared tick has selected an undrawn frame. */
 int p4_font_skip = 0, p4_calendar_skip = 0;
 static unsigned font_glyphs_skipped, calendar_ticks_skipped;
+/* b846: 2D work on ticks frameskip leaves undrawn. Bit 1 p4_ot_prim_draw steps over a run of quads without reading or
+   copying it, bit 2 the field party panel steps its row motions but builds no sprites, bit 4 the field colour filter
+   advances its blend but queues one node (its state callbacks) instead of 56 quads. 0: as b845. */
+int p4_skip_2d = 0;
+int p4_skip_2d_now(int bit) { return (p4_skip_2d & bit) && skip_frame; }
+/* b846 p4_filter_keep: the field colour filter's 224 vertex colours stay when nothing they depend on has changed (no
+   blend running, same entry, brightness, scale and table); only the nodes are queued. 0: rebuilt every tick. */
+int p4_filter_keep = 0;
+int p4_filter_same(int entry, float blend, int brightness, int scale, const void *table)
+{
+    static int key_entry = -1, key_brightness, key_scale;
+    static const void *key_table;
+    if (!p4_filter_keep || blend < 1.0f) {
+        key_entry = -1;
+        return 0;
+    }
+    if (entry == key_entry && brightness == key_brightness && scale == key_scale && table == key_table)
+        return 1;
+    key_entry = entry, key_brightness = brightness, key_scale = scale, key_table = table;
+    return 0;
+}
 int p4_font_skip_prepare(void)
 {
     if (!p4_font_skip || !skip_frame) return 0;
@@ -334,7 +314,12 @@ static void flip_signal(unsigned bits)
    and the vblank flip that shows it. b360 PSP, Margaret: CPU 47.8 ms and the GE alone 26 ms, yet 67 ms a frame with
    19 ms waited at the present: is the GE idle (late draws) or slow (sharing the bus)? Frame k is logged when frame
    k + 3 is presented. 0: off. */
+#ifdef P4_HW_PROFILE
 int p4_timeline = 0;
+#else
+#define p4_timeline 0
+#endif
+#include "frame_log.h" /* b875 */
 typedef struct { unsigned start, first, present, resumed, gate, gedone, shown; } TlFrame;
 static TlFrame tl_frame[8];
 static inline unsigned tl_now(void) { return sceKernelGetSystemTimeLow(); }
@@ -342,6 +327,7 @@ static void on_ge_finish(int arg)
 {
     (void)arg;
     ge_finished++;
+    FL_NOW(ge_finished, gedone);
     if (p4_timeline)
         tl_frame[ge_finished & 7].gedone = tl_now();
     flip_signal(FLIP_WORK);
@@ -461,6 +447,77 @@ static void shot_poll(const void *fb)
     p4_shot_buf = out, p4_shot = 2;
 }
 extern int gu_object_stack_depth;
+#if defined P4_HW_PROFILE || defined P4_LIGHT_PROF
+/* b866 benchmark (measurement only): frame time histograms in 0.5 ms buckets, logged sparse at each hwperf window as
+   "hwft" lines so the host takes median/P95/P99 over a whole run: s = shown frame to shown frame (the flip), d = drawn
+   tick, u = undrawn (frameskip) tick, both present to present. "hwft heap min": free heap (malloc free + unclaimed),
+   sampled every 32 drawn frames. Tables on the heap (.bss is full). */
+enum { FT_BUCKETS = 256 };
+static unsigned short *ft_hist; /* [3][FT_BUCKETS] */
+static unsigned ft_last_shown, ft_heap_min = ~0u, ft_drawn;
+unsigned p4_heap_unclaimed(void);
+static void ft_note(int kind, unsigned us)
+{
+    unsigned short *h = ft_hist;
+    if (!h)
+        return;
+    unsigned b = us / 500;
+    if (b >= FT_BUCKETS)
+        b = FT_BUCKETS - 1;
+    if (h[kind * FT_BUCKETS + b] < 0xffff)
+        h[kind * FT_BUCKETS + b]++;
+}
+static void ft_shown(void)
+{
+    unsigned t = sceKernelGetSystemTimeLow();
+    if (ft_last_shown)
+        ft_note(0, t - ft_last_shown);
+    ft_last_shown = t;
+}
+static void ft_heap(void)
+{
+    if (++ft_drawn & 31)
+        return;
+    struct mallinfo m = mallinfo();
+    unsigned f = (unsigned)m.fordblks + p4_heap_unclaimed();
+    if (f < ft_heap_min)
+        ft_heap_min = f;
+}
+static void ft_report(void)
+{
+    if (!ft_hist) {
+        unsigned short *h = malloc(3 * FT_BUCKETS * sizeof *h);
+        if (h)
+            memset(h, 0, 3 * FT_BUCKETS * sizeof *h), ft_hist = h;
+        return;
+    }
+    static const char kn[3] = { 's', 'd', 'u' };
+    for (int k = 0; k < 3; k++) {
+        char line[160];
+        int o = 0, n = 0;
+        for (int b = 0; b < FT_BUCKETS; b++) {
+            unsigned c = ft_hist[k * FT_BUCKETS + b];
+            if (!c)
+                continue;
+            if (!o)
+                o = snprintf(line, sizeof line, "hwft %c", kn[k]);
+            o += snprintf(line + o, sizeof line - o, " %d:%u", b, c);
+            if (++n == 14)
+                p4_log("%s\n", line), o = n = 0;
+        }
+        if (o)
+            p4_log("%s\n", line);
+    }
+    memset(ft_hist, 0, 3 * FT_BUCKETS * sizeof *ft_hist);
+    p4_log("hwfb window copies %u KB %u\n", fb_copies, fb_copy_bytes >> 10); /* b875: screen copies of the window */
+    fb_copies = fb_copy_bytes = 0;
+    p4_log("hwft heap min %u KB\n", ft_heap_min == ~0u ? 0 : ft_heap_min >> 10);
+    ft_heap_min = ~0u;
+}
+#define FT_SHOWN() ft_shown()
+#else
+#define FT_SHOWN() ((void)0)
+#endif
 static int flip_main(SceSize size, void *arg)
 {
     (void)size, (void)arg;
@@ -471,7 +528,8 @@ static int flip_main(SceSize size, void *arg)
             sceDisplayWaitVblankStart();
             if (sceDisplaySetFrameBuf((void *)(0x04000000 + (unsigned)fb), STRIDE,
                                      PSP_DISPLAY_PIXEL_FORMAT_8888, PSP_DISPLAY_SETBUF_IMMEDIATE) >= 0)
-                fps_presented(), shot_poll(fb);
+                fps_presented(), shot_poll(fb), FT_SHOWN();
+            FL_NOW(seq, shown);
             shown_seq = seq;
             if (p4_timeline)
                 tl_frame[seq & 7].shown = tl_now();
@@ -586,8 +644,12 @@ static unsigned list_peak_words, list_full_logged; /* b325 */
 static int list_cached_now; /* the list being written goes through the cache */
 static unsigned list_writebacks;
 int __real_sceGeListUpdateStallAddr(int qid, void *stall);
+static unsigned sg_n; /* b845 p4_skin_group (skin.h): skinned lists whose bone words are not written yet */
+static void sg_flush(void);
 int __wrap_sceGeListUpdateStallAddr(int qid, void *stall)
 {
+    if (sg_n) /* the GE may pass their CALLs after this */
+        sg_flush();
     unsigned to = (unsigned)stall & ~0x40000000u;
     if (to > list_flushed && to >= list_lo && to <= list_hi) {
         unsigned from = list_flushed & ~63u; /* whole lines */
@@ -639,7 +701,12 @@ static void gate_close(unsigned need)
 }
 /* A raster's texels or palette are about to change in place: the GE must be done with the previous frame. */
 static void translucent_flush(void);
+static int translucent_pending(void);
 static void translucent_report(void);
+static unsigned uiq_n; /* b845 p4_ui_defer (im2d.h): HUD quads waiting */
+static void uiq_flush(void);
+static void uiq_report(void);
+static void sg_report(void);
 static void pipe_texture_wait(void)
 {
     translucent_flush();
@@ -650,22 +717,16 @@ static void pipe_texture_wait(void)
         sceKernelDelayThread(100);
 }
 static void begin_frame(void);
+static void sl_uv_frame(void); /* b848 static_list.h */
 /* b414 p4_load_release: when a field pack starts loading, the next frame start waits for the GE and releases every
    cache (as before a movie): the old field's lists, skins and stand-ins no longer hold the heap the load needs.
    b413 PSP: f044 -> Heaven, 33.3 MB of 38 MB used, a 256 KB raster refused, the game stopped. */
 int p4_load_release = 1;
 static int load_release_pending;
-/* b503 p4_load_release_late: the same release once more this many drawn frames after the last field-pack load.
-   Dojima's living room, 4/17 morning (b500-b502): static lists recorded while the room was being set up held no
-   curtain, and nothing in their keys changed afterwards, so the curtain stayed missing; any later re-record (a
-   release, a key change) brought it back and kept it. 0: off. */
-int p4_load_release_late = 0; /* b510: off. b509 PSP: the curtain was there without it; it went missing only with b500's near drop, recorded into static lists during the room load */
-static unsigned load_release_late_at;
 static void load_release_check(void);
 static void vram_pool_check(void); /* b601 vram_pool.h */
 static void pressure_flush_check(void); /* b583 */ static void static_group_trim(void); /* b763 */ static void static_group_scene(void); /* b766 */
-static int frame_colour_pending, in_camera_clear; /* b379, im2d.h p4_keep_previous */
-static unsigned keep_previous_copies;
+static int in_camera_clear; /* b379 */
 extern int p4_cull_back; /* b381, bind_depth */
 static int cull_atomic_flags = -1; /* b382: the flags of the geometry atomic_render_body is drawing (-1: none) */
 /* b634 p4_cull_char: p4_cull_back 3/4 also culls textured lit geometry without prelight (flags 0x77: characters) when
@@ -674,39 +735,46 @@ static int cull_atomic_flags = -1; /* b382: the flags of the geometry atomic_ren
    p4_light_char; 0 never; 1 always. */
 int p4_cull_char = -1;
 extern int p4_light_char;
-/* b818 p4_cull_char_field: 0 = the 0x77 class is not culled when the atomic is field geometry (its static pack binding
-   is in a group the game opened as a field pack part, sg[].field). Field strips do not keep one winding: PSP b817
-   GE dump, 4/16 evening, field 7 room 2, the curtains (class 0x24, RenderWare cull back) lost every other triangle
-   (dark sawtooth), as b505 (all meshes culled) and b635 (the tank floor) did. The PS2 never culls them. Field geometry
-   without a binding (not in the pack) is still culled. 1 = as b777-b817. */
-int p4_cull_char_field = 0;
+/* b818: the 0x77 class is not culled when the atomic is field geometry (its static pack binding is in a group the game
+   opened as a field pack part, sg[].field). Field strips do not keep one winding: PSP b817 GE dump, 4/16 evening, field
+   7 room 2, the curtains (class 0x24, RenderWare cull back) lost every other triangle (dark sawtooth), as b505 (all
+   meshes culled) and b635 (the tank floor) did. The PS2 never culls them. Field geometry without a binding (not in the
+   pack) is still culled. (p4_cull_char_field 1, culling them as b777-b817, removed.) */
 static int cull_atomic_field; /* set by static_pack_try / static_pack_fast_emit for the atomic being drawn */
 static inline int cull_class(int flags)
 {
     if (flags < 0)
         return 0;
     int cull_char = p4_cull_char < 0 ? p4_light_char : p4_cull_char;
-    if (cull_atomic_field && !p4_cull_char_field)
+    if (cull_atomic_field)
         cull_char = 0;
     return (flags & 0x2c) == 0x20 || (cull_char && (flags & 0x2c) == 0x24);
 }
 static unsigned cull_back_draws;
-extern int p4_keep_previous;
 static void gu_dirty(void);
+#ifdef P4_HW_PROFILE
 extern int p4_probe_2d;
+#else
+#define p4_probe_2d 0
+#endif
 static int census2d_shown;
 static int ge_time_begin(void);
 static unsigned ge_time_end(int started, int category);
+#ifdef P4_HW_PROFILE
 extern int p4_exp_ge_time;
+#else
+#define p4_exp_ge_time 0
+#endif
 extern int p4_sphere_repair; /* b703 */
 static unsigned sphere_repairs, sphere_atomic_marks, sphere_culled; /* b703-b706, defined again below */
 static unsigned sphere_repairs_model, sphere_repairs_other; /* b711, defined again below */
+unsigned p4_sphere_gen = 1; /* b847 */
 static unsigned sphere_dbl_calls, sphere_dbl_done, sphere_dbl_kept, sphere_dbl_evicted, sphere_dbl_nomem;
 extern int p4_sphere_double;
 static void sphere_dbl_check(const char *when); /* b714 */
 extern int p4_sphere_cull; /* b706 */
 static unsigned ge_time_frames;
-static unsigned kept_textures, kept_cameras, kept_lights, mesh_modes; /* the mesh state cache, logged */
+static unsigned kept_textures, kept_cameras, mesh_modes; /* the mesh state cache, logged */
 static unsigned textures_bound, lights_bound; /* b174: binds that wrote GE state (tbind, lbind: their cost) */
 static void cover_report(unsigned frames);
 static void far_lod_report(void);
@@ -725,13 +793,17 @@ static unsigned morph_drawn, morph_moving; /* atomic_render_body census, defined
 static void other_report(unsigned frames);
 static void hanim_report(void);
 extern int p4_frameskip_bones;
-extern int p4_bone_check;
+#ifdef P4_HW_PROFILE
+extern int p4_bone_check, p4_mem_audit;
+#else
+#define p4_bone_check 0
+#define p4_mem_audit 0
+#endif
 static unsigned bone_bad_count;
 static void look_report(void);
 static unsigned hanim_nan_fixed;
 static unsigned hanim_nan_after_update;
 static unsigned skipped_bone_updates;
-extern int p4_look_skip; static unsigned look_skipped, look_caught_up; /* b785, hanim.h */
 static void census2d_report(unsigned frames);
 int p4_im3d = 1; /* 0: RwIm3D not drawn, as before b134 */
 static unsigned im3d_draws, im3d_vertices;
@@ -751,7 +823,15 @@ int p4_probe_census;
 int p4_probe_keep_every;
 static unsigned probe_selected, probe_hidden, probe_select_frame, probe_instance;
 static unsigned probe_last_geometry;
-extern int p4_exp_scissor;
+#ifdef P4_HW_PROFILE
+extern int p4_exp_scissor, p4_probe_tlevel, p4_probe_tfilter, p4_probe_fill, p4_tex2d_census;
+#else
+#define p4_exp_scissor 0
+#define p4_probe_tlevel 0
+#define p4_probe_tfilter 0
+#define p4_probe_fill 0
+#define p4_tex2d_census 0
+#endif
 extern int p4_state_cache, p4_draw_batch;
 typedef struct { float u, v; unsigned colour; float x, y, z; } Vertex3D;
 /* GE-lit, in the GE's attribute order: s8 normals (the GE divides by |N|), a pad byte keeps the floats aligned. 28 bytes. */
@@ -761,7 +841,11 @@ enum { VT_3D = GU_TEXTURE_32BITF | GU_COLOR_8888 | GU_VERTEX_32BITF | GU_INDEX_1
 static void churn_report(unsigned frames);
 static void churn_top_report(unsigned frames);
 static void shadow_report(unsigned frames);
+#ifdef P4_HW_PROFILE
 extern int p4_skin_diff;
+#else
+#define p4_skin_diff 0
+#endif
 static unsigned skin_diff_checked, skin_diff_count;
 extern int p4_churn_top;
 extern int p4_ge_skin;
@@ -777,23 +861,31 @@ int p4_skin_disk = 1; /* b514: see skin_disk.h */
 static unsigned skin_disk_hits, skin_disk_writes, skin_disk_misses, skin_disk_us;
 static unsigned strip_batches, strip_failed, strip_list_idx, strip_idx; /* b209 */
 static unsigned skin_far_builds, skin_far_bones_kept, skin_far_bones_in, skin_far_us, skin_far_fallbacks;
-int p4_skin_dummy = 0;
-static unsigned skin_free_waits, skin_dummies, skin_build_failed, skin_build_retries, skin_unskinned;
+static unsigned skin_free_waits, skin_build_failed, skin_build_retries, skin_unskinned;
 /* b213: p4_strip_why 1 runs b210's whole-mesh diagnosis (two strips over every mesh: on the PSP most of the 7 s of a
    party's strip build); p4_strip_check 1 also runs b209's linear start search and compares the strips */
+#ifdef P4_HW_PROFILE
 extern int p4_strip_why, p4_strip_check;
+#else
+#define p4_strip_why 0
+#define p4_strip_check 0
+#endif
 /* b250: strips made on the PC (tools/psp_strips.py -> p4strips.bin), looked up by a batch's index list; see port/strippack.h */
 static unsigned pack_hits, pack_misses, pack_refused, pack_us, pack_prims;
 static int pack_fd = -1, pack_count;
 static unsigned strip_checks, strip_check_diffs, strip_us;
-extern int p4_skin_simplify, p4_mesh_override, p4_mesh_capture;
-static unsigned mk_meshes, mk_tri_in, mk_tri_out, mk_us, mk_override_hits, mk_override_meshes, mk_captured; /* b211 */
 /* b210: why the strips are short. Per mesh before batching: the game's own strip (PS2 data), one strip over the whole
    mesh, and one over the mesh with vertices of the same position welded (no UV seams): indices and triangles */
 static unsigned sd_src_idx, sd_src_tri, sd_whole_idx, sd_weld_idx, sd_tri;
 /* b171: the per-bone guard spheres test against planes built once per skin (p4_skin_guard_fast; check: the old test
    too, compared), and skin-to-bone x pose on the VFPU (p4_skin_vfpu; check: the FPU product too, compared). */
-int p4_skin_guard_fast = 1, p4_skin_guard_check = 0, p4_skin_vfpu = 1, p4_skin_vfpu_check = 0; /* b172: vfpu on (b171 class: 440k checks, 0 diffs) */
+int p4_skin_guard_fast = 1, p4_skin_vfpu = 1; /* b172: vfpu on (b171 class: 440k checks, 0 diffs) */
+#ifdef P4_HW_PROFILE
+int p4_skin_guard_check = 0, p4_skin_vfpu_check = 0;
+#else
+#define p4_skin_guard_check 0
+#define p4_skin_vfpu_check 0
+#endif
 /* b177: a character with a bone sphere beyond the guard band keeps its other batches on the GE; only the batches that
    use such a bone are skinned on the CPU and cut (b176 battle: the active member behind the camera went wholly to the
    CPU, ~15 meshes rebuilt a frame). 0: the whole character on the CPU, as b176; 2: every batch on the CPU (check). */
@@ -804,6 +896,8 @@ int p4_ge_light = 1; /* 1: lit meshes the GE draws whole are lit by the GE; 0: s
 static unsigned work_shaded, work_ge_emitted, work_cpu_emitted, work_ge_draws;
 #ifdef P4_PGO_GEN /* b606: the training build's counters need .bss: half the pool (a normal scene uses a third of it) */
 enum { POOL_VERTICES = 64 * 1024 };
+#elif defined P4_HW_PROFILE /* b889: the profiling build's own code and tables take .bss (b888 did not link, 32 KB over): the peak below still fits */
+enum { POOL_VERTICES = 121 * 1024 };
 #else
 enum { POOL_VERTICES = 124 * 1024 }; /* b819: 124 K (b818 125 K; s817 peak 59.9k of a 62k half, b772 battle) */
 #endif /* b193, b202, b232: 1 K vertices of room for .bss each (peak seen ~9.3k of 64k a half) */
@@ -816,6 +910,7 @@ static void *current_camera;
 static Raster display_raster = { .width = 640, .height = 448, .depth = 32, .cType = TYPE_CAMERA };
 static unsigned *feedback_pixels;
 static int feedback_captured;
+static int feedback_dirty, fb_dx0, fb_dy0, fb_dx1, fb_dy1;
 static int trace_atomics;
 static int ptanks_drawn, particles_drawn;
 enum { POOL_INDICES = 192 * 1024, MAX_GUARDED = 32 * 1024 }; /* b81 pipeline: 59990 of a 64 K half in Heaven */
@@ -831,12 +926,20 @@ int p4_light_unprelit = 1; /* 0: lit unprelit untextured meshes at full material
    standing 0 ms, Heaven/entrance moving +0.7..1.3 ms, Junes CPU +0.5..1.3 ms, tank battle frame 33.6 -> 34.0 ms with CPU
    23.5 -> 32.6 ms: the lit MatFX env pass is coloured on the CPU; docs/lighting.md). Changing it re-records every list. */
 int p4_light_char = 1;
-int p4_decal_bias = 0; /* depth units added to overlay passes; 0 as b57 */
+int p4_decal_bias = 8; /* depth units pulled toward near on overlay passes (RS_ZTEST && !RS_ZWRITE); issue #68 */
 int p4_guard_fast = 2; /* 0: the b72 classify loop, 1: b73 FPU loop, 2: VFPU */
 int p4_guard_memo = 1; /* 1: an array classified all-inside with the same matrices last time skips the classify */
+#ifdef P4_HW_PROFILE
 int p4_guard_check = 0; /* 1: every 64th VFPU classify is redone on the FPU and differences counted (0 diffs b85-b101) */
+#else
+#define p4_guard_check 0
+#endif
 int p4_guard_clip_fast = 1; /* 1 (b102): clip_triangle_guard_fast; 0: clip_triangle_guard, as b101 */
+#ifdef P4_HW_PROFILE
 int p4_guard_clip_check = 1; /* 1: every 64th clipped triangle is clipped both ways and differences counted */
+#else
+#define p4_guard_clip_check 0
+#endif
 static unsigned guard_clip_checks, guard_clip_diffs;
 static const int *draw_fixed_alpha; /* known alpha bounds (lo, hi) of a superset of the vertices being drawn */
 static const int *draw_skin_alpha; /* a GE-skinned batch: bounds of its lit alpha, material included (b129) */
@@ -845,15 +948,7 @@ int p4_guard_compact = 1; /* 1 (b99): a guarded mesh uses its cached compact arr
 int p4_guard_gnear = 1; /* 1 (b103): the GE clips the near plane itself (PS2RC: "PPSSPP and the PSP agree"); the CPU
                           only cuts at the four band planes, which pass through the eye and so also cut everything
                           behind it. b101's near_ge sent corners behind the eye uncut: those leave the window. */
-/* b500 p4_guard_near_drop: a triangle with a corner in front of the near plane is dropped whole, as the PS2 does.
-   Dojima's living room, 4/17 morning: a cupboard right at the camera (w 42-128, near plane at w 100) crossed the near
-   plane; the GE clipped it there and drew the rest, a dark wedge beside the hero. The PS2 (PCSX2 state of the same
-   moment) shows nothing there. With it on, meshes and chunks reaching the near plane are classified per triangle
-   (the near bit joins the mask) and the crossing triangles never reach the GE. 0: the GE clips them, as before. */
-int p4_guard_near_drop = 0; /* b510: off. 2 (b508/509, two corners in front of the near plane: dropped) removed the 4/17 cupboard wedge and kept the curtain wall, but cut holes in the floor while walking (2262 drops per 256 frames). 1 (b500, any corner) made walls see-through. The PS2 rule is in its VU1 microcode: to be read. Also: a drop is view-dependent and must not go into a static list (the curtain missing after b500). */
-static unsigned guard_near_dropped, guard_near_hist[12];
-int p4_guard_near_ratio = 100; /* b506: see guard.h; 100 = b500 (any corner in front of the near plane) */
-#define GUARD_MASK (p4_guard_gnear && !p4_guard_near_drop ? 0x1eu : 0x1fu)
+#define GUARD_MASK (p4_guard_gnear ? 0x1eu : 0x1fu)
 static unsigned guard_offscreen;
 int p4_guard_boxes = 1; /* b109 room with the hash fixed: 50.0 ms without, 45.0 ms with (off-screen chunks no longer reach
                           the GE); same picture. 1 (b104): guarded meshes drawn from the mesh cache are classified by the boxes of runs of
@@ -862,14 +957,14 @@ int p4_guard_boxes = 1; /* b109 room with the hash fixed: 50.0 ms without, 45.0 
 static unsigned guard_box_whole, guard_box_inside, guard_box_partial, guard_box_culled, guard_box_builds, guard_lazy_vertices;
 static unsigned guard_batch_meshes, guard_batch_vertices; /* b754 p4_guard_batch (guard.h) */
 extern int p4_guard_batch;
-int p4_guard_small = 0; /* b199: 0 as b198; 1 small partial chunks drawn uncut; 2 also whole meshes as a mesh-hit CALL.
-                           b199 dialogue: no chunk qualifies (its band-crossing triangles are large): off until a split */
-static unsigned guard_small_chunks, guard_small_whole, guard_box_same; /* same: guard box rebuilds of an entry that held the mesh */
-int p4_guard_box_vfpu = 1, p4_guard_box_check = 0; /* b144: chunk boxes classified on the VFPU; check: also on the FPU, compared */
+static unsigned guard_box_same; /* same: guard box rebuilds of an entry that held the mesh */
+int p4_guard_box_vfpu = 1; /* b144: chunk boxes classified on the VFPU; check: also on the FPU, compared */
+#ifdef P4_HW_PROFILE
+int p4_guard_box_check = 0;
+#else
+#define p4_guard_box_check 0
+#endif
 static unsigned guard_box_checks, guard_box_diffs;
-int p4_guard_near_ge = 0; /* 1 (experiment): a triangle with a corner behind the near plane goes to the GE uncut, to see
-                             on the device whether the GE clips the near plane itself (GU_CLIP_PLANES) */
-static unsigned guard_near_ge;
 int p4_guard_full_cache = 1; /* 1: GE-lit arrays of guarded meshes kept between frames; 0: rebuilt per draw, as b90 */
 static unsigned guard_full_hits, guard_full_builds;
 static void guard_result_report(void);
@@ -889,20 +984,16 @@ int p4_alpha_write_test = 1; /* 0: alpha-only writes cover the whole quad, as b7
 int p4_dst_alpha_passes = 1; /* b253: feedback readers need their preceding alpha masks. */
 /* b284: with p4_dst_alpha_passes 1, the small destination-alpha passes and their alpha-only writers are still
    skipped (as before b253) in a frame after one that had more than p4_dst_alpha_many of them: a menu has one or two
-   (the System menu's selected label, b252), the dream fog's screen-copy puffs dozens (f068 '???', b283: 66.7 -> 52 ms
-   with them off, the picture the same to the eye). 0: every pass drawn, as b253-b283. */
-int p4_dst_alpha_many = 8;
-/* b343: in those crowded frames (enemy appearance clouds) the 2D alpha masks keep only bits >= this: 32 is
-   1 clear + 3 bit passes instead of up to 9 per puff, the noise blend by them in 5 steps. 1: every bit, as b342. */
-int p4_alpha_mask_coarse = 32;
+   (the System menu's selected label, b252), the dream fog's screen-copy puffs ~90 (~180 draws; f068 '???', b283).
+   Issue #76: 8 was tripped by just 5 effBlurFilter billboards (Persona summons, fusions, SL events), dropping their
+   display_raster blur passes. 96 allows up to 48 blur billboards (above effBlurFilter's 40-slot max) while still
+   throttling f068's ~180 puff draws. 0: every pass drawn. */
+int p4_dst_alpha_many = 96;
+/* b343 / issue #80: in crowded frames (more than 8 small dst-alpha draws, e.g. Steamy Bathhouse
+   Hall 11's ~23 heat-shimmer billboards) the 2D alpha masks keep only bits >= this: 16 is
+   1 clear + 4 bit passes (16 smooth levels). 1: every bit (256 levels). */
+int p4_alpha_mask_coarse = 16;
 static unsigned dst_small_now, dst_small_last, dst_small_frame;
-/* b177: an alpha-only write (PS2 FBMSK 0x00ffffff) goes to the GE with the stencil test off and RGB masked, so the alpha
-   byte takes each pixel's fragment alpha (Gouraud, texture) as the PS2's does, instead of one stencil value per draw.
-   The passes that read it (blend 0x52/54/58) then draw too. Field Shadow (PCSX2 GS dump): a fan writes a radial alpha
-   disc, then a screen copy and three smoke layers blend by it; skipped, only the spiky outline was left.
-   0: one stencil value per draw and small passes skipped, as b176. Off: in PPSSPP it did not bring the Shadow's body
-   back (its draws reach neither the 2D path nor Im3D) and drew a dark band by the minimap (a screen-copy pass). */
-int p4_alpha_pixel = 0;
 /* 2D alpha masks use fragment alpha; keep legacy screen-feedback filtering separate. */
 int p4_2d_alpha_masks = 1;
 /* Experimental late pass for wholly RGB_ONLY, unlit translucent meshes. */
@@ -922,7 +1013,11 @@ extern int p4_cache_trim;
 int p4_mesh_cache = 1; /* 0: build every frame, as b68 */
 int p4_lock_memo = 1; /* b167: unlocked geometry reuses its sampled key and UV shift (draw_meshes_body); 0: as b166 */
 static unsigned lock_memo_hits;
+#ifdef P4_HW_PROFILE
 int p4_cache_audit = 0; /* see audit_inputs */
+#else
+#define p4_cache_audit 0
+#endif
 static unsigned audit_checks, audit_stale[3], audit_stale_vertices;
 unsigned p4_cache_budget = 6144 * 1024; /* b72: 1.5 MB was full, 170 mesh draws a frame missed. b113 classroom: 4 MB full,
                                              18 misses a frame; 6 MB: CPU 91.8 -> 71.3 ms (it used 4.45 MB, 1.8 MB heap left) */
@@ -950,9 +1045,7 @@ int func_003fe700(void)
             p4_pipeline = 0;
     }
     if (!list_store) { /* b325 */
-        list_store = lists_volatile_take();
-        if (!list_store)
-            list_store = memalign(64, 2 * sizeof *list_store);
+        list_store = memalign(64, 2 * sizeof *list_store);
         if (!list_store) {
             p4_log("display list allocation failed\n");
             return 0;
@@ -1416,6 +1509,7 @@ static int unswizzle_raster(Raster *r)
 }
 #include "clut32.h"
 static void tex2d_report(void); /* im2d.h, b374 */
+static void mask_tiles_report(void); /* im2d.h, b901 */
 
 /* rwSTANDARDRASTERCREATE: retail's validation, then plain memory the GE can read. */
 int p4r_003f7a70(void *out, Raster *r, int flags);
@@ -1460,7 +1554,11 @@ static RttSlot *rtt_target; /* the camera texture being drawn into; 0: the scree
 /* b792 diagnostic p4_shot_rtt: a p4_shot also carries the 8888 camera textures up to 128x128 (the field shadow
    cameras), as they were at the shown frame, over the shot's top left: RGB in the top row, the alpha byte (the
    silhouette's stencil) as grey below it. */
+#ifdef P4_HW_PROFILE
 int p4_shot_rtt = 0;
+#else
+#define p4_shot_rtt 0
+#endif
 static void shot_rtt(unsigned short *out)
 {
     int x0 = 0;
@@ -1481,7 +1579,11 @@ static void shot_rtt(unsigned short *out)
 }
 static int rtt_restore;     /* a target vanished outside a list: the next list starts by binding the screen */
 static unsigned rtt_passes, rtt_clears, rtt_atomics, rtt_2d, rtt_sampled; /* per 256 frames, for the log */
+#ifdef P4_HW_PROFILE
 int p4_rtt_census = 0; /* b401: the geometries drawn into camera textures, logged with the rtt line */
+#else
+#define p4_rtt_census 0
+#endif
 enum { RTT_CENSUS = 32 };
 static struct { const void *g; unsigned calls; int verts, skinned, w, h; } *rtt_census; /* heap since b625: .bss is full */
 static int target_w = SCREEN_W, target_h = SCREEN_H;
@@ -1625,7 +1727,6 @@ static Raster **ra_list;
 static int ra_n;
 static void raster_audit_add(Raster *r)
 {
-    extern int p4_memstat;
     if (!p4_memstat || (!ra_list && !(ra_list = calloc(RA_MAX, sizeof *ra_list))) || ra_n >= RA_MAX)
         return;
     ra_list[ra_n++] = r;
@@ -1855,7 +1956,7 @@ int func_003f7490(void *camera, unsigned *colour, int mask)
         census2d_shown++, p4_log("census2d camera clear mask %d colour %08x\n", mask, *colour);
     int bits = (mask & 1 ? GU_COLOR_BUFFER_BIT | GU_STENCIL_BUFFER_BIT : 0) | (mask & 2 ? GU_DEPTH_BUFFER_BIT : 0);
     list_mark(LK_OTHER, camera, 0, 0); /* b722 */
-    in_camera_clear = 1; /* b379: a clear is not a draw that needs the previous frame */
+    in_camera_clear = 1; /* b379: a clear is not a draw (no decal bias sync) */
     begin_frame();
     in_camera_clear = 0;
     /* b333: the game clears a camera before its begin update (Junes / Living Room shadow camera): clear the camera's
@@ -1876,8 +1977,6 @@ int func_003f7490(void *camera, unsigned *colour, int mask)
     ge_time_end(timed, 3);
     if (own != was)
         rtt_bind_target(was);
-    if ((mask & 1) && !own && !was)
-        frame_colour_pending = 0; /* the screen's colour is cleared: nothing to keep */
     return 1;
 }
 
@@ -1918,36 +2017,26 @@ int p4_vsync_late = 1; /* 0: a frame slower than its vblank cap flips at once in
 int p4_video_renderer_begin(void);
 void p4_video_renderer_end(void);
 static void cc_report(void); /* cov_census.h */
-static void lists_sleep_check(void)
-{
-    static int busy;
-    if (!p4_power_switch || busy)
-        return;
-    p4_power_switch = 0;
-    if (!lists_volatile || lists_parked)
-        return;
-    busy = 1;
-    p4_power_resumed = 0;
-    if (p4_video_renderer_begin() >= 0) { /* GE idle, the frame closed */
-        p4_lists_park();
-        unsigned t0 = sceKernelGetSystemTimeLow();
-        /* asleep, or no sleep within 3 s (a switch moved without a sleep): take the block back */
-        while (!p4_power_resumed && sceKernelGetSystemTimeLow() - t0 < 3000000)
-            sceKernelDelayThread(50000);
-        p4_log("lists: power switch, %s after %u ms\n", p4_power_resumed ? "resumed" : "no sleep",
-               (sceKernelGetSystemTimeLow() - t0) / 1000);
-        p4_lists_unpark();
-        p4_video_renderer_end();
-    }
-    busy = 0;
-}
+static void la_report_now(void); /* b889 list_audit.h */
+#ifdef P4_HW_PROFILE
+/* b844: hwperf's cpu_us holds the undrawn tick before a drawn one; here each kind by itself, present to present */
+static unsigned tick_from, tick_us[2], tick_n[2];
+#endif
 int func_003f79b0(void *raster, void *device, int flags)
 {
-    lists_sleep_check();
     translucent_flush();
+    mb_present(); /* b840: no frame ends with bone matrices on the ME */
     if (skip_frame && !in_frame) { /* a skipped frame: logic ran, nothing was drawn */
         skipped_frames++;
+        FL_ADD(undrawn, 1), fl_pad();
         skip_decide(skip_cap);
+        lp_undrawn();
+#ifdef P4_HW_PROFILE
+        unsigned t = sceKernelGetSystemTimeLow();
+        if (tick_from)
+            ft_note(2, t - tick_from); /* b866 */
+        tick_us[1] += tick_from ? t - tick_from : 0, tick_n[1]++, tick_from = t;
+#endif
         return 1;
     }
     skip_cap = 2; /* the game clock is 1/30 s a frame everywhere (iGpffff8040); b148 took 60 Hz where the field noise pass was off and ran the game at ~37 frames a second */
@@ -1965,17 +2054,20 @@ int func_003f79b0(void *raster, void *device, int flags)
     static int clut32_seen;
     if (p4_clut32 != clut32_seen) /* b370: prepared lists that bound a 32-bit texture are made again */
         clut32_seen = p4_clut32, texture_generation++, texture_epoch++;
-    { extern int p4_probe_tlevel, p4_probe_tfilter; static int tex_probe_seen; /* b1395: prepared lists rebind */
+    { static int tex_probe_seen; /* b1395: prepared lists rebind */
       extern int p4_mip_bias;
-      extern int p4_probe_fill;
       int now = p4_probe_tlevel | p4_probe_tfilter << 8 | (p4_mip_bias & 0xff) << 16 | p4_probe_fill << 24;
       if (now != tex_probe_seen) tex_probe_seen = now, texture_generation++, texture_epoch++; }
 #ifdef P4_HW_PROFILE
     static unsigned present_end, window_start, samples, cpu_us, ge_us, vblank_us;
     unsigned before_sync = sceKernelGetSystemTimeLow();
     if (present_end)
-        cpu_us += before_sync - present_end;
+        cpu_us += before_sync - present_end, tick_us[0] += before_sync - tick_from, tick_n[0]++,
+            ft_note(1, before_sync - tick_from); /* b866 */
+    ft_heap();
 #endif
+    lp_drawn();
+    FL_NOW(ge_queued + 1, present), fl_costs(), fl_pad();
     watch_device_table(frames);
     { /* b325: the frame's display list peak (LIST_WORDS words, list_room refuses draws near the end); b721: by kind */
         list_book(LK_OTHER);
@@ -2041,6 +2133,7 @@ int func_003f79b0(void *raster, void *device, int flags)
         }
         if (p4_ge_prof || gp_pending) /* b711: the GE is idle; the list's last signal, then its release */
             ge_prof_present(ge_prof_wait_from, pipe);
+        FL_NOW(ge_queued + 1, resumed);
         gate_at_present = 1; /* b364: with p4_list_double the only place the gate opens */
         gate_poll();
         gate_at_present = 0;
@@ -2074,21 +2167,23 @@ int func_003f79b0(void *raster, void *device, int flags)
     unsigned after_sync = sceKernelGetSystemTimeLow();
     ge_us += after_sync - before_sync;
 #endif
+    lp_synced();
     vertex_used = index_used = flat_taken = 0;
     hitch_check(); /* b513 */
     disk_jobs_reap(); /* b535 */
+#ifdef P4_LIGHT_PROF
+    { extern int p4_opentest; void open_test(void); if (p4_opentest) open_test(); } /* b880 */
+#endif
     cache_frame++;
     swz_retry_frame(); /* b572 */
     pressure_flush_check(); /* b583 */
     static_group_trim(); /* b763 */
     { void p4_mesh_cache_trim(void); p4_mesh_cache_trim(); } /* b572 */
     { extern volatile int p4_cache_flush_pending; extern unsigned p4_mesh_cache_release(void);
-      if (p4_cache_flush_pending) p4_cache_flush_pending = 0, p4_mesh_cache_release(), load_release_pending = p4_load_release,
-          load_release_late_at = p4_load_release_late ? cache_frame + p4_load_release_late : 0;
-      if (load_release_late_at && cache_frame == load_release_late_at)
-          load_release_late_at = 0, load_release_pending = 1, p4_log("load release late: %d frames after the load\n", p4_load_release_late); }
+      if (p4_cache_flush_pending) p4_cache_flush_pending = 0, p4_mesh_cache_release(), load_release_pending = p4_load_release; }
     ptank_spill_collect(0);
     feedback_captured = 0;
+    feedback_dirty = 0, fb_dx0 = fb_dy0 = fb_dx1 = fb_dy1 = 0;
     /* The game advances a fixed 1/30 s a frame everywhere (PS2: 60 VPS, 30 FPS): never show more than one frame per two vblanks. */
     unsigned elapsed = (unsigned)sceDisplayGetVcount() - last_vblank;
     int wait = frames && elapsed < 2 ? 2 - elapsed : 1;
@@ -2121,7 +2216,9 @@ int func_003f79b0(void *raster, void *device, int flags)
                 p4_log("TL frame %u: first draw %d present %d resumed %d gate %d ge done %d shown %d us\n", ge_queued - 3,
                        o->first ? (int)(o->first - o->start) : -1, (int)(o->present - o->start), (int)(o->resumed - o->start),
                        o->gate ? (int)(o->gate - o->start) : -1, (int)(o->gedone - o->start), (int)(o->shown - o->start));
+#ifdef P4_HW_PROFILE
                 p4_timeline--;
+#endif
             }
             TlFrame *n = &tl_frame[(ge_queued + 1) & 7];
             memset(n, 0, sizeof *n);
@@ -2139,7 +2236,7 @@ int func_003f79b0(void *raster, void *device, int flags)
         if (present_new_frame &&
             sceDisplaySetFrameBuf((void *)(0x04000000 + (unsigned)draw_buffer), STRIDE,
                                   PSP_DISPLAY_PIXEL_FORMAT_8888, PSP_DISPLAY_SETBUF_IMMEDIATE) >= 0) {
-            fps_presented(), shot_poll(draw_buffer);
+            fps_presented(), shot_poll(draw_buffer), FT_SHOWN();
             draw_buffer = other;
         }
         flip_seq = shown_seq = ge_queued;
@@ -2181,9 +2278,10 @@ int func_003f79b0(void *raster, void *device, int flags)
     unsigned after_present = sceKernelGetSystemTimeLow();
     vblank_us += after_present - after_sync;
     if (present_end && ++samples == 128) {
-        extern int p4_tex2d_census;
+#ifdef P4_HW_PROFILE
         if (p4_tex2d_census)
             p4_tex2d_census = 0, tex2d_report();
+#endif
         if (sphere_repairs || sphere_atomic_marks || sphere_culled) /* b703-b706 */
             p4_log("sphere repair %d cull %d: geometries %u (game-doubled %u, other %u) atomics marked %u, atomics off the screen %u\n", p4_sphere_repair, p4_sphere_cull,
                    sphere_repairs, sphere_repairs_model, sphere_repairs_other, sphere_atomic_marks, sphere_culled),
@@ -2194,10 +2292,9 @@ int func_003f79b0(void *raster, void *device, int flags)
                    sphere_dbl_kept, sphere_dbl_evicted, sphere_dbl_nomem), sphere_dbl_calls = sphere_dbl_done = sphere_dbl_kept = sphere_dbl_evicted = sphere_dbl_nomem = 0;
         if (p4_cull_back)
             p4_log("cull back %d: draws culled-mode %u\n", p4_cull_back, cull_back_draws), cull_back_draws = 0;
-        if (keep_previous_copies)
-            p4_log("keep previous %d: frames started from the shown one %u\n", p4_keep_previous, keep_previous_copies), keep_previous_copies = 0;
         if (p4_clut32 || clut32_made)
             p4_log("clut32 %d: binds %u made %u (%u ms in all) full %u stale %u\n", p4_clut32, clut32_binds, clut32_made, clut32_ms, clut32_full, clut32_stale), clut32_binds = 0;
+        mask_tiles_report();
         if (p4_swz_copy || swz_made)
             p4_log("swz copy %d prescale %d: binds %u made %u prescaled %u (pack %u)\n", p4_swz_copy, p4_swz_prescale, swz_binds,
                    swz_made, swz_prescaled, sprite_pack_hits), swz_binds = swz_made = swz_prescaled = sprite_pack_hits = 0;
@@ -2211,6 +2308,9 @@ int func_003f79b0(void *raster, void *device, int flags)
         p4_log("hwperf n=%u ms=%u cpu_us=%u ge_wait_us=%u present_us=%u mhz=%d resets=%u\n",
                samples, (after_present - window_start) / 1000,
                cpu_us / samples, ge_us / samples, vblank_us / samples, mhz, clock_resets);
+        p4_log("hwtick drawn %u us %u undrawn %u us %u\n", tick_n[0], tick_n[0] ? tick_us[0] / tick_n[0] : 0, tick_n[1],
+               tick_n[1] ? tick_us[1] / tick_n[1] : 0), tick_n[0] = tick_n[1] = tick_us[0] = tick_us[1] = 0;
+        ft_report(); /* b866 */
         samples = cpu_us = ge_us = vblank_us = 0;
         window_start = after_present;
     }
@@ -2218,8 +2318,10 @@ int func_003f79b0(void *raster, void *device, int flags)
         window_start = after_present;
         ge_us = vblank_us = 0;
     }
-    present_end = after_present;
+    present_end = tick_from = after_present;
 #endif
+    lp_presented();
+    fl_begin();
     watch();
     if (!(frames & 63)) { /* b520: take the heap reserve back once the heap has the run (main.c) */
         extern void p4_heap_reserve_tick(void);
@@ -2230,7 +2332,7 @@ int func_003f79b0(void *raster, void *device, int flags)
         p4_memstat_report();
         arena_report();
         { void p4_mem_audit_report(void); p4_mem_audit_report(); } /* b584 */
-        { extern int p4_mem_audit; void p4_mem_audit_textures(void); if (p4_mem_audit) p4_mem_audit_textures(); } /* b586 */
+        { void p4_mem_audit_textures(void); if (p4_mem_audit) p4_mem_audit_textures(); } /* b586 */
         p4_log("frames %d atomics %d skipped %d ptanks %d/%d sectors %d skinned %d other %d tests %d out %d af48 %d\n", frames, atomics_drawn, atomics_skipped, ptanks_drawn, particles_drawn, sectors_drawn, skinned_drawn, pipeline_other, frustum_tests, frustum_out, G32(0xaf48 - 0x10000));
         p4_log("display list peak %u of %u words; draws refused for room %u (3d %u world %u 2d %u im3d %u fx %u env %u)\n",
                list_peak_words, (unsigned)LIST_WORDS, list_refused_draws, lk_refused[LK_3D], lk_refused[LK_WORLD],
@@ -2245,7 +2347,7 @@ int func_003f79b0(void *raster, void *device, int flags)
         list_peak_words = list_refused_draws = 0;
         memset(lk_refused, 0, sizeof lk_refused);
         list_blocks = list_block_max = list_spills = list_spill_words = list_lost = list_given_back = list_unused_kept = 0;
-        p4_log("guard near_drop %d dropped %u; on %d meshes %d clipped %d dropped %d spheres %d vertices %d uvrebase %d uvmemo %d hits %u dstalpha_skipped %d\n", p4_guard_near_drop, guard_near_dropped, p4_guard_clip, guard_meshes, guard_clipped, guard_dropped, guard_spheres, guard_vertices, uv_rebased, p4_uv_memo, uv_memo_hits, dst_alpha_skipped);
+        p4_log("guard on %d meshes %d clipped %d dropped %d spheres %d vertices %d uvrebase %d uvmemo %d hits %u dstalpha_skipped %d\n", p4_guard_clip, guard_meshes, guard_clipped, guard_dropped, guard_spheres, guard_vertices, uv_rebased, p4_uv_memo, uv_memo_hits, dst_alpha_skipped);
         guard_big_report();
         { void p4_guard_runs_report(void); p4_guard_runs_report(); } /* b750 guard.h */
         if (guard_pool_recovered || guard_pool_exhausted) {
@@ -2267,16 +2369,15 @@ int func_003f79b0(void *raster, void *device, int flags)
         { extern void p4_census3d_report(void); p4_census3d_report(); }
         { extern void p4_matfx_report(void); p4_matfx_report(); }
         { extern unsigned p4_gs_alpha_splits(void); unsigned n = p4_gs_alpha_splits(); if (n) p4_log("gs alpha fb_only splits %u\n", n); }
-        p4_log("guard near_ge %d triangles %u clip_fast %d checks %u diffs %u gnear %d offscreen %u\n", p4_guard_near_ge, guard_near_ge, p4_guard_clip_fast, guard_clip_checks, guard_clip_diffs, p4_guard_gnear, guard_offscreen);
+        p4_log("guard clip_fast %d checks %u diffs %u gnear %d offscreen %u\n", p4_guard_clip_fast, guard_clip_checks, guard_clip_diffs, p4_guard_gnear, guard_offscreen);
         p4_log("guard boxes %d meshes whole %u chunks inside %u partial %u culled %u builds %u lazy vertices %u vfpu %d checks %u diffs %u batch %d meshes %u vertices %u\n", p4_guard_boxes, guard_box_whole, guard_box_inside, guard_box_partial, guard_box_culled, guard_box_builds, guard_lazy_vertices, p4_guard_box_vfpu, guard_box_checks, guard_box_diffs, p4_guard_batch, guard_batch_meshes, guard_batch_vertices);
         guard_box_checks = guard_box_diffs = 0;
-        guard_near_ge = guard_clip_checks = guard_clip_diffs = guard_offscreen = 0;
-        p4_log("guard small %d chunks %u whole %u; box rebuilds of the same mesh %u\n", p4_guard_small, guard_small_chunks, guard_small_whole, guard_box_same);
+        guard_clip_checks = guard_clip_diffs = guard_offscreen = 0;
+        p4_log("guard box rebuilds of the same mesh %u\n", guard_box_same);
         guard_result_report();
         guard_box_same = 0;
         guard_box_whole = guard_box_inside = guard_box_partial = guard_box_culled = guard_box_builds = guard_lazy_vertices = 0;
         guard_batch_meshes = guard_batch_vertices = 0;
-        guard_small_chunks = guard_small_whole = 0;
         struct mallinfo heap = mallinfo();
         /* b114 set the budget to what the cache held when the heap was short; during a load that was 0 and the cache
            stayed off for the session (Heaven 38 KB free while loading, 1.3 MB a few seconds later). Now the budget only
@@ -2316,6 +2417,7 @@ int func_003f79b0(void *raster, void *device, int flags)
         if (skin_ge_builds)
             p4_log("skin cache builds %u took %u us, longest %u us (%u vertices)\n", skin_ge_builds, skin_build_us, skin_build_max_us, skin_build_max_v);
         skin_build_us = skin_build_max_us = skin_build_max_v = 0;
+        { void skin_fetch_report(void); skin_fetch_report(); void skin_pack_report(void); skin_pack_report(); } /* b880, b883 */
         if (skin_disk_hits || skin_disk_writes || skin_disk_misses) /* b514 */
             p4_log("skin disk %d: read %u written %u not there %u, %u us\n", p4_skin_disk, skin_disk_hits, skin_disk_writes,
                    skin_disk_misses, skin_disk_us), skin_disk_hits = skin_disk_writes = skin_disk_misses = skin_disk_us = 0;
@@ -2341,10 +2443,6 @@ int func_003f79b0(void *raster, void *device, int flags)
             p4_log("skin strip why, indices a triangle x100: game's own strips %u (%u tri), whole mesh %u, whole mesh welded %u (%u tri)\n",
                    sd_src_tri ? sd_src_idx * 100 / sd_src_tri : 0, sd_src_tri, sd_whole_idx * 100 / sd_tri, sd_weld_idx * 100 / sd_tri, sd_tri);
         sd_src_idx = sd_src_tri = sd_whole_idx = sd_weld_idx = sd_tri = 0;
-        if (mk_meshes || mk_override_hits || mk_captured)
-            p4_log("mesh reshape: simplify %d%% meshes %u triangles %u -> %u in %u us; override %d geometries %u meshes %u; captured %u\n",
-                   p4_skin_simplify, mk_meshes, mk_tri_in, mk_tri_out, mk_us, p4_mesh_override, mk_override_hits, mk_override_meshes, mk_captured);
-        mk_meshes = mk_tri_in = mk_tri_out = mk_us = mk_override_hits = mk_override_meshes = mk_captured = 0;
         call_report();
         { extern void p4_batch_stats_report(void); p4_batch_stats_report(); }
         skin_ge_draws =skin_ge_batches = skin_ge_fallbacks = skin_ge_builds = bones_sent = skin_cpu_batches = 0;
@@ -2353,13 +2451,14 @@ int func_003f79b0(void *raster, void *device, int flags)
         p4_log("gs test %d skip %d mesh_alpha %d: draws %u second %u opaque %u nodepth %u allfail %u scans %u\n", p4_gs_test, p4_gs_test_skip, p4_gs_mesh_alpha,
                tested_draws, tested_second, tested_opaque, tested_nodepth, tested_allfail, tested_scans);
         tested_draws = tested_second = tested_opaque = tested_nodepth = tested_allfail = tested_scans = 0;
-        p4_log("state cache %d batch %d per frame: mesh modes %u kept textures %u cameras %u lights %u; bound textures %u lights %u\n", p4_state_cache, p4_draw_batch,
-               mesh_modes / 256, kept_textures / 256, kept_cameras / 256, kept_lights / 256, textures_bound / 256, lights_bound / 256);
-        mesh_modes = kept_textures = kept_cameras = kept_lights = textures_bound = lights_bound = 0;
+        p4_log("state cache %d batch %d per frame: mesh modes %u kept textures %u cameras %u; bound textures %u lights %u\n", p4_state_cache, p4_draw_batch,
+               mesh_modes / 256, kept_textures / 256, kept_cameras / 256, textures_bound / 256, lights_bound / 256);
+        mesh_modes = kept_textures = kept_cameras = textures_bound = lights_bound = 0;
         cover_report(256);
         far_lod_report();
         sl_report();
         cc_report(); /* b761 */
+        la_report_now(); /* b889 */
         { void p4_wd_report(void), p4_col_report(void); p4_wd_report(); p4_col_report(); }
         ds_report();
         flat_report();
@@ -2373,7 +2472,9 @@ int func_003f79b0(void *raster, void *device, int flags)
         morph_drawn = morph_moving = 0;
         other_report(256);
         hanim_report();
+        mb_report();
         { void p4_prim_merge_report(void); p4_prim_merge_report(); } /* b827 */
+        uiq_report(), sg_report(); /* b845 */
         census2d_report(256);
         translucent_report();
         {
@@ -2391,7 +2492,6 @@ int func_003f79b0(void *raster, void *device, int flags)
         probe_report(256);
         topology_report(256);
         { /* b587: since boot, next to the window's */
-            extern int p4_mem_audit;
             static int boot_v, boot_i;
             if (pipe_peak_v > boot_v) boot_v = pipe_peak_v;
             if (pipe_peak_i > boot_i) boot_i = pipe_peak_i;
@@ -2407,9 +2507,7 @@ int func_003f79b0(void *raster, void *device, int flags)
         p4_log("flip event %d: idle wakeups %u error %x; list cached %d writebacks %u\n", p4_flip_event, flip_wakeups, flip_event_error, p4_list_cached, list_writebacks);
         p4_log("frameskip %d max %d: ticks %u skipped %u debt_us %d cap %d\n", p4_frameskip, p4_frameskip_max, skip_ticks, skipped_frames, skip_debt_us, skip_cap);
         skip_ticks = skipped_frames = 0;
-        p4_log("frameskip bones %d: bone updates skipped %u; look skip %d: skipped %u caught up %u\n", p4_frameskip_bones,
-               skipped_bone_updates, p4_look_skip, look_skipped, look_caught_up);
-        look_skipped = look_caught_up = 0;
+        p4_log("frameskip bones %d: bone updates skipped %u\n", p4_frameskip_bones, skipped_bone_updates);
         p4_log("hanim nan fix: frames fixed %u, nan right after update %u; bone check %d: bad bone matrices %u\n", hanim_nan_fixed, hanim_nan_after_update, p4_bone_check, bone_bad_count);
         { extern unsigned p4_hanim_equal_keys[2];
           p4_log("hanim key span: equal-time keys plain %u compressed %u\n", p4_hanim_equal_keys[0], p4_hanim_equal_keys[1]);
@@ -2438,12 +2536,6 @@ int func_003f79b0(void *raster, void *device, int flags)
                guard_cut_edge[11], guard_cut_edge[12], guard_cut_edge[13], guard_cut_edge[14], guard_cut_edge[15]);
         memset(guard_cut_edge, 0, sizeof guard_cut_edge), guard_cut_near = guard_cut_side = guard_cut_both = 0;
         guard_census_report();
-        if (p4_guard_near_drop)
-            p4_log("guard near corners (behind eye, then tenths of near): %u %u %u %u %u %u %u %u %u %u %u %u ratio %d\n", guard_near_hist[0],
-                   guard_near_hist[1], guard_near_hist[2], guard_near_hist[3], guard_near_hist[4], guard_near_hist[5], guard_near_hist[6],
-                   guard_near_hist[7], guard_near_hist[8], guard_near_hist[9], guard_near_hist[10], guard_near_hist[11], p4_guard_near_ratio);
-        guard_near_dropped = 0;
-        memset(guard_near_hist, 0, sizeof guard_near_hist);
         guard_meshes = guard_clipped = guard_dropped = guard_spheres = guard_vertices = uv_rebased = dst_alpha_skipped = 0;
         { /* probe: what a battle action waits on */
             extern int btlSoundIsPlaybackActive(void);
@@ -2530,7 +2622,17 @@ int p4_state_cache = 1; /* 0: every state sent every time, as b77 */
 int p4_draw_batch = 8;  /* mesh draws between stall-address updates; 1: every draw, as b77 */
 static int gu_mesh_mode;
 static int gu_fog_active; /* b322: GU_FOG is on for a 3D mesh draw */
-enum { SCENE_LIGHT_WORDS = 15, GE_LIGHT_KEY = 3 + SCENE_LIGHT_WORDS + 1 }; /* bind_ge_light: colour, ka, kd, SceneLight, 0 */
+/* b894: the fog (its enable and three words) is the frame's list's alone: gu_mesh_begin sends it when it changed, recorded
+   lists hold none of it and their keys do not name it, so a fog flash neither refuses nor copies a list. A register is
+   either in the recorded lists or in the compared shadow, never both. */
+static struct { int known; float end, slope; unsigned colour; } fog_sent; /* bind_fog: what the GE holds */
+static unsigned fog_sends, fog_stray; /* fog values sent; words sent into a list being recorded (must stay 0) */
+static void bind_fog(void);
+/* b895: the scene light and the materials' RGB are outside the recorded lists as the fog is. What of a lit draw depends on
+   them is sent with the CALL: the lights when they changed (live_dirs), and five words a material (live_words: the material
+   colour and alpha, the emissive, each light's colour x the material). A list with more than one lit material is cut before each
+   further one. The values are the ones the lists held, bit for bit. b902: skins too (before, written into
+   their lists each time, p4_light_patch). docs/list_audit.md */
 static struct {
     unsigned enabled, known; /* one bit per GU state */
     int alpha_known, alpha_func, alpha_ref;
@@ -2539,9 +2641,10 @@ static struct {
     int pixel_known; unsigned pixel;
     int stencil_known; unsigned stencil_ref;
     int tex_known, tex_wrap; const void *tex_raster, *tex_pixels, *tex_palette; unsigned tex_generation;
-    int light_known; unsigned light_key[GE_LIGHT_KEY];
     int camera_known; unsigned camera_key[14], camera_far, camera_pos[3];
     int texscale_known;
+    int lit_const; /* b895: the words every lit draw shares are sent */
+    struct { int known; unsigned dirs, w[5]; } live; /* b895: 1 the lights (their hash), 2 the words live_words made; no list touches them */
 } gs;
 static unsigned texture_generation; /* bumped when texels or a palette change in place */
 static unsigned draws_since_stall;
@@ -2556,6 +2659,7 @@ P4_HOT static int gate_poll(void)
     if (gate_closed && (int)(shown_seq - gate_seq) >= 0) {
         gate_closed = 0;
         gu_object_stack_depth = 0;
+        FL_NOW(ge_queued + 1, gate);
         if (p4_timeline)
             tl_frame[(ge_queued + 1) & 7].gate = tl_now();
         if (in_frame)
@@ -2649,7 +2753,11 @@ P4_HOT static void stall_flush(void)
 }
 /* experiment: 1 = 3D meshes drawn into a 16x16 corner (vertex work stays, fill goes); b532: 2..99 = a centred box
    that keeps that percentage of the screen's width and height (25: 1/16 of the pixels), for GE time against fill */
+#ifdef P4_HW_PROFILE
 int p4_exp_scissor = 0;
+#else
+#define p4_exp_scissor 0
+#endif
 static int exp_scissor_on;
 /* p4_2d_lean: a 2D draw's state setup leaves the stall address alone. gu_dirty moved it on every call, so each of the
    ~157 2D draws of a dialogue frame made a sceGeListUpdateStallAddr syscall; the draws themselves move it every
@@ -2686,11 +2794,16 @@ P4_HOT static void gu_mesh_begin(void)
         exp_scissor_on = 1;
     }
     ui_epoch++; /* b1401: 3D state follows */
-    if (gu_mesh_mode || !p4_state_cache)
-        return;
-    memset(&gs, 0, sizeof gs);
-    gu_mesh_mode = 1;
-    mesh_modes++;
+    if (feedback_captured && !rtt_target)
+        feedback_dirty = 2;
+    if (!gu_mesh_mode && p4_state_cache) {
+        memset(&gs, 0, sizeof gs);
+        gu_mesh_mode = 1;
+        mesh_modes++;
+    }
+    const unsigned *from = gu_list->current;
+    bind_fog();
+    fog_stray += (sl_recording || sk_recording) && gu_list->current != from;
 }
 /* TEXSCALE/TEXOFFSET: uvs (u scale, v scale, u offset, v offset) for a packed skin batch's u16 UVs, or 0 for the
    (1, 1, 0, 0) every float-UV draw expects; gs.texscale_known means the default is what the GE holds */
@@ -2719,7 +2832,11 @@ static inline void ge_word(unsigned cmd, unsigned arg)
 }
 /* b1396 diagnostic p4_probe_fill (3D meshes and skins only, gu_mesh_mode): 1 blending off, 2 depth test off,
    4 depth write off, 8 (b1397) textures off. The picture changes; for the A/B of the GE wait only: which part of the 3D fill costs. */
+#ifdef P4_HW_PROFILE
 int p4_probe_fill = 0;
+#else
+#define p4_probe_fill 0
+#endif
 static void st_enable(int state, int on)
 {
     if (gu_mesh_mode && ((state == GU_BLEND && (p4_probe_fill & 1)) || (state == GU_DEPTH_TEST && (p4_probe_fill & 2)) ||
@@ -2980,6 +3097,8 @@ static void gu_draw(int prim, int vtype, int count, const void *indices, const v
     }
     if (!gu_mesh_mode || p4_draw_batch <= 1) {
         sceGuDrawArray(prim, vtype, count, indices, vertices);
+        if (feedback_captured && !rtt_target && pixel_mask != 0x00ffffff)
+            feedback_dirty = 2;
         return;
     }
     gu_list->current = draw_address(gu_list->current, prim, vtype, count, indices, vertices);
@@ -3000,7 +3119,11 @@ void __wrap_sceGuDrawArray(int prim, int vtype, int count, const void *indices, 
 /* Experiment p4_exp_ge_time: the GE's own time for each piece of the frame. Before a piece the GE is run dry; while
    the CPU builds it no stall update lets the GE start (libpspgu skips them inside an object, gu_object_stack_depth);
    then the stall moves past it and the wait until the GE reaches it is that piece's GE time. Serial: slow frames. */
+#ifdef P4_HW_PROFILE
 int p4_exp_ge_time = 0;
+#else
+#define p4_exp_ge_time 0
+#endif
 extern int gu_object_stack_depth;
 enum { GT_ATOMIC, GT_2D, GT_PTANK, GT_CLEAR, GT_RING, GT_TINT, GT_UIQ, GT_CLOUD, GT_COUNT }; /* b482: 2D split by path */
 static unsigned ge_time_us[GT_COUNT];
@@ -3022,7 +3145,9 @@ static void ge_run_dry(void)
         if (sceKernelGetSystemTimeLow() - t0 > 100000) {
             ge_timeouts++;
             ge_last_state = sceGeListSync(ge_list_executed[0], 1) << 24 | (sceGeGetCmd(0xF9) & 0xffffff);
+#ifdef P4_HW_PROFILE
             p4_exp_ge_time = 0; /* the instrument does not work here: stop it */
+#endif
             break;
         }
     }
@@ -3063,13 +3188,28 @@ static unsigned ge_time_end(int started, int category)
    limousine floor patch (Velvet Room, 4-vertex lit untextured quad, normals down) is coplanar with the carpet: a back
    face from the camera, drawn over the carpet with culling off. */
 int p4_cull_back = 1; /* 1: honour RenderWare's rwCULLMODECULLBACK (CCW front) now that guard.h preserves odd-triangle winding in unpacked strips (#36, #27) */
+/* Overlay passes (depth test on, no depth write) lie on the surface they shade, from other vertices. With 16 bits
+   of depth instead of the PS2's 24 they fight it in streaks (issue #68: Shopping District baked shadows); pull them
+   toward the camera by mapping far depth to [bias, 65535] so values near 65535 never wrap on the PSP GE. */
+static int applied_bias;
+static inline void sync_decal_bias(void)
+{
+    int bias = render_state[RS_ZTEST] && !render_state[RS_ZWRITE] ? p4_decal_bias : 0;
+    if (bias < 0) bias = 0;
+    if (bias > 1024) bias = 1024;
+    if (bias != applied_bias) {
+        sceGuDepthRange(65535, bias);
+        applied_bias = bias;
+    }
+}
+
 static void bind_depth(void)
 {
     /* 3 and 4: only lit, untextured meshes without prelight (the f73 class of the limousine floor patch), CCW / CW */
     int cull = p4_cull_back && gu_mesh_mode && render_state[RS_CULLMODE] == 2;
     if (cull && p4_cull_back >= 3) {
         cull = cull_class(cull_atomic_flags);
-    } else if (cull && cull_atomic_field && !p4_cull_char_field && cull_atomic_flags >= 0 && (cull_atomic_flags & 0x2c) == 0x24) {
+    } else if (cull && cull_atomic_field && cull_atomic_flags >= 0 && (cull_atomic_flags & 0x2c) == 0x24) {
         cull = 0; /* b821: b818's field exemption holds in modes 1/2 too (4/16 hero's room curtains, class 0x24 in the pack) */
     }
     if (cull) {
@@ -3086,15 +3226,7 @@ static void bind_depth(void)
         st_enable(GU_DEPTH_TEST, 0);
     }
     st_depth_mask(render_state[RS_ZWRITE] ? GU_FALSE : GU_TRUE);
-    /* Overlay passes (depth test on, no depth write) lie on the surface they shade, from other vertices. With 16 bits
-       of depth instead of the PS2's 24 they fight it in streaks; pull them toward the camera (65535 is near). */
-    static int applied_bias;
-    int bias = render_state[RS_ZTEST] && !render_state[RS_ZWRITE] ? p4_decal_bias : 0;
-    if (bias != applied_bias) {
-        sceGuDepthOffset(bias);
-        sceGuDepthRange(65535, 0);
-        applied_bias = bias;
-    }
+    sync_decal_bias();
 }
 
 /* GS destination alpha test (DATE, ATEST_1 bits 14-15) inside camera-texture passes (b165). The PSP's alpha byte is
@@ -3159,7 +3291,7 @@ static void bind_mask_mode(unsigned alpha, int fragment_alpha)
         st_enable(GU_STENCIL_TEST, 0);
     }
 }
-static void bind_mask(unsigned alpha) { bind_mask_mode(alpha, p4_alpha_pixel); }
+static void bind_mask(unsigned alpha) { bind_mask_mode(alpha, 0); }
 
 static inline void ui_set_state(int state, int value)
 {
@@ -3499,7 +3631,7 @@ void p4_tmx_copy_limited(void *destination, const void *source, unsigned width, 
    bits a texel = the read estimate. Logged every 256 frames, biggest first, with level-0 and mip bytes (what VRAM
    would hold) and why a texture has no mip levels: n not a power of two, s under p4_mip_min, m no memory, u not
    swizzled. A rough ranking (spheres overstate, overdraw counts each layer), not a measurement. */
-int p4_tex_census = 0;
+int p4_tex_census = 0; /* release too: p4_vram_tex ranks by it (vram_span.h) */
 enum { TC_SLOTS = 512 };
 typedef struct { const Raster *r; float pixels; unsigned uses, bytes; short w, h; unsigned char depth, levels, why, where; } TexCensus;
 static TexCensus *tex_census;
@@ -3618,7 +3750,6 @@ typedef struct { void *texture; unsigned colour; void *pipeline; float ambient, 
 /* b633: two directional lights (the PS2 lights a battle's atomics with B and C) on GE lights 0 and 1; a zero colour is
    no light. Lights 2 and 3 stay free: env_list.h generates its texture coordinates from their positions. */
 typedef struct { V3 ambient, diffuse, direction, diffuse2, direction2; } SceneLight;
-_Static_assert(sizeof(SceneLight) == SCENE_LIGHT_WORDS * 4, "SceneLight: GE_LIGHT_KEY");
 enum { SCENE_DIRS = 2 };
 static inline V3 *scene_dir(const SceneLight *l, int i) { return (V3 *)(i == 0 ? &l->direction : &l->direction2); }
 static inline V3 *scene_dir_colour(const SceneLight *l, int i) { return (V3 *)(i == 0 ? &l->diffuse : &l->diffuse2); }
@@ -3643,10 +3774,18 @@ enum { GEOMETRY_NATIVE = 0x01000000, MESH_TRISTRIP = 1, MESH_PRIM_MASK = 0xf };
 #include "clip.h"
 #include "frustum.h"
 #include "guard.h"
+#include "cutin_fit.h" /* issue #67 */
 #include "mesh.h"
 #include "hanim.h"
+#include "me_bones.h" /* b840 */
 #include "disk_jobs.h" /* b535: pack group reads and skin cache writes off the drawing thread */
+#ifdef P4_LIGHT_PROF
+#include "skin_trace.h" /* b879 */
 #include "skin.h"
+#include "skin_trace_end.h"
+#else
+#include "skin.h"
+#endif
 /* Probe: RwCameraFrustumTestSphere, counted */
 int func_003e8200(char *camera, const float *sphere)
 {
@@ -3670,38 +3809,12 @@ int func_003e8200(char *camera, const float *sphere)
    the view (1 = all of it); weighted by the draws the atomic issued, it ranks fill. Top 8 logged every 256 frames. */
 typedef struct { const void *g; float cover; unsigned calls, vertices, frames, flags, nverts, meshes, ge_us, blend, test, tex, work[8]; char texture_name[32]; } CoverEntry;
 static CoverEntry *cover_table; /* heap on first use (b206: 30 KB of .bss for a diagnostic) */
+#ifdef P4_HW_PROFILE
 int p4_cover_stats = 0; /* 1: rank atomics by screen cover ("cover top"); p4_exp_ge_time and p4_probe_census turn it on too */
+#else
+#define p4_cover_stats 0
+#endif
 static float cover_total, cover_weighted;
-/* Distance cull (experiment, 0 = off): atomics of at least p4_cull_min_vertices whose bounding sphere lies wholly
-   beyond p4_cull_far in view depth are not drawn. The game's own frustum test keeps all it sees (b85: 0 of 190 meshes
-   outside), so this trades distant detail (Heaven's 13 statues, v1180) for time. */
-int p4_cull_far = 0, p4_cull_min_vertices = 500;
-static unsigned cull_far_atomics;
-/* b1398: which geometries p4_cull_far leaves out (the Heaven statues: what they are, why they cost) */
-static const Geometry *cull_far_seen[8];
-static unsigned cull_far_seen_n[8];
-static void cull_far_note(const Geometry *g)
-{
-    for (int i = 0; i < 8; i++)
-        if (cull_far_seen[i] == g || !cull_far_seen[i]) {
-            cull_far_seen[i] = g, cull_far_seen_n[i]++;
-            return;
-        }
-}
-static int atomic_far(const Geometry *g, const Matrix *model)
-{
-    const float *s = g->morphTarget->sphere;
-    const Matrix *v = (const Matrix *)((char *)current_camera + CAMERA_VIEW);
-    float wx = s[0] * model->right.x + s[1] * model->up.x + s[2] * model->at.x + model->pos.x;
-    float wy = s[0] * model->right.y + s[1] * model->up.y + s[2] * model->at.y + model->pos.y;
-    float wz = s[0] * model->right.z + s[1] * model->up.z + s[2] * model->at.z + model->pos.z;
-    float z = wx * v->right.z + wy * v->up.z + wz * v->at.z + v->pos.z;
-    float scale = sqrtf(model->right.x * model->right.x + model->right.y * model->right.y + model->right.z * model->right.z);
-    return z - s[3] * scale > p4_cull_far;
-}
-
-int p4_cull_cover = 0; /* b254: off again, by the user's decision: far things get cheaper stand-ins (far_lod.h, the far skin level) instead of going. b247: on at 0.3% of the view on trial (user, 2026-11-14: Margaret in Heaven appearing from the middle of the bridge is fine; other scenes are being looked at). Drops skinned models too. 0 if any scene loses something the player must see. */
-static unsigned cull_cover_atomics;
 static float atomic_cover(const Geometry *g, const Matrix *model)
 {
     const float *s = g->morphTarget->sphere;
@@ -3800,17 +3913,6 @@ static void cover_report(unsigned frames)
         }
         p4_probe_census = 0;
     }
-    p4_log("cull far %d min_vertices %d: %u atomics per frame\n", p4_cull_far, p4_cull_min_vertices, cull_far_atomics / frames);
-    p4_log("cull cover %d: %u atomics per frame\n", p4_cull_cover, cull_cover_atomics / frames);
-    cull_cover_atomics = 0;
-    cull_far_atomics = 0;
-    for (int i = 0; i < 8 && cull_far_seen[i]; i++) {
-        const Geometry *g = cull_far_seen[i];
-        p4_log("cull far geometry %p v%d f%x meshes %d indices %d morph %d radius %d: %u per frame\n", (void *)g, g->numVertices, g->flags,
-               g->mesh ? g->mesh->numMeshes : -1, g->mesh ? (int)g->mesh->totalIndices : -1, g->numMorphTargets,
-               (int)g->morphTarget->sphere[3], cull_far_seen_n[i] / frames);
-        cull_far_seen[i] = 0, cull_far_seen_n[i] = 0;
-    }
     p4_log("cover per frame: atomics' sphere cover %d%% draw-weighted %d%% mesh draws %u vertices %u exp_scissor %d\n",
            (int)(cover_total * 100 / frames), (int)(cover_weighted * 100 / frames), mesh_draw_calls / frames, mesh_draw_vertices / frames, p4_exp_scissor);
     for (int k = 0; k < 8; k++) {
@@ -3850,6 +3952,9 @@ static void cover_report(unsigned frames)
 
 /* Independent proxy pass, after the geometry/skin helpers it shares. */
 #include "shadow_capsules.h"
+#include "tv_crt.h" /* issue #71: native PSP TV-world CRT effect (FldNoiseUpdate) */
+#include "list_audit.h" /* b889 p4_list_audit: what every list cache refuses, why and at what cost */
+#include "light_audit.h" /* b892 p4_light_audit: what the lists hold of the scene light and the fog */
 #include "far_lod.h"
 static void ib_boundary(void) { ib_before(0); }
 static int wd_watch; /* b453 world_direct.h: the body's list call is being learned */
@@ -4028,9 +4133,10 @@ P4_HOT static int matfx_geometry_env(const Geometry *g)
 }
 /* Issue #50: RpMatFX UV transform (effects 5/6) or RpUVAnim material extension (D_0072483C, slot 0).
    Returns the live RwMatrix * when the material has UV animation/transform, else 0. */
+int p4_uv_anim = 1; /* b832: 0 ignores RpMatFX/RpUVAnim UV transforms (b829: static lists kept), for the battle A/B */
 static const Matrix *matfx_uv_matrix(const Material *material)
 {
-    if (!material || fp_owns_material(material))
+    if (!p4_uv_anim || !material || fp_owns_material(material))
         return 0;
     extern int iGpffffb5e0; /* RpMatFX plugin offset in RpMaterial */
     const unsigned char *p = *(const unsigned char *const *)((const char *)material + iGpffffb5e0);
@@ -4064,6 +4170,15 @@ P4_HOT static int matfx_geometry_uv(const Geometry *g)
         if (matfx_uv_matrix(m[i].material))
             return 1;
     return 0;
+}
+/* b848 p4_uv_list: every UV transform of the geometry is scale and offset only (the GE's TEXSCALE/TEXOFFSET) */
+static int matfx_geometry_uv_flat(const Geometry *g)
+{
+    const Mesh *m = (const Mesh *)((const char *)g->mesh + sizeof(MeshHeader) + g->mesh->firstMeshOffset);
+    for (unsigned i = 0; i < g->mesh->numMeshes; i++)
+        if (matfx_uv_is_rot(matfx_uv_matrix(m[i].material)))
+            return 0;
+    return 1;
 }
 static void matfx_env_log(const Material *material, const unsigned char *e)
 {
@@ -4503,11 +4618,16 @@ static void sphere_repair(Geometry *g)
                    g->numVertices, (int)s[0], (int)s[1], (int)s[2], bits, s[3] < 2e9f ? (int)s[3] : -1, (int)want,
                    doubled ? "game" : !sphere_dbl ? "untracked (p4_sphere_double 0)" : e ? "not since set" : "not a model", doubled, s[3] < 2e9f ? (int)(s[3] * 10 / far) : -1);
         s[3] = want;
+        p4_sphere_gen++; /* b847: world entries test their geometry's sphere again */
     }
     if (seen)
         seen->g = g, seen->bits = *(const unsigned *)&s[3];
 }
+#ifdef P4_HW_PROFILE
 int p4_shadow_draw_off = 0; /* b545 diagnostic: sheared character shadows (mdlUpdateDrawState) not drawn at all */
+#else
+#define p4_shadow_draw_off 0
+#endif
 /* 2026-11-30 census (docs/dissidia_012_render.md, GE MORPHWEIGHT): every 3D path (atomic_draw, static lists) takes
    morph target 0 only. Atomics drawn here whose geometry has more targets, and how many of them RW's interpolator
    (RpAtomic +0x4c: flags, start and end target s16, time, recipTime, position) has away from target 0; the first few
@@ -4527,7 +4647,64 @@ static void morph_census(const void *atomic, const Geometry *g)
     }
 }
 #include "cov_census.h" /* b761 p4_cov_census: what still takes this body, and where it goes */
+/* 1: a prelight of zeroes: the PS2's light replaces it. A character's yes is kept for 32 frames (b904): it takes reading every
+   vertex colour, and battle 578 did that each frame for one of 1,773 vertices */
+static int prelit_black(const Geometry *g)
+{
+    static struct { const Geometry *g; const unsigned *pre; unsigned until; } seen[8];
+    int k = ((unsigned)g >> 4) * 2654435761u >> 29, keep = !g->locked && SKIN_OF_GEOMETRY(g) != 0;
+    if (keep && seen[k].g == g && seen[k].pre == g->preLit && (int)(seen[k].until - cache_frame) > 0)
+        return 1;
+    for (int i = 0; i < g->numVertices; i++)
+        if (g->preLit[i] & 0xffffff)
+            return 0;
+    if (keep)
+        seen[k].g = g, seen[k].pre = g->preLit, seen[k].until = cache_frame + 32;
+    return 1;
+}
+/* b889 list_audit.h: the body as one timed unit; the skin lists' answer is read from their counters, so skin.h's
+   text (the skin cache's key) stays as it is */
+static void la_report_now(void) { la_report(); li_report(); }
+#if defined P4_HW_PROFILE || defined P4_LIGHT_PROF
+/* b892: a prelight of zeroes, as the body tests it, and one alpha: then the material can stand for the vertex colour (a slim
+   geometry's alphas are not known: only the first is asked) */
+static int li_black(const Geometry *g)
+{
+    const GeoSlim *s = gs_slim(g);
+    if (s)
+        return (s->flags & GSF_BLACK) != 0;
+    for (int i = 0; g->preLit && i < g->numVertices; i++)
+        if (g->preLit[i] & 0xffffff || g->preLit[i] != g->preLit[0])
+            return 0;
+    return 1;
+}
+static void *atomic_render_timed(void *atomic);
 static void *atomic_render_inner(void *atomic)
+{
+    if (!p4_list_audit && !p4_light_audit)
+        return atomic_render_timed(atomic);
+    Geometry *g = *(Geometry **)((char *)atomic + ATOMIC_GEOMETRY);
+    char *frame = *(char **)((char *)atomic + ATOMIC_FRAME);
+    int skinned = g && SKIN_OF_GEOMETRY(g) != 0;
+    unsigned hits = sk_hits, recs = sk_records, key = sk_misses[0], twice = sk_misses[1], retry = sk_misses[2];
+    unsigned refused = sk_refused[0] + sk_refused[1] + sk_refused[2] + sk_refused[3], cpu = skin_cpu_verts;
+    sp_why = 97; /* ptanks, effects, capsule shadows: no list path asked */
+    LA_OPEN(la, shadow_shear_m ? LU_SHADOW : rtt_target ? LU_RTT : LU_BODY, atomic, g, frame ? p4r_003e9700(frame) : 0, 0);
+    void *r = atomic_render_timed(atomic);
+    if (skinned && li && sk_hits != hits)
+        LI(li_list(li->lit, g->mesh->numMeshes));
+    if (skinned && la.on) {
+        LA(LC_SKIN, sk_hits != hits ? LW_HIT : skin_cpu_verts != cpu ? LW_CPU : sk_misses[1] != twice ? LW_TWICE : sk_misses[2] != retry ? LW_P_CHURN :
+                    sk_misses[0] != key ? LW_KEY : sk_records != recs ? LW_NEW : LW_REFUSED);
+        LA_RES(sk_records != recs ? LR_RECORDED : sk_refused[0] + sk_refused[1] + sk_refused[2] + sk_refused[3] != refused ? LR_KEEP : LR_NONE);
+    }
+    LA_CLOSE(la);
+    return r;
+}
+#else
+#define atomic_render_timed atomic_render_inner
+#endif
+static void *atomic_render_timed(void *atomic)
 {
     if (!list_room_id(LK_3D, atomic, *(void **)((char *)atomic + ATOMIC_GEOMETRY), 0)) /* b325: the frame list is nearly full */
         return atomic;
@@ -4651,9 +4828,7 @@ static void *atomic_render_inner(void *atomic)
     /* shortcut: fill missing lighting on zero-prelit meshes; match other dynamic pipelines before changing their baked colours. */
     if ((g->flags & 0x20) && (g->preLit || (slim && slim->flags & GSF_PRELIT)) && g->morphTarget->normals) {
         prof_begin(PROF_ABLACK);
-        int black = slim ? (slim->flags & GSF_BLACK) != 0 : 1; /* b816: answered when it went slim */
-        for (int i = 0; !slim && i < g->numVertices; i++)
-            if (g->preLit[i] & 0xffffff) { black = 0; break; }
+        int black = slim ? (slim->flags & GSF_BLACK) != 0 : prelit_black(g); /* b816: answered when it went slim */
         if (black || p4_light_prelit) normals = g->morphTarget->normals;
         prof_end(PROF_ABLACK);
     }
@@ -4670,6 +4845,8 @@ static void *atomic_render_inner(void *atomic)
     if (p4_probe_flags & 8)
         normals = 0;
     CC_LIT(normals != 0);
+    if (!shadow_shear_m)
+        LI_DRAW(g, normals != 0);
     prof_begin(PROF_ALTM);
     const Matrix *model = p4r_003e9700(frame); /* RwFrameGetLTM: the matrix in the frame is out of date after a move */
     static Matrix sheared __attribute__((aligned(16)));
@@ -4689,26 +4866,16 @@ static void *atomic_render_inner(void *atomic)
         sphere_culled++;
         return CC_PATH(CP_CULL), atomic;
     }
-    if (p4_cull_far > 0 && g->numVertices >= p4_cull_min_vertices && atomic_far(g, model)) {
-        cull_far_atomics++;
-        cull_far_note(g);
-        return CC_PATH(CP_CULL), atomic;
-    }
-    /* b246 p4_cull_cover N (0 off): an atomic of at least p4_cull_min_vertices whose bounding sphere covers less than
-       N / 100000 of the view is not drawn. By size on the screen, not by depth, so far backdrops that are large stay.
-       b245 Heaven: dropping 16 far atomics by depth (three statues a few pixels tall behind the gate among them)
-       took the frame from 66.7 to 50.0 ms. */
-    if (p4_cull_cover > 0 && g->numVertices >= p4_cull_min_vertices && atomic_cover(g, model) * 100000.0f < (float)p4_cull_cover) {
-        cull_cover_atomics++;
-        return CC_PATH(CP_CULL), atomic;
-    }
     if (p4_tex_census) /* b394 */
         tex_census_atomic(g, model);
     /* b268: an env-mapped atomic needs its second pass right after it, so it skips the batched and prepared paths */
     prof_begin(PROF_AENV); /* b280: sections for the static atomic's way to its list (aenv aib afp asl) */
     unsigned p4s3 = P4_SUB_BEGIN(); /* b829: 0x114 the env test and light */
     int env = !shadow_shear_m && matfx_geometry_env(g);
-    int uv_anim = !shadow_shear_m && matfx_geometry_uv(g);
+    cutin_fits = 0;
+    if (p4_cutin_queue && !shadow_shear_m) /* issue #67: the cut-in panels take the material draw (cutin_fit.h) */
+        cutin_prepare(g, model);
+    int uv_anim = !shadow_shear_m && (matfx_geometry_uv(g) || cutin_fits);
     static SceneLight env_light_now;
     env_light = 0;
     if (env && normals && !g->preLit && p4_light_char) /* b633: its env pass takes the lit colour */
@@ -4729,6 +4896,18 @@ static void *atomic_render_inner(void *atomic)
         }
         if (!gs_restore(slim, 0))
             return atomic;
+    }
+    if (!env && uv_anim && p4_uv_list && !cutin_fits && !SKIN_OF_GEOMETRY(g) && matfx_geometry_uv_flat(g)) {
+        /* b848 p4_uv_list (mesh.h): a prepared list whose UV words are written each frame; no batch, memo or stand-in */
+        if (ib.count)
+            ib_flush();
+        prof_begin(PROF_ASL);
+        sl_uv_on = 1, sl_uv_n = 0;
+        int taken = sl_try_census(atomic, g, model, normals);
+        sl_uv_on = 0;
+        prof_end(PROF_ASL);
+        if (taken)
+            return CC_PATH(CP_LIST), atomic;
     }
     if (!env && !uv_anim) { /* b254 far_lod.h: repeated small scenery in one draw; far static scenery as one untextured mesh */
         int skinned = SKIN_OF_GEOMETRY(g) != 0;
@@ -4783,8 +4962,10 @@ static void *atomic_render_inner(void *atomic)
             CC_PATH(CP_ENVLIST);
             el_base++;
             prof_begin(PROF_ENVP);
+            LA_OPEN(la, LU_ENV, atomic, g, model, normals != 0);
             if (!el_try(g, g->morphTarget->normals, model, locked))
                 matfx_env_pass(g, g->morphTarget->verts, g->morphTarget->normals, model);
+            LA_CLOSE(la);
             P4_SUB_END(p4s3, 0x113);
             prof_end(PROF_ENVP);
             return atomic;
@@ -4820,6 +5001,7 @@ static void *atomic_draw(void *atomic, Geometry *g, char *frame, const Matrix *m
     churn_atomic_g = g, churn_atomic_locked = g->locked, churn_atomic_skinned = 0;
     const Skin *skin = SKIN_OF_GEOMETRY(g);
     const Hierarchy *hierarchy = HIERARCHY_OF_ATOMIC(atomic);
+    MB_NEED(hierarchy); /* b840 */
     if (skin && skin->skinToBone && hierarchy && hierarchy->matrices && !(hierarchy->flags & HIERARCHY_NO_MATRICES)) {
         /* b359: the env pass on the GE; b635: lit characters too (p4_matfx_env_ge_lit, the lit stream's normals serve both) */
         int env_ge = env && p4_matfx_env_ge && (!normals || p4_matfx_env_ge_lit) && g->morphTarget->normals;
@@ -4878,8 +5060,10 @@ static void *atomic_draw(void *atomic, Geometry *g, char *frame, const Matrix *m
     draw_geometry = 0;
     if (env) {
         prof_begin(PROF_ENVP);
+        LA_OPEN(la, LU_ENV, atomic, g, model, normals != 0);
         if (positions != g->morphTarget->verts || !el_try(g, env_normals, model, churn_atomic_locked))
             matfx_env_pass(g, positions, env_normals, model);
+        LA_CLOSE(la);
         prof_end(PROF_ENVP);
     }
     if (churn_atomic_skinned)
@@ -4961,6 +5145,75 @@ static void im3d_transform(const unsigned *pool)
     im3d_elements = (const unsigned char *)pool[1];
     im3d_stride = pool[2];
 }
+/* Issue #73: overworld MC shadows (FldShadow_ProjectTriangle) draw raw world floor triangles through
+   non-indexed Im3D (GU_TRIANGLES). In long corridors/streets those triangles stretch past the PSP GE's
+   4096-pixel XY guard band or behind the near plane, so the GE drops them whole on real hardware.
+   Clip crossing Im3D triangles against the near plane and GUARD band before sending to the GE. */
+static void im3d_draw_guarded(const Matrix *ltm, const Vertex3D *out, const unsigned short *idx, int count, int n)
+{
+    if (!p4_guard_clip || !guard_clip || !guard_code || count <= 0 || count > MAX_GUARDED || n < 3) {
+        int vtype = idx ? VT_3D : VT_3D & ~GU_INDEX_BITS;
+        draw_tested(GU_TRIANGLES, vtype, n, idx, out);
+        return;
+    }
+    Mat4 mvp;
+    guard_matrix_cached(mvp, ltm);
+    float near = *(float *)((char *)current_camera + CAMERA_NEAR) * 1.01f;
+    unsigned any = 0;
+    for (int i = 0; i < count; i++) {
+        float x = out[i].x, y = out[i].y, z = out[i].z;
+        float *c = guard_clip[i];
+        c[0] = x * mvp[0][0] + y * mvp[1][0] + z * mvp[2][0] + mvp[3][0];
+        c[1] = x * mvp[0][1] + y * mvp[1][1] + z * mvp[2][1] + mvp[3][1];
+        c[2] = x * mvp[0][2] + y * mvp[1][2] + z * mvp[2][2] + mvp[3][2];
+        c[3] = x * mvp[0][3] + y * mvp[1][3] + z * mvp[2][3] + mvp[3][3];
+        unsigned code = guard_outcode(c, near);
+        guard_code[i] = (unsigned char)code;
+        any |= code;
+    }
+    if (!any) {
+        int vtype = idx ? VT_3D : VT_3D & ~GU_INDEX_BITS;
+        draw_tested(GU_TRIANGLES, vtype, n, idx, out);
+        return;
+    }
+    static Vertex3D clip_buf[128];
+    int used = 0;
+    int vtype = VT_3D & ~GU_INDEX_BITS;
+    for (int t = 0; t + 2 < n; t += 3) {
+        int i0 = idx ? idx[t] : t;
+        int i1 = idx ? idx[t + 1] : t + 1;
+        int i2 = idx ? idx[t + 2] : t + 2;
+        unsigned c0 = guard_code[i0], c1 = guard_code[i1], c2 = guard_code[i2];
+        if (c0 & c1 & c2)
+            continue;
+        if (used + GUARD_OUT_MAX > (int)(sizeof clip_buf / sizeof *clip_buf)) {
+            Vertex3D *dst = sceGuGetMemory(used * sizeof *dst);
+            memcpy(dst, clip_buf, used * sizeof *dst);
+            draw_tested(GU_TRIANGLES, vtype, used, 0, dst);
+            used = 0;
+        }
+        if (!(c0 | c1 | c2)) {
+            clip_buf[used++] = out[i0];
+            clip_buf[used++] = out[i1];
+            clip_buf[used++] = out[i2];
+        } else {
+            ClipVertex tri[3];
+            int ix[3] = { i0, i1, i2 };
+            for (int k = 0; k < 3; k++) {
+                memcpy(tri[k].c, guard_clip[ix[k]], sizeof tri[k].c);
+                tri[k].v = out[ix[k]];
+                tri[k].n[0] = tri[k].n[1] = tri[k].n[2] = 0;
+            }
+            used += clip_triangle_guard(tri, near, clip_buf + used, 0, c0 | c1 | c2);
+        }
+    }
+    if (used > 0) {
+        Vertex3D *dst = sceGuGetMemory(used * sizeof *dst);
+        memcpy(dst, clip_buf, used * sizeof *dst);
+        draw_tested(GU_TRIANGLES, vtype, used, 0, dst);
+    }
+}
+
 static void im3d_draw(const unsigned *stash)
 {
     if (!list_room_id(LK_IM3D, (const void *)stash[1], 0, im3d_count)) /* b325 */
@@ -5019,8 +5272,12 @@ static void im3d_draw(const unsigned *stash)
         st_enable(GU_CULL_FACE, 1);
     }
     draw_site = DS_IM3D;
-    int vtype = idx ? VT_3D : VT_3D & ~GU_INDEX_BITS;
-    draw_tested(prims[type], vtype, n, idx, out);
+    if (prims[type] == GU_TRIANGLES) {
+        im3d_draw_guarded(ltm, out, idx, (int)count, n);
+    } else {
+        int vtype = idx ? VT_3D : VT_3D & ~GU_INDEX_BITS;
+        draw_tested(prims[type], vtype, n, idx, out);
+    }
     draw_site = DS_OTHER;
     if (cull_cards)
         st_enable(GU_CULL_FACE, 0);
@@ -5074,8 +5331,17 @@ void *func_003c9640(WorldSector *sector)
     sectors_drawn++;
     ib_before(0);
     prof_begin(PROF_SECTOR);
-    if (sector->numTriangles && sector->mesh && current_camera)
-        draw_meshes(sector->mesh, sector->vertices, sector->texCoords[0], sector->preLit, sector->numVertices, 0, 0, 0, 0);
+    if (sector->numTriangles && sector->mesh && current_camera) {
+        const unsigned char *world = (const unsigned char *)R32(0x8872e4);
+        unsigned wflags = world ? *(const unsigned *)(world + 8) : 0;
+        int modulate = (wflags & 0x40) != 0; /* rpWORLDMODULATEMATERIALCOLOR */
+        const V3 *normals = (wflags & 0x20) && sector->normals ? (const V3 *)sector->normals : 0; /* rpWORLDLIGHT */
+        cull_atomic_flags = -1; /* not an atomic: no class culling from the last atomic drawn */
+        draw_world_sector = 1;
+        LI(li_draw(LI_SECTOR, sector->mesh->numMeshes, !normals ? LI_UNLIT : sector->preLit ? LI_PRELIT : LI_PLAIN));
+        draw_meshes(sector->mesh, sector->vertices, sector->texCoords[0], sector->preLit, sector->numVertices, 0, modulate, normals, 0);
+        draw_world_sector = 0;
+    }
     prof_end(PROF_SECTOR);
     return sector;
 }
@@ -5190,7 +5456,11 @@ static unsigned caches_release_all(unsigned *lists, unsigned *proxies, unsigned 
    1 caches, 2 caches and groups, at the next frame. */
 int p4_pressure_flush = 300;
 int p4_pressure_flush_groups = 1;
+#ifdef P4_HW_PROFILE
 volatile int p4_flush_now = 0;
+#else
+#define p4_flush_now 0
+#endif
 unsigned p4_heap_short_total;
 extern unsigned p4_arena_fail_total;
 static unsigned pf_seen, pf_last, pf_next, pf_gap = 1800, pf_flushes;
@@ -5199,7 +5469,10 @@ static void pressure_flush_check(void)
 {
     extern volatile int p4_cache_flush_pending;
     if (p4_flush_now) {
-        pf_groups = p4_flush_now >= 2, p4_flush_now = 0;
+        pf_groups = p4_flush_now >= 2;
+#ifdef P4_HW_PROFILE
+        p4_flush_now = 0;
+#endif
         p4_cache_flush_pending = 1;
         p4_log("pressure flush: poked (groups %d)\n", pf_groups);
         return;
@@ -5256,6 +5529,7 @@ void p4_video_renderer_end(void)
     skip_debt_us = 0;
     skip_last_us = sceKernelGetSystemTimeLow();
     feedback_captured = 0;
+    feedback_dirty = 0, fb_dx0 = fb_dy0 = fb_dx1 = fb_dy1 = 0;
     texture_generation++, texture_epoch++;
     gu_dirty();
 }
@@ -5264,7 +5538,11 @@ void p4_video_renderer_end(void)
    it held: file reads (any thread), texture swizzles, mesh cache builds, skin builds, static list recording, CLUT8
    copies, 2D copies. "rest" is the frame minus those: the game's own work (parsing what it read, scripts) and the
    draw. What an offline pack could take off a load or a first appearance. 0: off. */
+#ifdef P4_HW_PROFILE
 int p4_hitch_ms = 0; /* 2026-11-30: off by default (PSP b560 tank battle: on 15.2 FPS, off 21.0; it logs over USB every slow frame); 50 to log */
+#else
+#define p4_hitch_ms 0
+#endif
 static void hitch_check(void)
 {
     extern unsigned p4_io_us, p4_io_bytes;
@@ -5288,11 +5566,17 @@ static void hitch_check(void)
 
 /* b584 memory audit: what each port cache holds now (bytes), next to memstat (heap by caller / game tag) and the
    arena census (p4_arena_sites). One line every 256 frames while p4_mem_audit is set. */
+#ifdef P4_HW_PROFILE
 int p4_mem_audit = 0;
+#endif
 /* b598 p4_rw_res_probe (poke, test): an entry in the RenderWare resource arena through the wrapped calls, as a path that
    instances would ask. 1: grow, two entries with a pattern, read back, freed; 2: the same with the growth refused (the
    wanted size far above the heap). The result line is logged; the poke resets itself. Run 2 first: 1 leaves 3.5 MB. */
+#ifdef P4_HW_PROFILE
 int p4_rw_res_probe = 0;
+#else
+#define p4_rw_res_probe 0
+#endif
 static void rw_res_probe(int mode);
 #ifdef P4_PGO_GEN
 volatile int p4_pgo_dump = 0; /* b606 (training build): a poke writes the counters so far to rwsky.gcda (main.c) */
@@ -5306,7 +5590,9 @@ void p4_mem_audit_report(void)
 #endif
     if (p4_rw_res_probe) {
         int mode = p4_rw_res_probe;
+#ifdef P4_HW_PROFILE
         p4_rw_res_probe = 0;
+#endif
         rw_res_probe(mode);
     }
     if (!p4_mem_audit)

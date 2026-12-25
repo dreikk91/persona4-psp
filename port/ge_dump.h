@@ -17,11 +17,11 @@ enum { GD_INIT = 0, GD_REGISTERS = 1, GD_VERTICES = 2, GD_INDICES = 3, GD_CLUT =
 
 typedef struct { unsigned ptr, size, arena; const unsigned char *mem; } GdPiece; /* mem 0: bytes in the arena */
 typedef struct { const void *src; unsigned size, tag, ptr; } GdSeen;
-enum { GD_SEEN = 16384, GD_RANGES = 64, GD_TARGETS = 32 };
+enum { GD_INIT_BYTES = 512 * 4, GD_SEEN = 16384, GD_RANGES = 64, GD_TARGETS = 32 };
 
 static struct {
     int stage, saved_pipeline;
-    unsigned init[512], cmd[256], clut[256], clut_bytes;
+    unsigned *init, cmd[256], *clut, clut_bytes; /* b856: init and clut on the heap (3 KB out of .bss) */
     unsigned char *cmds; unsigned ncmds, cmds_cap;
     unsigned char *arena; unsigned arena_used, arena_cap;
     GdPiece *pieces; unsigned npieces, pieces_cap;
@@ -332,7 +332,13 @@ static void gd_capture_init(void)
     static const unsigned char ranges[][2] = {{0x00, 0x02}, {0x10, 0x10}, {0x12, 0x28}, {0x2c, 0x33}, {0x36, 0x38},
         {0x42, 0x4D}, {0x50, 0x51}, {0x53, 0x58}, {0x5B, 0xB5}, {0xB8, 0xC3}, {0xC5, 0xD0}, {0xD2, 0xE9}, {0xEB, 0xEC},
         {0xEE, 0xEE}, {0xF0, 0xF6}, {0xF8, 0xF9}};
-    memset(gd.init, 0, sizeof gd.init);
+    if (!gd.init && !(gd.init = malloc(GD_INIT_BYTES)))
+        return;
+    if (!gd.clut && !(gd.clut = malloc(1024))) {
+        free(gd.init), gd.init = 0;
+        return;
+    }
+    memset(gd.init, 0, GD_INIT_BYTES);
     gd.offset = 0;
     for (int c = 0; c < 256; c++)
         gd.cmd[c] = (unsigned)c << 24 | (sceGeGetCmd(c) & 0xffffff);
@@ -515,14 +521,19 @@ static void gd_free(void)
 static void gd_record(unsigned start, unsigned end, unsigned display)
 {
     unsigned t0 = sceKernelGetSystemTimeLow();
-    gd.seen = calloc(GD_SEEN, sizeof *gd.seen);
+    gd.seen = gd.init ? calloc(GD_SEEN, sizeof *gd.seen) : 0;
     gd.failed = !gd.seen;
+    if (gd.failed) {
+        p4_log("GE dump: out of memory\n");
+        gd_free();
+        return;
+    }
     gd.bufsz = gd.ndrawn = gd.ntargets = gd.prims = gd.textures = gd.bytes_mem = 0;
     gd.vaddr = gd.init[5], gd.iaddr = gd.init[6], gd.offset = 0;
     unsigned ptr = 0;
-    gd_piece(ptr, 0, gd.init, sizeof gd.init);
-    gd.bufsz = sizeof gd.init;
-    gd_command(GD_INIT, sizeof gd.init, ptr);
+    gd_piece(ptr, 0, gd.init, GD_INIT_BYTES);
+    gd.bufsz = GD_INIT_BYTES;
+    gd_command(GD_INIT, GD_INIT_BYTES, ptr);
     if (gd.clut_bytes) {
         ptr = gd.bufsz;
         gd_piece(ptr, 0, gd.clut, gd.clut_bytes);

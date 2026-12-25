@@ -17,7 +17,11 @@
       taken back out of the list. Never while a list is being recorded (sl_recording, sk_recording, objects). Costs an
       interrupt per signal on the GE and CPU (a few us each; the log gives the count): read totals from mode 1. Needs
       the default pipeline (gated list); otherwise mode 2 acts as 1. 0: off. */
+#if defined(P4_HW_PROFILE) || defined(P4_LIGHT_PROF) /* b884: the light build has mode 1; its sections are not hooked for 2 */
 int p4_ge_prof = 0;
+#else
+#define p4_ge_prof 0
+#endif
 enum { GC_IMM, GC_LIST, GC_WORLD, GC_CLUMP, GC_SKIN, GC_ENV, GC_2D, GC_PTANK, GC_N };
 enum { GE_SIG_END = 0x100 }; /* the label of a frame's last signal */
 static void ge_cat_set(int c, int pop);

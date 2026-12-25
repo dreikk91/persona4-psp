@@ -13,6 +13,8 @@ own palette anyway). Hash = (hash ^ w) * 16777619 from 2166136261,
 check = (check * 33) ^ w from 5381. Each payload: u16 pw, u16 ph, then pw x ph indices.
 """
 import argparse
+import ctypes
+import functools
 import multiprocessing
 import struct
 import sys
@@ -21,6 +23,9 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from psp_clut import iso_files, ISO, DIST  # noqa: E402
+from psp_meshopt import load  # noqa: E402
+
+native = functools.cache(load)  # sprite_match.c
 
 PRESCALE_MIN = 256  # port/clut32.h p4_swz_prescale_min
 
@@ -68,44 +73,16 @@ def key_of(w, h, idx, pal):
     return hsh, check, w, h
 
 
-def distance(c, r, g, b, a):
-    # port/clut32.h swz_nearest: colour weighted by the brighter alpha, alpha counted double
-    ca = c >> 24
-    dr, dg, db, da = (c & 255) - r, (c >> 8 & 255) - g, (c >> 16 & 255) - b, ca - a
-    return ((2 * dr * dr + 4 * dg * dg + db * db) * (max(ca, a) + 8) >> 8) + 6 * da * da
-
-
 def prescale(w, h, idx, pal):
     from PIL import Image
     pw, ph = prescaled_size(w, h)
-    rgba = b''.join(struct.pack('<I', c) for c in pal)
-    src = Image.frombytes('RGBA', (w, h), b''.join(rgba[i * 4:i * 4 + 4] for i in idx))
-    out = src.resize((pw, ph), Image.Resampling.LANCZOS).tobytes()  # Pillow premultiplies RGBA for the filter
-    exact = {}
-    for i in range(255, -1, -1):
-        exact[pal[i]] = i
-    memo = {}
-    res = bytearray(pw * ph)
-    for y in range(ph):
-        sy = min(h - 1, (y * 2 + 1) * h // (2 * ph))
-        for x in range(pw):
-            centre = idx[sy * w + min(w - 1, (x * 2 + 1) * w // (2 * pw))]
-            r, g, b, a = out[(y * pw + x) * 4:(y * pw + x) * 4 + 4]
-            if a == 0 and pal[centre] >> 24 == 0:
-                res[y * pw + x] = centre
-                continue
-            c = r | g << 8 | b << 16 | a << 24
-            if pal[centre] == c:  # flat areas keep their own index
-                res[y * pw + x] = centre
-                continue
-            best = memo.get(c)
-            if best is None:
-                best = exact.get(c)
-                if best is None:
-                    best = min(range(256), key=lambda i: distance(pal[i], r, g, b, a))
-                memo[c] = best
-            res[y * pw + x] = best
-    return struct.pack('<HH', pw, ph) + bytes(res)
+    words = struct.pack('<256I', *pal)
+    src = Image.frombytes('P', (w, h), idx)
+    src.putpalette(words, 'RGBA')
+    out = src.convert('RGBA').resize((pw, ph), Image.Resampling.LANCZOS).tobytes()  # Pillow premultiplies RGBA for the filter
+    res = ctypes.create_string_buffer(pw * ph)
+    native().p4_sprite_match(out, idx, w, h, pw, ph, words, res)
+    return struct.pack('<HH', pw, ph) + res.raw
 
 
 def job(item):
@@ -139,6 +116,7 @@ def main():
     # By module name, not __main__: a frozen Prepare P4.exe does not rebuild __main__ in its pool workers
     # (same as psp_strips, b389).
     import psp_sprites
+    native()  # built before the workers look for it
     with multiprocessing.Pool(args.jobs) as pool:
         for n, (key, payload) in enumerate(pool.imap_unordered(psp_sprites.job, todo, chunksize=4), 1):
             rows[key] = payload

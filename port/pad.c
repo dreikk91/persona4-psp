@@ -2,6 +2,7 @@
 #include <pspctrl.h>
 #include <pspthreadman.h>
 #include <pspiofilemgr.h>
+#include <psputility_sysparam.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -106,6 +107,10 @@ static void route_apply(SceCtrlData *pad)
     }
 }
 
+/* PSP system confirm button (PSP_SYSTEMPARAM_ID_INT_BUTTON_SWAP: 0 = O confirm, 1 = X confirm).
+   Applied to physical controller reads only, before recorded routes and PSPLink pokes. */
+static int pad_swap_xo;
+
 static void pad_start(void)
 {
     static int started;
@@ -113,8 +118,25 @@ static void pad_start(void)
         started = 1;
         sceCtrlSetSamplingCycle(0);
         sceCtrlSetSamplingMode(PSP_CTRL_MODE_ANALOG);
+        int confirm = 1;
+        if (sceUtilityGetSystemParamInt(PSP_SYSTEMPARAM_ID_INT_BUTTON_SWAP, &confirm) == 0 && confirm == 0)
+            pad_swap_xo = 1;
         load_route();
     }
+}
+
+unsigned p4_pad_remap(unsigned buttons)
+{
+    pad_start();
+    if (!pad_swap_xo)
+        return buttons;
+    unsigned x = buttons & PSP_CTRL_CROSS, o = buttons & PSP_CTRL_CIRCLE;
+    buttons &= ~(PSP_CTRL_CROSS | PSP_CTRL_CIRCLE);
+    if (x)
+        buttons |= PSP_CTRL_CIRCLE;
+    if (o)
+        buttons |= PSP_CTRL_CROSS;
+    return buttons;
 }
 
 /* the route's buttons now, for the movie player (it reads the pad itself): a recorded START that skipped a movie
@@ -136,6 +158,7 @@ int scePadRead(int port, int slot, unsigned char *out)
     if (port != 0)
         return 0;
     sceCtrlPeekBufferPositive(&pad, 1);
+    pad.Buttons = p4_pad_remap(pad.Buttons);
     if (p4_route_go) {
         void p4_log(const char *fmt, ...);
         p4_route_go = 0;

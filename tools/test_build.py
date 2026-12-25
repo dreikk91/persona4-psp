@@ -38,7 +38,7 @@ class SourceBuildTests(unittest.TestCase):
         self.archive = self.folder / 'upstream.zip'
         with zipfile.ZipFile(self.archive, 'w') as archive:
             archive.writestr(f'Persona4-Decompilation-{builder.UPSTREAM_COMMIT}/src/test.c', 'source')
-        self.config = dict(version=2, mode='source-build', build=164, audio_streams=17375, movies=23,
+        self.config = dict(version=2, mode='source-build', build=164, audio_streams=17322, movies=21,
                            source_sha256={'port/main.c': builder.digest(source)},
                            upstream=dict(commit=builder.UPSTREAM_COMMIT, url=builder.UPSTREAM_URL,
                                          tree_sha256=builder.tree_digest(self.archive)))
@@ -106,6 +106,16 @@ class SourceBuildTests(unittest.TestCase):
         builder.save_json(release / 'manifest.json', manifest)
         with self.assertRaisesRegex(ValueError, 'manifest is incomplete'):
             builder.validate_result(release, 164)
+
+    def test_build_tools_bring_what_they_import(self):
+        """the players' workspace holds only BUILD_TOOLS: a tool imported at the top of one has to be in it"""
+        import ast
+        tools = Path(builder.__file__).parent
+        for name in builder.BUILD_TOOLS:
+            for node in ast.parse((tools / f'{name}.py').read_text(encoding='utf-8')).body:
+                for module in [a.name for a in node.names] if isinstance(node, ast.Import) else [node.module] if isinstance(node, ast.ImportFrom) else []:
+                    if (tools / f'{module}.py').is_file():
+                        self.assertIn(module, builder.BUILD_TOOLS, name)
 
     def test_changed_source_is_rejected_before_compiler(self):
         (self.bundle / 'source/port/main.c').write_text('changed')

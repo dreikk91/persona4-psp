@@ -97,6 +97,7 @@ P4_HOT static void ib_flush(void)
     }
     ib_flushing = 0;
 }
+static int ib_pending(void) { return ib.count || ib_run_g; }
 /* before anything other than atomic g is drawn (g 0: not an atomic) */
 static void ib_before(const Geometry *g)
 {
@@ -231,7 +232,11 @@ static int fp_owns_material(const Material *material)
     size_t offset = (size_t)material - (size_t)fp_slots;
     return fp_slots && offset < FP_SLOTS * sizeof *fp_slots && offset % sizeof *fp_slots == offsetof(FarProxy, material);
 }
-static struct FpAtomic { const void *atomic; unsigned char far; } *fp_atomic; /* heap: .bss is full */
+static struct FpAtomic { const void *atomic; unsigned sig; unsigned char far; } *fp_atomic; /* heap: .bss is full */
+/* b858 p4_fp_stable: a stand-in is built only for a signature this atomic also had the last time it was drawn far. A lit
+   atomic that moves or turns every frame (Heaven's floating decor while running) changed its key on every draw, so
+   every draw was a build (s857: 43 draws 43 builds, ~7 ms each) and no stand-in was ever drawn twice. 0: as b857. */
+int p4_fp_stable = 1;
 static unsigned fp_drawn, fp_builds, fp_refused_build, fp_bytes, fp_meshes_saved;
 static unsigned fp_why[6]; /* refused: 0 lit/skinned, 1 alpha, 2 texture kind, 3 memory, 4 one mesh, 5 too big */
 
@@ -451,7 +456,7 @@ static int fp_build(FarProxy *e, const Geometry *g, const Matrix *model, const V
     return 1;
 }
 static unsigned fp_churn;
-static FarProxy *fp_find(const Geometry *g, const Matrix *model, const V3 *normals)
+static FarProxy *fp_find(struct FpAtomic *a, const Geometry *g, const Matrix *model, const V3 *normals)
 {
     if (!fp_slots && !(fp_slots = calloc(FP_SLOTS, sizeof *fp_slots)))
         return 0;
@@ -474,6 +479,12 @@ static FarProxy *fp_find(const Geometry *g, const Matrix *model, const V3 *norma
     }
     if (!spare)
         return 0;
+    if (p4_fp_stable && a->sig != sig) { /* b858: not built until the key holds from one draw to the next */
+        a->sig = sig;
+        LA_COUNT(LC_FAR, LW_KEY);
+        fp_churn++;
+        return 0;
+    }
     /* at most 2 builds a frame; more than 64 in 64 frames (a key that keeps changing: a flickering light, a turning
        model) stops building for 256 frames. Until built, the atomic is drawn as usual. */
     static unsigned window, window_builds, frame_seen, frame_builds, paused_until;
@@ -482,6 +493,7 @@ static FarProxy *fp_find(const Geometry *g, const Matrix *model, const V3 *norma
     if (cache_frame - window >= 64)
         window = cache_frame, window_builds = 0;
     if (cache_frame < paused_until || frame_builds >= 2) {
+        LA_COUNT(LC_FAR, cache_frame < paused_until ? LW_P_CHURN : LW_P_BUDGET);
         fp_churn++;
         return 0;
     }
@@ -515,13 +527,14 @@ P4_HOT static int fp_try(const void *atomic, const Geometry *g, const Matrix *mo
         fp_why[0]++;
         return 0;
     }
-    FarProxy *e = fp_find(g, model, normals);
+    FarProxy *e = fp_find(&fp_atomic[slot], g, model, normals);
     if (!e)
         return 0;
     if (!sl_try((const char *)atomic + 1, &e->fake, model, 0)) { /* b262: a prepared list too */
         draw_geometry = 0;
         draw_meshes(&e->header.h, e->pos, 0, e->prelit, e->vertices, model, 0, 0, p4_guard_sphere ? g->morphTarget->sphere : 0);
     }
+    LA_COUNT(LC_FAR, LW_HIT);
     fp_drawn++;
     fp_meshes_saved += g->mesh->numMeshes - 1;
     return 1;

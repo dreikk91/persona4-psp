@@ -67,9 +67,9 @@ DEFAULTS.update(p4_world_box_vfpu=1, p4_world_codes=1, p4_world_gnear=0, p4_worl
 DEFAULTS.update(p4_sphere_repair=2, p4_sphere_cull=0, p4_guard_trace_nv=0, guard_trace_left=0)  # b701-b706
 DEFAULTS.update(p4_sphere_double=0, p4_ge_prof=0)  # b711
 DEFAULTS.update(p4_col_plane=1, p4_col_uniform=1, p4_col_grid_min=96)
-DEFAULTS.update(p4_move_census=1, p4_sl_guard_still=3, p4_guard_safe=0, p4_guard_runs=0, p4_world_still=2, p4_world_still_check=0, p4_world_still_gate_test=0, p4_flush_now=0, p4_world_inplace=1, p4_guard_batch=0, p4_matfx_env_lit_vfpu=1)  # b740-b741  # b732 collision subset: plane rejection, non-uniform matrices to RW
+DEFAULTS.update(p4_move_census=1, p4_list_still=3, p4_guard_safe=0, p4_guard_runs=0, p4_world_still=2, p4_world_still_check=0, p4_world_still_gate_test=0, p4_flush_now=0, p4_world_inplace=1, p4_guard_batch=0, p4_matfx_env_lit_vfpu=1)  # b740-b741  # b732 collision subset: plane rejection, non-uniform matrices to RW
 DEFAULTS.update(p4_exp_no_world=0, p4_world_inside_list=0, p4_cov_census=0, p4_skin_instances=0, p4_skin_rtt_list=0)  # b760-b761 experiment/flat-render: world packs off for an A/B in one boot
-DEFAULTS.update(p4_world_fast=1, p4_still_why=0, p4_world_still_tol=0)  # b820 p4_world_still_tol, b819 p4_still_why; b811: world keep fast replay (static_pack_fast); b815 on
+DEFAULTS.update(p4_world_batch=1, p4_world_fast=1, p4_still_why=0, p4_world_still_tol=0)  # b820 p4_world_still_tol, b819 p4_still_why; b811: world keep fast replay (static_pack_fast); b815 on
 DEFAULTS.update(p4_static_group_trim=1536, p4_static_group_trim_idle=300)  # b763 group trim under arena pressure; b773 default 1536
 DEFAULTS.update(p4_group_scene=30, p4_group_scene_all=0, p4_group_scene_check=0)  # b766 scene-boundary group release; b773 default 30
 DEFAULTS.update(p4_sl_record_budget=2000)  # b773 per-frame list recording budget (us); b775 default 2000 (+ guard_still 3)

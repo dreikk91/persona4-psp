@@ -1,3 +1,8 @@
+/* b847 p4_world_hot: every LTM write bumps its frame's slot (a hash of the frame's address), so a world entry whose slot
+   did not change since its last full matrix compare can trust that its frame's LTM is the same without reading it */
+unsigned short p4_ltm_slot[1024]; /* 2 KB (b855): .bss ends below the PS2 data at 0x759A00 */
+#define LTM_SLOT(f) (((unsigned)(f) >> 5 ^ (unsigned)(f) >> 16) & 1023)
+#define LTM_TOUCH(f) (p4_ltm_slot[LTM_SLOT(f)]++)
 /* Bones and animation (moved from rwsky.c, b322; included once, at the same place): RpHAnimHierarchy
    UpdateMatrices in C, NaN and equal-key fixes, look-at, bone-update decisions (anim cull/far), AddAnimTime with
    the held steps, lazy animation, key maps, anim tracks, the pose trace. */
@@ -6,7 +11,12 @@
    28 rootParentOffset, 32 currentAnim. Interpolator: 36 frame size, 60 keyFrameToMatrixCB, 76 first frame (quat at
    +8, translation at +24). Frame: 3 private flags, 4 parent, 8 dirty link, 16 modelling, 80 ltm, 160 root.
    b141 Heaven: 9 calls, 0.64 Mcycles. p4_hanim_c 1 uses this; p4_hanim_check compares it with the original. */
-int p4_hanim_c = 1, p4_hanim_check = 0;
+int p4_hanim_c = 1;
+#ifdef P4_HW_PROFILE
+int p4_hanim_check = 0;
+#else
+#define p4_hanim_check 0
+#endif
 /* b188: the bone multiplies of p4_hanim_update on the VFPU (multiply_vfpu, flags as RwMatrixMultiply sets them);
    an unaligned matrix falls back to RwMatrixMultiply and is counted. b142 found this update memory-bound (~3 data
    misses a bone), so the gain is unproven until a device A/B. p4_hanim_c is chosen in hanim_update_now since b188:
@@ -18,58 +28,11 @@ int p4_hanim_update(unsigned *h);
    next drawn frame rebuilds them from the animation, whose time still advances (RtAnimInterpolatorAddAnimTime is not
    this). Callers reach the original as p4r_00397c40. */
 int p4_frameskip_bones = 1;
-/* b785 p4_look_skip (census FIXES in mdlAdvanceLayer): the look-at pose (mdlUpdateHierarchyPose) is not run in a tick
-   frameskip leaves undrawn, as the plain bone update is not (p4_frameskip_bones). It slerps the kept look rotation
-   toward the target by blend each call (b192), so the next drawn call steps 1 - (1 - blend)^(n + 1) for the n calls
-   it owes: the head turns as fast. s784 entrance floor 1 (profiled): 19 look-at poses a frame, 2.3 M cycles, about
-   half of them in undrawn ticks. 0: every tick, as the game. */
-int p4_look_skip = 0;
-/* look_skipped, look_caught_up: declared in rwsky.c */
-enum { LOOK_OWED = 64 };
-static struct { const void *look; unsigned char owed; } look_owed[LOOK_OWED];
-static int look_slot(const void *look, int make)
-{
-    unsigned h = ((unsigned)look >> 4) * 2654435761u >> 26, i = h;
-    do {
-        if (look_owed[i].look == look)
-            return (int)i;
-        if (!look_owed[i].look) {
-            if (!make)
-                return -1;
-            look_owed[i].look = look;
-            look_owed[i].owed = 0;
-            return (int)i;
-        }
-        i = (i + 1) & (LOOK_OWED - 1);
-    } while (i != h);
-    return -1;
-}
-/* 0: skip this call (owed for later); 1: run it, *keep = the blend to put back after it (p4_look_end) */
+/* census FIXES in mdlAdvanceLayer call these around the look-at pose (mdlUpdateHierarchyPose): it runs every tick, as
+   the game. (b785 p4_look_skip, skipping it in undrawn ticks: removed, no gain; the hooks stay until the census is rebuilt.) */
 int p4_look_begin(unsigned char *look, float *keep)
 {
-    float *blend = (float *)(look + 4);
-    *keep = *blend;
-    if (!p4_look_skip)
-        return 1;
-    if (skip_frame && p4_frameskip_bones && (*(unsigned short *)look & 0x4000)) {
-        int s = look_slot(look, 1);
-        if (s >= 0 && look_owed[s].owed < 8) {
-            look_owed[s].owed++;
-            look_skipped++;
-            return 0;
-        }
-        return 1;
-    }
-    int s = look_slot(look, 0);
-    if (s >= 0 && look_owed[s].owed) {
-        float b = *keep, k = 1.0f - b, r = k;
-        for (int n = look_owed[s].owed; n > 0; n--)
-            r *= k;
-        if (b > 0.0f && b < 1.0f)
-            *blend = 1.0f - r;
-        look_owed[s].owed = 0;
-        look_caught_up++;
-    }
+    *keep = *(float *)(look + 4);
     return 1;
 }
 void p4_look_end(unsigned char *look, float keep) { *(float *)(look + 4) = keep; }
@@ -124,7 +87,11 @@ static void hanim_note(const void *h)
    skinning; b181 took it for a part the game parks). Right after each hierarchy update, the first node whose matrix
    is beyond 1e7: its interpolated frame (q, t), both keys (time, q, t), the interpolator's time, the node's flags and
    whether its local matrix or its parent is the bad one. One line per hierarchy and state change, 24 at most. */
+#ifdef P4_HW_PROFILE
 int p4_head_trace = 0;
+#else
+#define p4_head_trace 0
+#endif
 static unsigned head_trace_logged;
 static const void *head_trace_last[16];
 static int head_trace_node[16];
@@ -438,21 +405,18 @@ void func_00415bc0(void *out, void *in1, void *in2, float time, void *data)
 }
 /* b171: bone-matrix updates by what the frame draws. A hierarchy whose skin is drawn (skin_bones) is "skinned"; its
    last drawn tick and clip w are kept. p4_anim_cull: a skinned hierarchy not drawn in the last 2 ticks is not updated;
-   skin_bones rebuilds its matrices when it is drawn again. p4_anim_far: one last drawn farther than p4_anim_far_depth
-   is updated every p4_anim_far_step ticks and drawn with the older matrices in between. Hierarchies never drawn as
-   skins (rigid parts on bone frames) always update. The counters run with both off: what each would save. */
-/* 2026-11-18: p4_anim_far off by the user's choice: in the Margaret dialogue every character (Margaret too) is past 500, and
-   an update every 2nd tick on top of frameskip's every 2nd drawn tick made her visibly less smooth (b366 A/B: ~0.3 ms CPU). */
-int p4_anim_cull = 0, p4_anim_far = 0, p4_anim_far_step = 2; /* b173: far on (b172 class, by eye: fine) */
-float p4_anim_far_depth = 500.0f;
+   skin_bones rebuilds its matrices when it is drawn again. Hierarchies never drawn as skins (rigid parts on bone
+   frames) always update. The counters run with it off: what it would save. (b173-b366 p4_anim_far, fewer updates of
+   far characters, removed: visibly less smooth, ~0.3 ms CPU.) */
+int p4_anim_cull = 0;
 enum { ANIM_STATES = 128 };
-typedef struct { const void *h, *matrices, *interp; int nodes; unsigned drawn, updated, advanced, moved, used[8]; float depth, pending, at[3]; unsigned char stale, skinned; } AnimState;
+typedef struct { const void *h, *matrices, *interp; int nodes; unsigned drawn, updated, used[8]; float depth, pending; unsigned char stale, skinned; } AnimState;
 static AnimState anim_state[ANIM_STATES];
 /* b228: each state's interpolator in an array of its own. AddAnimTime looked an interpolator up by scanning the
    128 states (80 bytes each, a cache line apiece), ~10k cycles a call, ~100 calls a drawn tick, most of them for
    interpolators that are no character's (UV animations): kadd minus its interpolation was ~1.2 Mcycles a frame. */
 static const void *anim_interp_of[ANIM_STATES];
-static unsigned anim_updates, anim_unskinned, anim_unseen, anim_far_due, anim_culled, anim_far_skipped, anim_lazy, anim_full;
+static unsigned anim_updates, anim_unskinned, anim_unseen, anim_culled, anim_lazy, anim_full;
 static unsigned anim_draws, anim_depth_bins[6];
 static float anim_depth_max;
 extern unsigned p4_anim_tick;
@@ -474,20 +438,6 @@ static AnimState *anim_find(const void *h)
     anim_full++;
     return 0;
 }
-/* b175: the bone matrices carry the character's place in the world; held while it walked, the body lagged a step
-   behind its shadow on every other tick (b174 Heaven: "my character doubles"). Only a character whose model has not
-   moved for 8 ticks is held. */
-static unsigned anim_moving_kept;
-static int anim_far_hold(const AnimState *s)
-{
-    if (!p4_anim_far || !(s->depth > p4_anim_far_depth) || p4_anim_tick - s->updated >= (unsigned)p4_anim_far_step)
-        return 0;
-    if (p4_anim_tick - s->moved < 8) {
-        anim_moving_kept++;
-        return 0;
-    }
-    return 1;
-}
 static int hanim_update_now(void *hierarchy);
 static void anim_drawn(const void *hierarchy)
 {
@@ -497,7 +447,7 @@ static void anim_drawn(const void *hierarchy)
     anim_draws++;
     s->skinned = 1;
     s->drawn = p4_anim_tick;
-    if (s->stale && !anim_far_hold(s)) {
+    if (s->stale) {
         prof_begin(PROF_KMAT);
         hanim_update_now((void *)hierarchy);
         prof_end(PROF_KMAT);
@@ -510,16 +460,8 @@ static void anim_seen_at(const void *hierarchy, float depth, const Matrix *model
     AnimState *s = anim_find(hierarchy);
     if (!s)
         return;
+    (void)model;
     s->depth = depth;
-    if (model) {
-        const float *at = &model->pos.x;
-        float d = 0;
-        for (int k = 0; k < 3; k++)
-            d += fabsf(at[k] - s->at[k]), s->at[k] = at[k];
-        if (d > 0.01f)
-            s->moved = p4_anim_tick;
-    } else
-        s->moved = p4_anim_tick;
     s->interp = (const void *)((const unsigned *)hierarchy)[8]; /* the hierarchy's interpolator (hanim_sanitize) */
     anim_interp_of[s - anim_state] = s->interp;
     static const float edge[5] = { 250, 500, 1000, 2000, 4000 };
@@ -532,13 +474,11 @@ static void anim_seen_at(const void *hierarchy, float depth, const Matrix *model
 }
 void p4_anim_report(void)
 {
-    p4_log("anim cull %d far %d depth %d step %d: updates %u unskinned %u unseen %u far_due %u culled %u far_skipped %u moving_kept %u lazy %u draws %u full %u\n",
-           p4_anim_cull, p4_anim_far, (int)p4_anim_far_depth, p4_anim_far_step, anim_updates, anim_unskinned, anim_unseen, anim_far_due,
-           anim_culled, anim_far_skipped, anim_moving_kept, anim_lazy, anim_draws, anim_full);
-    anim_moving_kept = 0;
+    p4_log("anim cull %d: updates %u unskinned %u unseen %u culled %u lazy %u draws %u full %u\n",
+           p4_anim_cull, anim_updates, anim_unskinned, anim_unseen, anim_culled, anim_lazy, anim_draws, anim_full);
     p4_log("anim depth of drawn skins <250 %u <500 %u <1000 %u <2000 %u <4000 %u more %u max %d\n", anim_depth_bins[0], anim_depth_bins[1],
            anim_depth_bins[2], anim_depth_bins[3], anim_depth_bins[4], anim_depth_bins[5], (int)anim_depth_max);
-    anim_updates = anim_unskinned = anim_unseen = anim_far_due = anim_culled = anim_far_skipped = anim_lazy = anim_draws = anim_full = 0;
+    anim_updates = anim_unskinned = anim_unseen = anim_culled = anim_lazy = anim_draws = anim_full = 0;
     memset(anim_depth_bins, 0, sizeof anim_depth_bins);
     anim_depth_max = 0;
     { void bone_census_report(void); bone_census_report(); }
@@ -548,7 +488,11 @@ void p4_anim_report(void)
    atomic). Live: those and their ancestors (RpHAnim node flags: 2 push the parent, 1 pop it). Dead: the rest, which
    neither the interpolation nor the matrix build would need. A count only: the game may still read a dead node's
    matrix (effects on frames, mdlCopyIndexedMatrix), so nothing is skipped. */
+#ifdef P4_HW_PROFILE
 int p4_bone_census = 0;
+#else
+#define p4_bone_census 0
+#endif
 static void bone_census_note(const void *hierarchy, const unsigned *used)
 {
     AnimState *st = anim_find(hierarchy);
@@ -618,12 +562,12 @@ KInterp p4_interp_pick(KInterp cb)
 }
 
 /* AddAnimTime (RtAnimInterpolatorAddAnimTime). The interpolate callback is swapped for the call (a pointer at +0x44);
-   p4_anim_far_kadd: the interpolator of a hierarchy held by p4_anim_far (or culled by p4_anim_cull) keeps its time
-   step for later and is advanced by the sum when it is due. */
+   p4_anim_far_kadd: the interpolator of a hierarchy culled by p4_anim_cull keeps its time step for later and is
+   advanced by the sum when it is due. */
 int p4_anim_far_kadd = 1;
 /* b201 p4_anim_skip_kadd: in a tick frameskip leaves undrawn the bones are not updated (p4_frameskip_bones), so the
    interpolated pose of a drawn skinned character is not used either: its time step is kept and added with the drawn
-   tick's (at most a second kept back), as p4_anim_far_kadd does for far characters. Layer time and the animation's
+   tick's (at most a second kept back), as p4_anim_far_kadd does for culled characters. Layer time and the animation's
    callbacks then move on the drawn tick, at most 2 ticks late. */
 int p4_anim_skip_kadd = 1;
 static unsigned kadd_calls, kadd_mapped, kadd_held, kadd_skip_held, kadd_near_end;
@@ -637,48 +581,21 @@ static AnimState *anim_by_interp(const void *interp)
             return &anim_state[i];
     return 0;
 }
-/* b202 p4_anim_lazy: in a tick frameskip leaves undrawn a layer's own interpolators (its hierarchy's currentAnim and
-   its rebase input, inside mdlAdvanceLayer) only move their clock. RtAnim's AddAnimTime adds the step, walks the key
-   stream up to the new time and interpolates every node; walk and interpolation depend on the final time alone, so
-   both wait for the first reader. A step that crosses the callback time or loops takes the retail call. The layer
-   blend and the rebase of such a tick read the frames, so they are recorded and replayed after the interpolation.
-   Readers that materialise: the bone update (hanim_update_now), look-at, a blend or rebase outside a deferral and the
-   RtAnim calls SubAnimTime, SetCurrentAnim, Blend, Destroy. A retail AddAnimTime catches the walk up by itself.
-   0 off, 1 undrawn ticks, 2 every tick (PPSSPP test: same picture). p4_anim_lazy_check: a copy of each deferred
-   interpolator runs the retail calls and is compared when materialised. */
-/* b410: off. PPSSPP at PSP speed (p4_slow_us 35000), Margaret route, ANIMTRACE: with lazy on, one-shot clips wrapped back to
-   their start for a few frames before the game switched them (16 times; Margaret lifts the book, finishes and bends
-   again, as seen on the PSP); lazy off (native on or off): 0. Its poses were exact (lazy_check 0 diffs): what it defers
-   in an undrawn tick (the key walk) delays the game noticing the clip end. b366 PSP: lazy saved ~1 ms CPU. */
-int p4_anim_lazy = 0, p4_anim_lazy_check = 0;
+/* b202-b410 p4_anim_lazy (interpolators of undrawn ticks moved only their clock, the key walk waited for a reader):
+   removed, it delayed the game noticing a clip's end (one-shot clips wrapped to their start, Margaret's book lift).
+   Its census FIXES hooks stay as no-ops below until the census is rebuilt. p4_anim_lazy_check 1: p4_anim_native and
+   the tracks run retail on a copy and compare. */
+#ifdef P4_HW_PROFILE
+int p4_anim_lazy_check = 0;
+#else
+#define p4_anim_lazy_check 0
+#endif
 int p4_anim_native = 1; /* b204: plain AddAnimTime steps in C (func_003d5bc0) */
 static unsigned native_adds, retail_adds;
-enum { LAZY_SLOTS = 128 }; /* b203: material UV interpolators too */
-typedef struct { char *ip, *first, *layer, *input, *rotation, *clone; unsigned stamp; float blend; } LazyAnim;
-static LazyAnim lazy_slot[LAZY_SLOTS];
-static const void *lazy_ip[LAZY_SLOTS]; /* b228: lazy_slot[i].ip, scanned instead of the 32-byte slots */
-static int lazy_used, lazy_paused;
-static char *lazy_cur, *lazy_input, *lazy_replay_input;
-static unsigned lazy_deferred, lazy_refused, lazy_blends, lazy_rebases, lazy_materialized, lazy_obsolete, lazy_full, lazy_checks, lazy_diffs;
+static unsigned lazy_checks, lazy_diffs;
 int func_003d5bc0(void *interpolator, float time);
 unsigned p4_mdlBlendAnimInterpolators(void *destination, void *first, void *second, float blend);
 void p4_mdlRebaseLayerPose(void *layer);
-static LazyAnim *lazy_find(const void *ip)
-{
-    if (!lazy_used || !ip)
-        return 0;
-    for (int i = 0; i < LAZY_SLOTS; i++)
-        if (lazy_ip[i] == ip)
-            return &lazy_slot[i];
-    return 0;
-}
-static void lazy_drop(LazyAnim *e)
-{
-    free(e->clone);
-    memset(e, 0, sizeof *e);
-    lazy_ip[e - lazy_slot] = 0;
-    lazy_used--;
-}
 /* b204: the node of every key, once per animation. SetCurrentAnim (3d5840) gives node i keys i and i + n, so key k < 2n
    belongs to node k mod n, and a later key to the node of its previous key. The walk checks each answer (the node's
    second key must be the previous key) and searches as retail does when it is wrong, so a stale map costs time only. */
@@ -762,71 +679,23 @@ static void lazy_interpolate(char *ip)
 #include "anim_tracks.h"
 static int lazy_bytes(const char *ip) { return 0x4c + *(int *)(ip + 0x2c) * *(int *)(ip + 0x24); }
 static int lazy_compare(const char *ip, const char *clone);
-void p4_anim_materialize(void *interp)
+/* census FIXES hooks of b202's p4_anim_lazy (mdlAdvanceModel, mdlAdvanceAnimControl, mdlBlendAnimInterpolators,
+   mdlRebaseLayerPose, mdlUpdateHierarchyPose): nothing is deferred, so nothing is recorded (0: the caller goes on) */
+void p4_anim_lazy_scope(void *cur, void *input) { (void)cur, (void)input; }
+void p4_anim_lazy_materials(int begin) { (void)begin; }
+int p4_anim_lazy_blend(void *destination, void *first, void *second, float blend)
 {
-    LazyAnim *e = lazy_find(interp), copy;
-    if (!e)
-        return;
-    copy = *e;
-    e->clone = 0;
-    lazy_drop(e); /* first: the replays below may reach this interpolator again */
-    lazy_materialized++;
-    if (!anim_track_step(copy.ip)) {
-        lazy_walk(copy.ip);
-        lazy_interpolate(copy.ip);
-    }
-    if (copy.clone) { /* the header's callbacks may hold the profiler's trampoline: lazy_compare skips them */
-        lazy_compare(copy.ip, copy.clone);
-        free(copy.clone);
-    }
-    if (copy.first) {
-        p4_anim_materialize(copy.first);
-        p4_mdlBlendAnimInterpolators(copy.ip, copy.first, copy.ip, copy.blend);
-    }
-    if (copy.layer) {
-        p4_anim_materialize(copy.input);
-        p4_anim_materialize(copy.rotation);
-        lazy_replay_input = copy.input; /* the rebase's own AddAnimTime of its input happened when it was recorded */
-        p4_mdlRebaseLayerPose(copy.layer);
-        lazy_replay_input = 0;
-    }
+    (void)destination, (void)first, (void)second, (void)blend;
+    return 0;
 }
-/* the frames are rebuilt from the keys by the caller: what was waiting is obsolete */
-static void lazy_obsolete_now(const void *ip)
+int p4_anim_lazy_rebase(void *layer, void *cur, void *input, void *rotation, int active, float step)
 {
-    LazyAnim *e = lazy_find(ip);
-    if (e)
-        lazy_obsolete++, lazy_drop(e);
+    (void)layer, (void)cur, (void)input, (void)rotation, (void)active, (void)step;
+    return 0;
 }
-/* census FIXES around mdlAdvanceLayer in mdlAdvanceModel: this layer's interpolators, or 0 after it */
-void p4_anim_lazy_scope(void *cur, void *input)
-{
-    int on = cur && (p4_anim_lazy == 2 || (p4_anim_lazy == 1 && skip_frame && p4_frameskip_bones));
-    lazy_cur = on ? cur : 0;
-    lazy_input = on ? input : 0;
-}
-/* b203: around mdlAdvanceAnimControl (census FIXES) every interpolator it steps is the material UV animation's own;
-   in an undrawn tick their apply (func_003d7cf0, the material's UV matrices) is left out too: nothing draws them, and
-   the drawn tick steps and applies again. 2 = the test mode: the apply runs and materialises. */
-static int lazy_all;
-void p4_anim_lazy_materials(int begin)
-{
-    lazy_all = !begin ? 0 : p4_anim_lazy == 2 ? 2 : p4_anim_lazy == 1 && skip_frame && p4_frameskip_bones;
-}
-static int lazy_owned(const void *ip) { return !lazy_paused && ip && (lazy_all || ip == lazy_cur || ip == lazy_input); }
-static unsigned lazy_uv_skipped;
-void *func_003d8130(void *material, int slot); /* the material's UV interpolator, slot 0 or 1 */
+void p4_anim_lazy_pause(void *cur, int pause) { (void)cur, (void)pause; }
 int p4r_003d7cf0(void *material);
-int func_003d7cf0(void *material) /* RpMaterialUVAnimApplyUpdate: UV matrices from both slots' frames */
-{
-    if (lazy_all == 1) {
-        lazy_uv_skipped++;
-        return 1;
-    }
-    p4_anim_materialize(func_003d8130(material, 0));
-    p4_anim_materialize(func_003d8130(material, 1));
-    return p4r_003d7cf0(material);
-}
+int func_003d7cf0(void *material) { return p4r_003d7cf0(material); } /* RpMaterialUVAnimApplyUpdate (b203 kept it here) */
 /* an AddAnimTime step where retail fires no callback (3d5bc0 start), does not loop (3d5c30) and has a next key:
    then it is the clock, the walk and the interpolation only; *t is the new time */
 static int add_plain_at(char *ip, float time, float *t, int restart)
@@ -851,90 +720,14 @@ static int lazy_compare(const char *ip, const char *clone) /* time, next key and
                *(unsigned *)(ip + at), *(unsigned *)(clone + at), (int)(*(float *)(ip + 4) * 1000), *(int *)(ip + 0x2c), *(int *)(ip + 0x24));
     return at < 0;
 }
-static int lazy_defer(char *ip, float time)
-{
-    float t;
-    if (!add_plain(ip, time, &t))
-        return 0;
-    LazyAnim *e = lazy_find(ip);
-    if (!e) {
-        for (int i = 0; i < LAZY_SLOTS && !e; i++)
-            if (!lazy_ip[i])
-                e = &lazy_slot[i];
-        if (!e) {
-            lazy_full++;
-            return 0;
-        }
-        lazy_used++;
-        e->ip = ip;
-        lazy_ip[e - lazy_slot] = ip;
-        if (p4_anim_lazy_check && (e->clone = malloc(lazy_bytes(ip))))
-            memcpy(e->clone, ip, lazy_bytes(ip));
-    }
-    if (e->clone)
-        p4r_003d5bc0(e->clone, time);
-    e->first = e->layer = 0; /* this tick interpolates afresh: an older blend or rebase is overwritten */
-    e->stamp = p4_anim_tick;
-    *(float *)(ip + 4) = t;
-    lazy_deferred++;
-    return 1;
-}
-static LazyAnim *lazy_fresh(const void *ip)
-{
-    LazyAnim *e = lazy_find(ip);
-    return e && e->stamp == p4_anim_tick ? e : 0;
-}
-/* mdlBlendAnimInterpolators (census FIXES): 1 = recorded, the caller returns */
-int p4_anim_lazy_blend(void *destination, void *first, void *second, float blend)
-{
-    LazyAnim *e;
-    if (lazy_owned(destination) && destination == second && (e = lazy_fresh(destination)) && !e->first && !e->layer) {
-        e->first = first, e->blend = blend;
-        lazy_blends++;
-        return 1;
-    }
-    p4_anim_materialize(first);
-    p4_anim_materialize(second);
-    p4_anim_materialize(destination);
-    return 0;
-}
-/* mdlRebaseLayerPose (census FIXES); active: it has an input and flag 0x80. 1 = recorded, the caller returns */
-int p4_anim_lazy_rebase(void *layer, void *cur, void *input, void *rotation, int active, float step)
-{
-    LazyAnim *e;
-    if (lazy_replay_input || !active)
-        return 0;
-    if (lazy_owned(cur) && input == lazy_input && (e = lazy_fresh(cur)) && !e->layer) {
-        func_003d5bc0(input, step);
-        e->layer = layer, e->input = input, e->rotation = rotation;
-        lazy_rebases++;
-        return 1;
-    }
-    p4_anim_materialize(cur);
-    p4_anim_materialize(input);
-    p4_anim_materialize(rotation);
-    return 0;
-}
-/* mdlUpdateHierarchyPose (census FIXES) reads the frames and runs RtAnim calls of its own */
-void p4_anim_lazy_pause(void *cur, int pause)
-{
-    if (pause)
-        p4_anim_materialize(cur);
-    lazy_paused += pause ? 1 : -1;
-}
 int p4r_003d59d0(void *interpolator, float time);
 static unsigned sub_tracks, sub_retail, restart_tracks;
 int func_003d59d0(void *interpolator, float time) /* SubAnimTime: walks back from the keys, then interpolates all */
 {
-    LazyAnim *e = lazy_find(interpolator);
-    if (e) {
-        lazy_walk(interpolator);
-        lazy_obsolete++, lazy_drop(e);
-    }
     /* b271: the step back from tracks (anim_track_sample) when retail would fire no callback and not wrap below 0 */
     char *ip = interpolator;
     float *w = (float *)ip;
-    if (!e && p4_anim_tracks && *(char **)ip && !(w[5] < w[1] && w[1] - time <= w[5] && *(void **)(ip + 0xc)) && w[1] - time >= 0.0f) {
+    if (p4_anim_tracks && *(char **)ip && !(w[5] < w[1] && w[1] - time <= w[5] && *(void **)(ip + 0xc)) && w[1] - time >= 0.0f) {
         float old = w[1];
         char *clone = p4_anim_lazy_check ? malloc(lazy_bytes(ip)) : 0;
         if (clone)
@@ -958,7 +751,6 @@ int func_003d59d0(void *interpolator, float time) /* SubAnimTime: walks back fro
 int p4r_003d5840(void *interpolator, void *animation);
 int func_003d5840(void *interpolator, void *animation) /* SetCurrentAnim */
 {
-    lazy_obsolete_now(interpolator);
     /* b338: time held by p4_anim_far_kadd/p4_anim_skip_kadd belongs to the old animation (retail starts the new one
        at 0). Added to the new one it skipped ahead, or ran past a short animation's end and looped for a moment. */
     AnimState *s = anim_by_interp(interpolator);
@@ -969,51 +761,30 @@ int func_003d5840(void *interpolator, void *animation) /* SetCurrentAnim */
 int p4r_003d5e90(void *out, void *in1, void *in2, float alpha);
 int func_003d5e90(void *out, void *in1, void *in2, float alpha) /* Blend: every node of out from in1 and in2 */
 {
-    p4_anim_materialize(in1);
-    p4_anim_materialize(in2);
-    lazy_obsolete_now(out);
     return p4r_003d5e90(out, in1, in2, alpha);
 }
 void p4r_003d5830(void *interpolator);
 void func_003d5830(void *interpolator) /* Destroy */
 {
-    lazy_obsolete_now(interpolator);
     for (int i = 0; i < ANIM_STATES; i++) /* b529: a new interpolator at this address is not this state's */
         if (anim_interp_of[i] == interpolator)
             anim_interp_of[i] = 0, anim_state[i].interp = 0;
-    for (int i = 0; i < LAZY_SLOTS; i++) { /* a recorded blend or rebase that reads it cannot be replayed */
-        LazyAnim *e = &lazy_slot[i];
-        if (e->ip && e->first == interpolator)
-            e->first = 0;
-        if (e->ip && (e->input == interpolator || e->rotation == interpolator))
-            e->layer = 0;
-    }
     p4r_003d5830(interpolator);
 }
 int func_003d5bc0(void *interpolator, float time)
 {
     kadd_calls++;
-    if (interpolator == lazy_replay_input)
-        return 1;
-    int owned = lazy_owned(interpolator);
-    if (owned) {
-        if (lazy_defer(interpolator, time))
-            return 1;
-        lazy_refused++;
-    }
-    /* b412: the drawn tick enters too, so it adds what the undrawn ticks kept. With p4_anim_far off (b411 default) it
+    /* b412: the drawn tick enters too, so it adds what the undrawn ticks kept. Without it (b411) it
        did not: the kept time stayed back until a second had piled up or a clip neared its end. PSP b411 Heaven
        ANIMTRACE: every clip moved 33 ms a drawn frame at ~1.55 ticks a frame (65% speed), idle loops restarted by the
        game at ~63% of their length, Margaret's book lift slow and then 1066 ms ahead in one frame. */
-    if ((p4_anim_far_kadd && (p4_anim_far || p4_anim_cull)) || (p4_anim_skip_kadd && p4_frameskip_bones && !owned)) {
+    if ((p4_anim_far_kadd && p4_anim_cull) || (p4_anim_skip_kadd && p4_frameskip_bones)) {
         AnimState *s = anim_by_interp(interpolator);
         if (s && s->skinned) {
             kadd_mapped++;
             int unseen = p4_anim_tick - s->drawn > 2;
-            int hold = p4_anim_far_kadd && ((p4_anim_cull && unseen) ||
-                       (p4_anim_far && !unseen && s->depth > p4_anim_far_depth && p4_anim_tick - s->advanced < (unsigned)p4_anim_far_step &&
-                        p4_anim_tick - s->moved >= 8));
-            int skip = !hold && p4_anim_skip_kadd && skip_frame && p4_frameskip_bones && !owned;
+            int hold = p4_anim_far_kadd && p4_anim_cull && unseen;
+            int skip = !hold && p4_anim_skip_kadd && skip_frame && p4_frameskip_bones;
             /* b306: hold only while the kept time and the next tick's step stay before the animation's end and its
                callback. The game clamps an animation at its end by the time it reads each tick; a held sum overshot
                the end and looped (Margaret's book lift after the Heaven battle showed its first pose again). */
@@ -1028,7 +799,6 @@ int func_003d5bc0(void *interpolator, float time)
             }
             time += s->pending;
             s->pending = 0;
-            s->advanced = p4_anim_tick;
         }
     }
     /* b204 p4_anim_native: a plain step (no callback, no loop) in C: clock, keyed walk, interpolation. Exactly
@@ -1047,11 +817,9 @@ int func_003d5bc0(void *interpolator, float time)
                 free(clone);
                 goto retail;
             }
-            lazy_obsolete_now(ip); /* the walk catches up and every node is interpolated */
-            lazy_walk(ip);
+            lazy_walk(ip); /* the walk catches up and every node is interpolated */
             lazy_interpolate(ip);
-        } else
-            lazy_obsolete_now(ip);
+        }
         restart_tracks += restart;
         native_adds++;
         if (clone) {
@@ -1070,8 +838,6 @@ retail:;
     int r = p4r_003d5bc0(interpolator, time);
     if (pick != saved)
         *cb = saved;
-    if (time > 0.0f) /* walked and interpolated: nothing waits any more */
-        lazy_obsolete_now(interpolator);
     return r;
 }
 void p4_interp_report(void)
@@ -1079,16 +845,13 @@ void p4_interp_report(void)
     anim_track_report();
     p4_log("interp calls %u other %u; kadd far %d calls %u mapped %u held %u skip %d held %u near end %u\n", interp_calls, interp_other,
            p4_anim_far_kadd, kadd_calls, kadd_mapped, kadd_held, p4_anim_skip_kadd, kadd_skip_held, kadd_near_end);
-    p4_log("anim lazy %d: deferred %u refused %u blends %u rebases %u materialized %u obsolete %u full %u waiting %d check %u diffs %u uv skipped %u\n",
-           p4_anim_lazy, lazy_deferred, lazy_refused, lazy_blends, lazy_rebases, lazy_materialized, lazy_obsolete, lazy_full, lazy_used,
-           lazy_checks, lazy_diffs, lazy_uv_skipped);
+    p4_log("anim check %d: checks %u diffs %u\n", p4_anim_lazy_check, lazy_checks, lazy_diffs);
     p4_log("anim tracks sub: tracks %u retail %u; restarts by tracks %u\n", sub_tracks, sub_retail, restart_tracks);
     sub_tracks = sub_retail = restart_tracks = 0;
     p4_log("anim native %d: adds %u retail %u; keymap %d: keys walked %u maps built %u misses %u\n", p4_anim_native, native_adds, retail_adds,
            p4_anim_keymap, key_walked, key_maps_built, key_map_misses);
     native_adds = retail_adds = key_walked = key_maps_built = key_map_misses = 0;
-    lazy_deferred = lazy_refused = lazy_blends = lazy_rebases = lazy_materialized = lazy_obsolete = lazy_full = lazy_checks = lazy_diffs = 0;
-    lazy_uv_skipped = 0;
+    lazy_checks = lazy_diffs = 0;
     interp_calls = interp_other = kadd_calls = kadd_mapped = kadd_held = kadd_skip_held = kadd_near_end = 0;
 }
 int func_00397c40(void *hierarchy)
@@ -1101,16 +864,9 @@ int func_00397c40(void *hierarchy)
     if (s && s->skinned) {
         int unseen = p4_anim_tick - s->drawn > 2;
         anim_unseen += unseen;
-        if (!unseen && s->depth > p4_anim_far_depth)
-            anim_far_due++;
         if (p4_anim_cull && unseen) {
             s->stale = 1;
             anim_culled++;
-            return 1;
-        }
-        if (!unseen && anim_far_hold(s)) {
-            s->stale = 1;
-            anim_far_skipped++;
             return 1;
         }
     } else
@@ -1131,23 +887,26 @@ static unsigned hanim_t_nodes, hanim_t_framed, hanim_t_callback, hanim_t_calls;
 #else
 #define HANIM_NOW() 0u
 #endif
+#ifdef P4_HW_PROFILE
 extern int p4_pose_trace, p4_pose_trace_from, p4_pose_trace_len;
+#else
+#define p4_pose_trace 0
+#define p4_pose_trace_from 0
+#endif
 static void pose_trace(const unsigned *h);
 static int hanim_update_now(void *hierarchy)
 {
     unsigned t_w = HANIM_NOW();
-    p4_anim_materialize((void *)((unsigned *)hierarchy)[8]); /* b202: currentAnim's frames, if they wait */
     unsigned t_s = HANIM_NOW();
     hanim_sanitize(hierarchy);
     hanim_t_wait += t_s - t_w, hanim_t_scan += HANIM_NOW() - t_s;
-    void p4_pose_cache_forget(const void *h);
-    if (!p4_hanim_c)
-        p4_pose_cache_forget(hierarchy); /* b827: the retail update writes the matrices */
     int r = p4_hanim_c ? p4_hanim_update(hierarchy) : p4r_00397c40(hierarchy);
+#ifdef P4_HW_PROFILE
     if (p4_pose_trace_from && cache_frame >= (unsigned)p4_pose_trace_from) /* game frames: PPSSPP's Tab cannot move it */
         p4_pose_trace = p4_pose_trace_len, p4_pose_trace_from = 0;
     if (p4_pose_trace)
         pose_trace(hierarchy);
+#endif
     hanim_note(hierarchy);
     if (p4_head_trace)
         head_trace(hierarchy);
@@ -1279,7 +1038,11 @@ static inline void copy64(void *d, const void *s) /* 4-byte aligned words, no ca
    RwFrameGetLTM (both of its names are wrapped in profiling builds), and from where. Step 1 of the P3P-style plan in
    docs/animation_psp.md: bone frames written only when someone reads them. Direct reads of frame memory are not
    seen. The set is cleared at every report, so a freed and reused frame is not counted for long. */
+#ifdef P4_HW_PROFILE
 int p4_frame_census = 0;
+#else
+#define p4_frame_census 0
+#endif
 enum { FC_SLOTS = 4096, FC_CALLERS = 12 };
 static const void **fc_set;
 static unsigned fc_reads, fc_bone_reads, fc_marked, fc_full;
@@ -1382,21 +1145,12 @@ const Matrix *__wrap_p4r_003e9700(void *frame)
 }
 #endif
 
-/* b358 p4_sync_skip_fresh 1 (experiment): RenderWare's frame sync (FrameSyncHierarchyRecurse, retail 0x3ED450,
-   src/renderware/core/basync.c) recomputes ltm = modelling x parent ltm for every frame under a root that moved; the
-   model root moves every tick (mdlAdvanceModel), so every bone frame gets a second multiply right after
-   p4_hanim_update wrote the same LTM (Margaret, PPSSPP: ~640 a frame, b358 census). P3P keeps no frame per bone at all.
-   A bone frame whose LTM p4_hanim_update wrote carries SL_FRAME_FRESH (0x80, a private flag RenderWare does not use)
-   until the sync, which then keeps that LTM. Objects attached to the frame are still synced. p4_sync_skip_check 1:
-   the multiply is still done for a fresh frame and compared with the kept LTM. This definition replaces the retail
-   function (port objects first, --allow-multiple-definition). */
-int p4_sync_skip_fresh = 0, p4_sync_skip_check = 0;
+/* RenderWare's frame sync (FrameSyncHierarchyRecurse, retail 0x3ED450, src/renderware/core/basync.c) recomputes
+   ltm = modelling x parent ltm for every frame under a root that moved; this definition replaces the retail function
+   (port objects first, --allow-multiple-definition) for p4_frame_lazy. (b358 p4_sync_skip_fresh, keeping the LTM
+   p4_hanim_update wrote: removed, -0.6 ms and replaced by p4_frame_lazy.) FRAME_FRESH (0x80) is cleared as before. */
 enum { FRAME_FRESH = 0x80 };
-static unsigned sync_multiplies, sync_kept, sync_checks, sync_diffs, sync_diff_logged;
-static float sync_max_diff;
-/* Bits passed down beside RenderWare's flags: SYNC_KEPT the parent's LTM was kept as p4_hanim_update wrote it,
-   SYNC_STALE a frame above was recomputed although it was fresh (the root moved after the pose: b358 saw it only on
-   the top bone), so nothing below may be kept. A fresh top bone is multiplied once and compared. */
+static unsigned sync_multiplies;
 /* b360 p4_frame_lazy 1 (experiment): bone frames written only when someone reads them, as P3P keeps no frame per
    bone. b358 census, Margaret: ~640 bone frames written a tick, ~35 read (RwFrameGetLTM: atomics on bones, capsule
    shadows, attach matrices); RenderWare's syncs also read them. For a plain hierarchy (0x2000 without 0x4000 or 1:
@@ -1439,6 +1193,7 @@ static void flz_write(unsigned char *f, const unsigned *h, int i, int k)
             key_to_matrix(&local, key);
         memcpy(f + 16, &local, sizeof local);
     }
+    LTM_TOUCH(f);
     if (flz_local[k])
         RwMatrixMultiply(f + 80, (const Matrix *)h[2] + i, &flz_base[k]);
     else
@@ -1496,6 +1251,8 @@ static void flz_lost_note(const unsigned char *f, int why, const unsigned char *
 }
 static __attribute__((noinline)) void flz_find(unsigned char *f, int why) /* noinline: its return address names the reader */
 {
+    if (mb_any) /* b840: bone matrices still on the ME */
+        p4_me_bones_flush(0);
     const unsigned char *root = *(unsigned char **)(f + 160);
     for (int k = 0; k < LAZY_HIER; k++) {
         const unsigned *h = flz_h[k].h;
@@ -1588,10 +1345,8 @@ static int flz_note(const unsigned *h, const unsigned char *root)
    Junes 9 4 shots lazy 0/1/0/1 show normal moving poses. It defers frame writes only: key interpolation, blending and
    the hierarchy multiply still run. */
 int p4_pose_lazy = 1;
-void p4_pose_cache_forget(const void *h);
 int p4_pose_lazy_begin(const unsigned *h, unsigned flags, const void *base)
 {
-    p4_pose_cache_forget(h); /* b827: the look-at pose writes the matrix array */
     if (!p4_pose_lazy || !p4_frame_lazy || !(flags & 0x2000) || (flags & 1) || !h[5])
         return 0;
     int k = flz_note(h, *(unsigned char **)((char *)h[5] + 160));
@@ -1610,7 +1365,8 @@ void p4_pose_lazy_mark(unsigned char *f)
 void p4r_00397120(void *hierarchy);
 void func_00397120(void *hierarchy)
 {
-    p4_pose_cache_forget(hierarchy); /* b827 */
+    if (mb_any) /* b840: the ME must not write into a freed matrix array */
+        p4_me_bones_need_why(hierarchy, 3);
     for (int k = 0; k < LAZY_HIER; k++)
         if (flz_h[k].h == hierarchy) {
             flz_dead[flz_dead_next++ & 15].root = flz_h[k].root, flz_dead[(flz_dead_next - 1) & 15].tick = p4_anim_tick; /* b564 */
@@ -1629,62 +1385,18 @@ void func_00397120(void *hierarchy)
     p4r_00397120(hierarchy);
 }
 
-enum { SYNC_KEPT = 0x200, SYNC_STALE = 0x100 };
-static unsigned sync_top_checks, sync_top_stale;
-/* the pose's LTM and RenderWare's differ by a few ULP (the pose multiplies its own parent chain); a moved root by far more */
-static int sync_near(const float *x, const float *y)
-{
-    for (int k = 0; k < 15; k++)
-        if ((k & 3) != 3 && !(fabsf(x[k] - y[k]) <= 1e-5f * (1 + fabsf(x[k]))))
-            return 0;
-    return 1;
-}
 void p4r_003ed450(unsigned char *frame, int flags)
 {
     while (frame) {
-        int acc = (flags & ~SYNC_KEPT) | frame[3], below = 0;
+        int acc = flags | frame[3];
         unsigned char *parent = *(unsigned char **)(frame + 4);
         if ((acc & 4) && (frame[3] & FRAME_LAZY)) {
             /* b360: its LTM comes from the hierarchy when it is read */
         } else if (acc & 4) {
             flz_need(parent, 2);
-            int fresh = (frame[3] & FRAME_FRESH) && p4_sync_skip_fresh && !(flags & SYNC_STALE);
-            if (fresh && !(flags & SYNC_KEPT)) { /* top bone: its parent was synced here, check it against the pose */
-                Matrix t __attribute__((aligned(16)));
-                RwMatrixMultiply(&t, frame + 16, parent + 80);
-                sync_top_checks++;
-                if (!sync_near(&t.right.x, (const float *)(frame + 80))) {
-                    memcpy(frame + 80, &t, sizeof t);
-                    sync_top_stale++;
-                    fresh = 0, below = SYNC_STALE;
-                }
-            }
-            if (fresh) {
-                sync_kept++;
-                below = SYNC_KEPT;
-                if (p4_sync_skip_check) {
-                    Matrix t __attribute__((aligned(16)));
-                    RwMatrixMultiply(&t, frame + 16, parent + 80);
-                    const float *x = &t.right.x, *y = (const float *)(frame + 80);
-                    int differs = 0;
-                    for (int k = 0; k < 16; k++) {
-                        if ((k & 3) == 3)
-                            continue;
-                        float d = fabsf(x[k] - y[k]) / (1 + fabsf(x[k]));
-                        differs |= !(d <= 1e-4f);
-                        if (d > sync_max_diff)
-                            sync_max_diff = d;
-                    }
-                    sync_checks++, sync_diffs += differs;
-                    if (differs && sync_diff_logged < 16) {
-                        sync_diff_logged++;
-                        p4_log("TRACE sync kept a stale frame %p parent %p flags %x acc %x\n", (void *)frame, (void *)parent, frame[3], acc);
-                    }
-                }
-            } else {
-                RwMatrixMultiply(frame + 80, frame + 16, parent + 80);
-                sync_multiplies++;
-            }
+            LTM_TOUCH(frame);
+            RwMatrixMultiply(frame + 80, frame + 16, parent + 80);
+            sync_multiplies++;
         }
         unsigned char *end = frame + 144;
         if (*(unsigned char **)end != end)
@@ -1694,7 +1406,7 @@ void p4r_003ed450(unsigned char *frame, int flags)
             (*(void (**)(void *))(object + 16))(object);
         }
         frame[3] &= ~(4 | 8 | FRAME_FRESH);
-        p4r_003ed450(*(unsigned char **)(frame + 152), acc | below);
+        p4r_003ed450(*(unsigned char **)(frame + 152), acc);
         frame = *(unsigned char **)(frame + 156);
     }
 }
@@ -1723,6 +1435,7 @@ void p4r_003ed850(unsigned char *frame, int flags)
             if (!(frame[3] & FRAME_LAZY)) {
                 unsigned char *parent = *(unsigned char **)(frame + 4);
                 flz_need(parent, 2);
+                LTM_TOUCH(frame);
                 RwMatrixMultiply(frame + 80, frame + 16, parent + 80);
             }
             frame[3] &= ~4;
@@ -1743,50 +1456,11 @@ const Matrix *p4r_003e9700(void *frame_)
 }
 const Matrix *func_003e9700(void *frame_) __attribute__((alias("p4r_003e9700")));
 
-/* b827 p4_pose_cache: a hierarchy update whose inputs are what they were at its last update is not computed again.
-   Inputs: the interpolator's frames (every node's key pair, quaternion, translation), the parent matrix (the parent
-   hierarchy's node), the LTM of the frame above (what the bone frames' LTM is built on), flags, the matrix array,
-   the interpolator and the node count, hashed two ways (64 bits) per hierarchy. Only the known key conversions
-   (func_003954b0, the compressed keys' p4r_00415ad0, the scale hook over either, with the hook's keys and scale
-   vector hashed too; s826: every Heaven node goes through a callback); any other writer of the matrix array forgets the entry: mdlUpdateHierarchyPose (look-at pose, in
-   p4_pose_lazy_begin), the scale-hook and the 0x2 (no-matrices) paths, the retail update. A hit leaves the matrices
-   and the bone frames as the last update wrote (or marked lazy) them. b545 battle census: 3.2 of 20 updates a frame
-   identical, 3.2 a second update of an attached model in the same tick. 2: compute anyway and compare (diffs in the
-   log). 0: every update computed, as b826. */
-int p4_pose_cache = 0;
-enum { PCH_SLOTS = 64 };
-typedef struct { const unsigned *h; unsigned a, b; } PoseCacheEntry;
-static PoseCacheEntry *pch; /* heap on first use (.bss is full) */
-static Matrix *pch_saved;
-static unsigned pch_hits, pch_misses, pch_forgets, pch_off, pch_checks, pch_diffs;
-static PoseCacheEntry *pch_entry(const void *h)
-{
-    if (!pch && !(pch = calloc(PCH_SLOTS, sizeof *pch)))
-        return 0;
-    return &pch[((unsigned)h >> 4) * 2654435761u >> 26];
-}
-void p4_pose_cache_forget(const void *h)
-{
-    if (!pch)
-        return;
-    PoseCacheEntry *e = &pch[((unsigned)h >> 4) * 2654435761u >> 26];
-    if (e->h == h)
-        e->h = 0, pch_forgets++;
-}
-static inline void pch_mix(const unsigned *w, int words, unsigned *a, unsigned *b)
-{
-    unsigned x = *a, y = *b;
-    for (int i = 0; i < words; i++) {
-        unsigned v = w[i];
-        x = (x ^ v) * 16777619u;
-        y = (y + v) * 2654435761u;
-        y ^= y >> 15;
-    }
-    *a = x, *b = y;
-}
 
 int p4_hanim_update(unsigned *h)
 {
+    if (sg_n) /* b845: a grouped character still reads its pose */
+        sg_flush();
     unsigned flags = h[0];
     unsigned t_in = HANIM_NOW();
     Matrix ltm_parent __attribute__((aligned(16))), local_root __attribute__((aligned(16)));
@@ -1794,9 +1468,10 @@ int p4_hanim_update(unsigned *h)
     char *frame = 0;
     int have_frame = 0;
     if (flags & 2) {
-        p4_pose_cache_forget(h);
         return p4r_00397480(h);
     }
+    if (mb_any) /* b840 p4_me_bones: h (or the hierarchy it hangs on) still on the ME */
+        p4_me_bones_update_begin(h);
     if ((flags & 1) && (int)h[7] != -1) {
         unsigned *ph = (unsigned *)h[6];
         parent = (const Matrix *)(ph[2] + (h[7] << 6));
@@ -1852,42 +1527,10 @@ int p4_hanim_update(unsigned *h)
     const char *hook_a = 0, *hook_b = 0;
     int stock = (char *)key_to_matrix == func_003954b0;
     int fused = p4_hanim_vfpu >= 2 && !((unsigned)m & 15) && (hanim_convertible(key_to_matrix) || hanim_hook_stock(key_to_matrix, &hook_a, &hook_b));
-    PoseCacheEntry *pce = 0;
-    unsigned pca = 2166136261u, pcb = 0x9e3779b9u;
-    int pc_check = 0;
-    if (p4_pose_cache && !p4_hanim_check && !p4_probe_bind_pose) {
-        const char *pka, *pkb;
-        int hook = !hanim_convertible(key_to_matrix) && hanim_hook_stock(key_to_matrix, &pka, &pkb);
-        if ((hook || hanim_convertible(key_to_matrix)) && n > 0 && n <= 256 && (pce = pch_entry(h))) {
-            unsigned head[4] = { flags, (unsigned)m, (unsigned)interp, (unsigned)n };
-            pch_mix(head, 4, &pca, &pcb);
-            if (hook) { /* the scale hook's own inputs: saved callback, its two keys, the scale vector */
-                const unsigned *scale = (const unsigned *)R32(0x922bac);
-                unsigned more[6] = { R32(0x922ba0), R32(0x922ba4), R32(0x922ba8), scale ? scale[0] : 0, scale ? scale[1] : 0, scale ? scale[2] : 0 };
-                pch_mix(more, 6, &pca, &pcb);
-            }
-            pch_mix((const unsigned *)key, n * stride / 4, &pca, &pcb);
-            if (parent != &local_root)
-                pch_mix((const unsigned *)parent, 16, &pca, &pcb);
-            if (have_frame)
-                pch_mix((const unsigned *)&ltm_parent, 16, &pca, &pcb);
-            if (pce->h == h && pce->a == pca && pce->b == pcb) {
-                if (p4_pose_cache == 2 && (pch_saved || (pch_saved = memalign(16, 256 * sizeof(Matrix))))) {
-                    memcpy(pch_saved, m, n * sizeof(Matrix));
-                    pc_check = 1;
-                } else {
-                    pch_hits++;
-                    return 1;
-                }
-            } else
-                pch_misses++;
-        } else {
-            p4_pose_cache_forget(h);
-            pch_off++;
-        }
-    }
     hanim_t_pre += HANIM_NOW() - t_in;
     hanim_t_calls++, hanim_t_nodes += n, hanim_t_callback += stock ? 0 : n;
+    if (mb_mode && p4_me_bones_take(h, parent, key, stride, n, (void *)key_to_matrix, lazy)) /* b840: the matrices on the ME */
+        return 1;
     for (int i = 0; i < n; i++, m++, key += stride, info += 4) {
         Matrix local __attribute__((aligned(16)));
         unsigned t_a = HANIM_NOW();
@@ -1920,13 +1563,14 @@ int p4_hanim_update(unsigned *h)
                     func_003e9680(f);
             }
             if (update_ltm) {
+                LTM_TOUCH(f);
                 if (flags & 0x4000)
                     hanim_mul(f + 80, m, &ltm_parent);
                 else if (fused && !((unsigned)f & 3))
                     copy64(f + 80, m);
                 else
                     memcpy(f + 80, m, sizeof *m);
-                f[3] = (f[3] & ~(4 | FRAME_LAZY)) | 8 | (p4_sync_skip_fresh ? FRAME_FRESH : 0);
+                f[3] = (f[3] & ~(4 | FRAME_LAZY)) | 8;
             }
         }
         hanim_t_frame += HANIM_NOW() - t_b;
@@ -1937,41 +1581,41 @@ int p4_hanim_update(unsigned *h)
         default: break;
         }
     }
-    if (pce) {
-        if (pc_check) { /* p4_pose_cache 2: would the hit have left the same matrices? (flags and pads not compared) */
-            const Matrix *now = (const Matrix *)h[2];
-            int differs = 0;
-            for (int i = 0; i < n && !differs; i++) {
-                const unsigned *x = (const unsigned *)&pch_saved[i], *y = (const unsigned *)&now[i];
-                for (int k = 0; k < 15; k++)
-                    differs |= (k & 3) != 3 && x[k] != y[k];
-            }
-            pch_checks++, pch_diffs += differs;
-        }
-        pce->h = h, pce->a = pca, pce->b = pcb;
-    }
     return 1;
 }
 
 /* b273 p4_anim_freeze (measurement only: the upper bound of an animation rewrite): bit 1 no layer advance
    (mdlAdvanceLayer), 2 no bone matrices (func_00397c40, mdlUpdateHierarchyPose: the last pose stays), 4 no anim
    control (mdlAdvanceAnimControl). Poke it in a steady scene: logic waiting for an animation's end stalls. 0: normal. */
-int p4_anim_freeze = 0;
+int p4_anim_freeze = 0; /* release too: census-injected mdlManager code reads it */
 /* p4_pose_trace N (diagnostic, poke it): for the next N frames, every bone update of a hierarchy with 20+ nodes logs
    "POSE frame hierarchy nodes anim time" and three nodes' positions relative to node 0 (x100), to find a pose that
    steps back while the animation time moves on. 0: off. */
+#ifdef P4_HW_PROFILE
 int p4_pose_trace = 0;
+#else
+#define p4_pose_trace 0
+#endif
 /* p4_pose_trace_from F: start the trace (p4_pose_trace_len frames) at game frame F. 0: off. */
-int p4_pose_trace_from = 0, p4_pose_trace_len = 3000;
+int p4_pose_trace_len = 3000;
+#ifdef P4_HW_PROFILE
+int p4_pose_trace_from = 0;
+#else
+#define p4_pose_trace_from 0
+#endif
 static void pose_trace(const unsigned *h)
 {
     static unsigned last_frame;
     if (cache_frame != last_frame) {
         last_frame = cache_frame;
+#ifdef P4_HW_PROFILE
         if (--p4_pose_trace <= 0) {
             p4_pose_trace = 0;
             return;
         }
+#else
+        return;
+#endif
     }
     int n = (int)h[1];
     const char *interp = (const char *)h[8];
@@ -2026,17 +1670,11 @@ static void hanim_report(void)
            flz_written[4], flz_lost,
            flz_lost_kind[0], flz_lost_kind[1], flz_lost_kind[2], flz_evicted);
     p4_log("pose lazy %d: %u nodes deferred per 256 frames\n", p4_pose_lazy, flz_pose_nodes); /* b822: own line (cut at ~256 chars) */
-    p4_log("pose cache %d: hits %u misses %u off %u forgets %u checks %u diffs %u per 256 frames\n", p4_pose_cache, pch_hits, pch_misses,
-           pch_off, pch_forgets, pch_checks, pch_diffs); /* b827 */
-    pch_hits = pch_misses = pch_off = pch_forgets = pch_checks = pch_diffs = 0;
     flz_nodes = flz_lost = flz_evicted = flz_pose_nodes = 0;
     memset(flz_lost_kind, 0, sizeof flz_lost_kind);
     memset(flz_written, 0, sizeof flz_written);
-    p4_log("frame sync skip fresh %d check %d: multiplies %u kept %u; checks %u diffs %u max diff %d/1000000; top bones %u stale %u per 256 frames\n",
-           p4_sync_skip_fresh, p4_sync_skip_check, sync_multiplies, sync_kept, sync_checks, sync_diffs, (int)(sync_max_diff * 1000000),
-           sync_top_checks, sync_top_stale);
-    sync_multiplies = sync_kept = sync_checks = sync_diffs = sync_top_checks = sync_top_stale = 0;
-    sync_max_diff = 0;
+    p4_log("frame sync: multiplies %u per 256 frames\n", sync_multiplies);
+    sync_multiplies = 0;
     p4_log("hanim c %d vfpu %d check %d: calls %u checks %u differing floats %u max diff %d/1000000 unaligned %u\n", p4_hanim_c,
            p4_hanim_vfpu, p4_hanim_check, hanim_calls, hanim_checks, hanim_diffs, (int)(hanim_max_diff * 1000000), hanim_vfpu_unaligned);
     p4_log("hanim fused nodes %u of them not through func_003954b0 %u\n", hanim_fused_nodes, hanim_hook_nodes);
@@ -2045,11 +1683,11 @@ static void hanim_report(void)
            (unsigned)(hanim_t_pre / 1000), (unsigned)(hanim_t_math / 1000), (unsigned)(hanim_t_frame / 1000));
     hanim_t_wait = hanim_t_scan = hanim_t_pre = hanim_t_math = hanim_t_frame = 0;
     hanim_t_nodes = hanim_t_framed = hanim_t_callback = hanim_t_calls = 0;
-    p4_log("skin free waits %u; skin dummy words %u (dummy %d)\n", skin_free_waits, skin_dummies, p4_skin_dummy);
+    p4_log("skin free waits %u\n", skin_free_waits);
     p4_log("skin few-bone entries: fallbacks %u; builds %u bones %u of %u, %u ms\n",
            skin_far_fallbacks, skin_far_builds, skin_far_bones_kept, skin_far_bones_in, skin_far_us / 1000);
     skin_far_builds = skin_far_bones_kept = skin_far_bones_in = skin_far_us = skin_far_fallbacks = 0;
-    skin_free_waits = skin_dummies = 0;
+    skin_free_waits = 0;
     hanim_fused_nodes = hanim_hook_nodes = 0;
     hanim_calls = hanim_checks = hanim_diffs = hanim_vfpu_unaligned = 0;
     hanim_max_diff = 0;
